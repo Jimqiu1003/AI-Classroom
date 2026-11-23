@@ -1,0 +1,24 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$DataRoot,
+    [Parameter(Mandatory)][string]$TorchWheel
+)
+$ErrorActionPreference = 'Stop'
+$wheel = Get-Item -LiteralPath $TorchWheel
+if ($wheel.Name -ne 'torch-2.9.1+cu128-cp312-cp312-win_amd64.whl') {
+    throw 'Expected the Windows x64 CPython 3.12 CUDA 12.8 wheel for torch 2.9.1.'
+}
+$envPath = Join-Path $DataRoot 'models/worker-env'
+$py = Join-Path $envPath 'Scripts/python.exe'
+if (!(Test-Path $py)) {
+    py -3.12 -m venv $envPath
+    if ($LASTEXITCODE) { throw 'Python 3.12 environment creation failed.' }
+}
+& $py -m pip install $wheel.FullName 'https://download.pytorch.org/whl/cu128/torchaudio-2.9.1%2Bcu128-cp312-cp312-win_amd64.whl' 'torchcodec>=0.8,<0.9'
+if ($LASTEXITCODE) { throw 'GPU dependency install failed.' }
+& $py -m pip install qwen-asr 'pyannote.audio>=4,<5' faster-whisper PyMuPDF Pillow pillow-heif keyring imageio-ffmpeg
+if ($LASTEXITCODE) { throw 'AI dependencies install failed.' }
+& $py -m pip check
+if ($LASTEXITCODE) { throw 'Dependency verification failed.' }
+& $py -c "import torch, qwen_asr, pyannote.audio; print(torch.__version__, torch.cuda.is_available())"
+exit $LASTEXITCODE

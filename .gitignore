@@ -4,3 +4,5 @@ dist/
 target/
 __pycache__/
 .venv/
+/apps/desktop/src-tauri/runtime/
+/apps/desktop/src-tauri/gen/

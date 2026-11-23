@@ -1,0 +1,79 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+worker_path = Path(__file__).resolve().parents[2] / "workers/ai/worker.py"
+spec = importlib.util.spec_from_file_location("worker",worker_path)
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+
+
+class WorkerContract(unittest.TestCase):
+    def test_long_recording_keeps_last_sample_and_bounds_chunk_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"synthetic.wav"
+            with wave.open(str(path),"wb") as out:
+                out.setparams((1, 2, 16000, 0, "NONE", ""))
+                for _ in range(90):
+                    out.writeframes(bytes(60*16000*2))
+            last=0
+            count=0
+            for samples,offset,begin,end in worker.audio_windows(path):
+                self.assertEqual(begin,last)
+                self.assertLessEqual(offset,begin)
+                self.assertLessEqual(len(samples),62*16000)
+                last=end
+                count+=1
+            self.assertGreater(count,1)
+            self.assertEqual(last,5400)
+
+    def test_invalid_note_reference_rejected(self):
+        with patch.object(worker,"ollama",return_value={"items":[{"kind":"task","text":"Homework","source":9}]}):
+            with self.assertRaisesRegex(ValueError,"来源"):
+                worker.extract(["Read chapters one and two."],"English 11")
+
+    def test_cleanup_rejects_lost_rows(self):
+        request={"stage":"cleanup","asset":{"id":"a","path":"unused"},"root":".",
+                 "lesson":{"results":{"a/asr":[{"text":"Do not submit."}]}}}
+        with patch.object(worker,"ollama",return_value={"rows":[]}):
+            with self.assertRaises(ValueError):
+                worker.run(request)
+
+    def test_visual_evidence_preserves_page_and_timestamp_association(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as tmp:
+            file=Path(tmp)/"sample.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((70,70),"Chapter one")
+                doc.new_page().insert_text((70,70),"Chapter two")
+                doc.save(file)
+            request={"stage":"vision","root":tmp,"asset":{"id":"asset","path":str(file)},"lesson":{"id":"sample"}}
+            with patch.object(worker,"ollama",return_value="合成测试描述"):
+                result=worker.run(request)
+            self.assertEqual([p["page"] for p in result],[1,2])
+            self.assertIn("Chapter two",result[1]["native"])
+            self.assertTrue(Path(result[1]["preview"]).read_bytes().startswith(bytes.fromhex("89504e47")))
+
+    def test_summary_uses_corrected_task_and_rejects_invented_sources(self):
+        lesson={"assets":[{"id":"a","name":"test.wav"}],"course":"Math","results":{"a/notes":[{"kind":"task","text":"Do 1-5","source":0}]},
+                "edits":{'a/note/["task",0,"Do 1-5"]':"Do 1-3"}}
+        with patch.object(worker,"ollama",return_value={"items":[{"text":"作业","sources":["a/0"]}]}) as provider:
+            self.assertEqual(worker.run({"stage":"summary","lesson":lesson})[0]["sources"],["a/0"])
+            self.assertIn("Do 1-3",provider.call_args.args[0])
+        with patch.object(worker,"ollama",return_value={"items":[{"text":"作业","sources":["wrong"]}]}):
+            with self.assertRaises(ValueError):
+                worker.run({"stage":"summary","lesson":lesson})
+
+    def test_local_tutor_never_enters_cloud_branch(self):
+        with patch.object(worker,"ollama",return_value="test answer") as provider:
+            self.assertEqual(worker.run({"stage":"tutor","cloud":False,"context":"small excerpt","question":"why?"}),"test answer")
+            self.assertIn("small excerpt",provider.call_args.args[0])
+
+
+if __name__=="__main__":
+    unittest.main()

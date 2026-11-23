@@ -1,0 +1,97 @@
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+pub fn load(db: &Connection, id: &str) -> Result<Value> {
+    let raw: String = db
+        .query_row("SELECT data FROM lessons WHERE id=?1", [id], |r| r.get(0))
+        .map_err(err)?;
+    serde_json::from_str(&raw).map_err(err)
+}
+pub fn save(db: &Connection, lesson: &Value) -> Result<()> {
+    db.execute("INSERT INTO lessons(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![lesson["id"].as_str(),lesson.to_string()]).map_err(err)?;
+    Ok(())
+}
+pub fn kind(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "wav" | "mp3" | "m4a" => Some("audio"),
+        "pdf" | "pptx" => Some("slides"),
+        "jpg" | "jpeg" | "png" | "heic" => Some("images"),
+        _ => None,
+    }
+}
+pub fn import_files(
+    root: &Path,
+    db: &Connection,
+    id: Option<String>,
+    course: String,
+    title: String,
+    date: String,
+    paths: Vec<PathBuf>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut lesson = match id {
+        Some(id) => load(db, &id)?,
+        None => {
+            json!({"id":Uuid::new_v4().to_string(),"course":course,"title":title,"date":date,"assets":[],"results":{},"edits":{},"history":[]})
+        }
+    };
+    let sid = lesson["id"].as_str().unwrap().to_owned();
+    if lesson["assets"].as_array().unwrap().is_empty()
+        && !paths.iter().any(|p| kind(p) == Some("audio"))
+    {
+        return Err("新课堂需要至少一份音频".into());
+    }
+    let mut copied = vec![];
+    let result = (|| {
+        for picked in paths {
+            let path = picked.as_path();
+            let category = kind(path).ok_or("不支持的格式")?;
+            let name = path.file_name().ok_or("无文件名")?.to_string_lossy();
+            let size = fs::metadata(path).map_err(err)?.len();
+            if size == 0 {
+                return Err("文件为空".into());
+            }
+            let aid = Uuid::new_v4().to_string();
+            let dir = root.join("assets").join(category).join(&sid);
+            fs::create_dir_all(&dir).map_err(err)?;
+            let dest = dir.join(format!(
+                "{aid}.{}",
+                path.extension().unwrap().to_string_lossy()
+            ));
+            copied.push(dest.clone());
+            let size = fs::copy(path, &dest).map_err(err)?;
+            let mut digest = Sha256::new();
+            std::io::copy(&mut fs::File::open(&dest).map_err(err)?, &mut digest).map_err(err)?;
+            let hash = format!("{:x}", digest.finalize());
+            if lesson["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["sha256"] == hash)
+            {
+                return Err(format!("疑似重复文件：{name}"));
+            }
+
+            lesson["assets"].as_array_mut().unwrap().push(
+                json!({"id":aid,"name":name,"kind":category,"path":dest,"size":size,"sha256":hash}),
+            );
+        }
+        lesson["summary"] = Value::Null;
+        lesson["status"] = json!("待处理");
+        save(db, &lesson)
+    })();
+    if result.is_err() {
+        for file in copied {
+            let _ = fs::remove_file(file);
+        }
+    }
+    result
+}

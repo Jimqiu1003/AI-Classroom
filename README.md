@@ -21,4 +21,22 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 ## 当前状态
 
-当前处于项目初始化阶段。后续从 **Gate 0** 开始，在目标 Windows 电脑上用获准使用的课堂样本验证模型质量、运行耗时和显存占用，再确认模型配置并实现最小端到端流程。
+当前交付 V1 功能验收候选版 **0.9.0**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+
+## 本地构建
+
+在具备 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2 的环境中，从代码根目录执行以下命令。若终端找不到链接器，请使用 x64 Native Tools Command Prompt。
+
+```powershell
+cd apps/desktop
+npm ci
+npm run tauri build
+```
+
+安装包位于 `apps/desktop/src-tauri/target/release/bundle/nsis/`。构建脚本获取带哈希校验的 Windows 嵌入式 Python。应用优先使用数据目录中的 `models/worker-env/Scripts/python.exe`，也支持用 `CLASSROOM_PYTHON` 指定解释器。开发运行前先执行 `scripts/release/prepare-runtime.ps1` 准备基础解释器。
+
+## 验证记录
+
+2026-11-24 在 Windows 本机完成 TypeScript 检查、Vite 构建、Rust release 编译和 NSIS 打包。6 项 Worker 检查通过，包含 90 分钟合成音频分段完整性、PDF 页码与预览、错误来源拦截和人工修订输入。桌面端到端测试在独立临时资料库运行，覆盖原生文件选择、SQLite、回听、缺模型失败、从检查点继续、修订后重算及删除课堂时保留外部原件。从安装包解出的程序也通过同一测试。模型响应使用本地测试替身。
+
+真实录音识别准确率、GPU 显存、说话人区分、PPTX/HEIC 实际材料保真、真实云端答疑、安装向导及用户学习体验均待验收。
