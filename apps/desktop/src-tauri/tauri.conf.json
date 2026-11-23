@@ -1,6 +1,6 @@
 {
   "productName": "AI Classroom Companion",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "identifier": "local.jim.aiclassroom",
   "build": {
     "frontendDist": "../dist",
@@ -30,6 +30,7 @@
       "nsis"
     ],
     "resources": {
+      "../../../workers/ai/cloud_api.py": "cloud_api.py",
       "../../../workers/ai/worker.py": "worker.py",
       "runtime/": "runtime/"
     }

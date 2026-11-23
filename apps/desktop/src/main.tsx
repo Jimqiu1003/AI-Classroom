@@ -64,7 +64,16 @@ function noteKey(a: Asset, n: Note) {
 function stamp(t: number) {
   return Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
 }
+const defaults = {DeepSeek:"deepseek-flash",OpenCode:"gpt-6-luna",OpenAI:"gpt-4.1-mini"};
+type Provider = keyof typeof defaults;
 function App() {
+  const saved=localStorage.getItem("classroom.provider");
+  const [provider,setProvider]=useState<Provider>(saved && Object.hasOwn(defaults,saved)?saved as Provider:"DeepSeek");
+  const [model,setModel]=useState(localStorage.getItem("classroom.model."+provider)??defaults[provider]);
+  const [cloudLessons,setCloudLessons]=useState(localStorage.getItem("classroom.cloudLessons")==="true");
+  const [apiStatus,setApiStatus]=useState("");
+  const route={provider,model:model.trim()};
+
   const [data, setData] = useState<Catalog>({
       root: "",
       lessons: [],
@@ -81,7 +90,7 @@ function App() {
     [context, setContext] = useState(""),
     [question, setQuestion] = useState(""),
     [answer, setAnswer] = useState(""),
-    [cloud, setCloud] = useState(false);
+    [cloud, setCloud] = useState(cloudLessons);
   const [pending, setPending] = useState<string[]>([]),
     [checks, setChecks] = useState<Record<string, boolean>>({}),
     [secret, setSecret] = useState("");
@@ -135,7 +144,7 @@ function App() {
     setQuestion("");
     setContext(text);
     setAnswer("");
-    setCloud(false);
+    setCloud(cloudLessons);
     setView("答疑");
   }
   function note(l: Lesson, a: Asset, n: Note) {
@@ -402,7 +411,10 @@ function App() {
               <button
                 disabled={busy}
                 onClick={() =>
-                  action(() => invoke("enqueue", { id: lesson.id }))
+                  action(async () => {
+                    if(cloudLessons && !confirm("授权 "+provider+" / "+model+" 处理本节课的转录、提取结果、课件文字和渲染页面？原始音频保留在本机。\n"+lesson.assets.map(a=>a.name).join("\n")))return;
+                    await invoke("enqueue",{id:lesson.id,route:cloudLessons?route:null,assets:lesson.assets.map(a=>a.id)});
+                  })
                 }
               >
                 处理 / 继续
@@ -691,7 +703,7 @@ function App() {
               action(async () => {
                 if (
                   cloud &&
-                  !confirm("授权向 OpenAI 发送当前显示的材料、附图和问题？")
+                  !confirm("授权向 "+provider+" / "+model+" 发送当前显示的材料、附图和问题？")
                 )
                   return;
                 setAnswer(
@@ -699,6 +711,7 @@ function App() {
                     context,
                     question,
                     cloud,
+                    route:cloud?route:null,
                     attachment: attachment?.ref ?? null,
                   }),
                 );
@@ -742,7 +755,7 @@ function App() {
                 checked={cloud}
                 onChange={(e) => setCloud(e.target.checked)}
               />{" "}
-              使用云端 OpenAI
+              使用云端 {provider} · {model}
             </label>
             <button disabled={busy}>提问</button>
             <p>{answer}</p>
@@ -759,7 +772,7 @@ function App() {
                   );
                   setQuestion("");
                   setAnswer("");
-                  setCloud(false);
+                  setCloud(cloudLessons);
                 }}
               >
                 继续追问
@@ -790,7 +803,13 @@ function App() {
               ))}
             </div>
             <label>
-              OpenAI API Key
+              云端 API 服务
+              <select value={provider} onChange={e=>{const next=e.target.value as Provider;setProvider(next);setModel(localStorage.getItem("classroom.model."+next)??defaults[next]);setSecret("");setApiStatus("");localStorage.setItem("classroom.provider",next)}}>{Object.keys(defaults).map(p=><option key={p}>{p}</option>)}</select>
+            </label>
+            <label>模型 ID<input value={model} onChange={e=>{setModel(e.target.value);setApiStatus("");localStorage.setItem("classroom.model."+provider,e.target.value)}}/></label>
+            <label><input type="checkbox" checked={cloudLessons} onChange={e=>{setCloudLessons(e.target.checked);setCloud(e.target.checked);localStorage.setItem("classroom.cloudLessons",String(e.target.checked))}}/>课堂整理与笔记使用云端模型</label>
+            <label>
+              {provider} API Key
               <input
                 type="password"
                 autoComplete="off"
@@ -802,14 +821,14 @@ function App() {
               disabled={!secret || busy}
               onClick={() =>
                 action(async () => {
-                  await invoke("store_cloud_key", { key: secret });
+                  await invoke("store_cloud_key", { key: secret,provider });setApiStatus(provider+" 密钥已保存");
                   setSecret("");
                 })
               }
             >
               保存到 Windows 凭据管理器
             </button>
-            <p>音频模型放在数据目录的 models 子目录。本地答疑使用 Ollama。</p>
+            <button disabled={busy||!model.trim()} onClick={()=>action(async()=>{setApiStatus("");await invoke("tutor",{context:"",question:"Reply OK.",cloud:true,route,attachment:null});setApiStatus(provider+" 连接成功")})}>发送测试问题验证 API</button><p role="status">{apiStatus}</p><p>云端模式可跳过 Ollama 和本地语言模型下载。语音识别、说话人分离和音频复核仍使用本机模型。处理课件图片时请选择支持视觉输入的模型。</p>
           </>
         )}
       </section>

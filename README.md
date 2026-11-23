@@ -21,7 +21,15 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 ## 当前状态
 
-当前交付 V1 功能验收候选版 **0.9.0**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+当前交付 V1 功能验收候选版 **0.9.1**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+
+## v0.9.1 云端 LLM
+
+在「设置」选择 DeepSeek、OpenCode Console 或 OpenAI，填写有权使用的模型 ID，保存对应 API Key。点击「发送测试问题验证 API」可用一个简短问题检查账户权限。密钥分服务保存在 Windows 凭据管理器，兼容 v0.9.0 的 OpenAI 密钥。
+
+开启「课堂整理与笔记使用云端模型」，即可跳过 Ollama 和 Qwen3.5 下载。确认一节课的发送范围后，应用按阶段发送转录片段、课件页面与提取结果，生成阅读版、知识点、作业及整课摘要。答疑可独立切换。课件及带图答疑需要模型支持图片，课堂处理需要模型能返回 JSON。本机继续承担录音转写、对齐和说话人分离。
+
+服务接口见 [DeepSeek](https://api-docs.deepseek.com/)、[OpenCode Console](https://opencode.ai/docs/console/models/) 和 [OpenAI Responses](https://platform.openai.com/docs/api-reference/responses)。OpenCode 使用 Console API Key 和可供第三方客户端调用的模型。
 
 ## 本地构建
 

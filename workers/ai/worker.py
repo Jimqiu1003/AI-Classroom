@@ -12,6 +12,19 @@ import tempfile
 import urllib.request
 
 
+from contextvars import ContextVar
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import cloud_api
+
+route = ContextVar("llm_route",default=None)
+
+
+def language_model(prompt,image=None,structured=False):
+    if route.get():
+        return cloud_api.complete(route.get(),prompt,image,structured)["answer"]
+    return ollama(prompt,image,structured)
+
+
 def ollama(prompt, image=None, structured=False):
     message = {"role": "user", "content": prompt}
     if image:
@@ -150,7 +163,7 @@ def extract(rows, course):
                   "text (bilingual Chinese and English), source (integer row id). Include homework, "
                   "deadlines only when explicit; mark uncertainty. Keep examples, formulas and code accurate. "
                   +json.dumps(list(enumerate(subset,offset)),ensure_ascii=False))
-        entries = ollama(prompt,structured=True)["items"]
+        entries = language_model(prompt,structured=True)["items"]
         for item in entries:
             if item["kind"] not in {"overview","knowledge","task","vocabulary","review","uncertainty"} or not isinstance(item["text"],str):
                 raise ValueError("笔记格式无效，请重试")
@@ -161,13 +174,17 @@ def extract(rows, course):
 
 
 def run(req):
+    token=route.set(req.get("route"))
+    try:
+        return dispatch(req)
+    finally:
+        route.reset(token)
+
+
+def dispatch(req):
     stage = req["stage"]
     if stage == "credential":
-        import keyring
-        if not req["key"].strip():
-            raise ValueError("密钥为空")
-        keyring.set_password("AI Classroom Companion","OpenAI",req["key"].strip())
-        return True
+        return cloud_api.credential(req.get("provider","OpenAI"),req["key"])
     if stage == "diagnostics":
         from importlib.util import find_spec
         root=Path(req["root"])
@@ -185,22 +202,8 @@ def run(req):
         prompt = "根据以下课堂材料分步答疑，中文解释并保留英文术语。材料："+req["context"]+"\n问题："+req["question"]
         if not req["cloud"]:
             return ollama(prompt,Path(req["image"]).read_bytes() if req.get("image") else None)
-        import keyring
-        key = keyring.get_password("AI Classroom Companion","OpenAI")
-        if not key:
-            raise ValueError("请先配置 Windows 凭据 OpenAI")
-        body = {"model":os.getenv("CLASSROOM_CLOUD_MODEL","gpt-4.1-mini"),"input":prompt,"store":False}
-        if req.get("image"):
-            image=Path(req["image"])
-            mime="image/png" if image.suffix==".png" else "image/jpeg"
-            body["input"]=[{"role":"user","content":[{"type":"input_text","text":prompt},
-                 {"type":"input_image","image_url":"data:"+mime+";base64,"+base64.b64encode(image.read_bytes()).decode()}]}]
-        request = urllib.request.Request("https://api.openai.com/v1/responses",json.dumps(body).encode(),
-               {"Authorization":"Bearer "+key,"Content-Type":"application/json"})
-        with urllib.request.urlopen(request,timeout=180) as response:
-            data=json.load(response)
-            return {"answer":"\n".join(p["text"] for m in data["output"] for p in m.get("content",[]) if p["type"]=="output_text"),
-                    "usage":data.get("usage",{}),"model":data["model"]}
+        config=req.get("route") or {"provider":"OpenAI","model":os.getenv("CLASSROOM_CLOUD_MODEL","gpt-4.1-mini")}
+        return cloud_api.complete(config,prompt,Path(req["image"]).read_bytes() if req.get("image") else None)
     if stage == "summary":
         lesson=req["lesson"]
         evidence=[]
@@ -212,7 +215,7 @@ def run(req):
                                  "text":lesson["edits"].get(key,note["text"]),"status":lesson["edits"].get(key+"/status","待确认")})
         def summarize(group):
             allowed={row["id"] for row in group}
-            data=ollama("为"+lesson["course"]+"整理本节课堂的双语速览。比较录音和课件，冲突标为待确认，"
+            data=language_model("为"+lesson["course"]+"整理本节课堂的双语速览。比较录音和课件，冲突标为待确认，"
                         "特别检查题号、日期、否定词。JSON 格式 {items:[{text:双语说明,sources:[原始id]}]}。"
                         +json.dumps(group,ensure_ascii=False),structured=True)["items"]
             if not isinstance(data,list) or any(not isinstance(i.get("text"),str) or not i.get("sources")
@@ -270,14 +273,14 @@ def run(req):
             dest=preview/(str(i)+(".png" if image.startswith(bytes.fromhex("89504e47")) else ".jpg"))
             dest.write_bytes(image)
             pages.append({"page":i,"preview":str(dest),"native":text,
-                          "text":ollama("解释此课堂材料中的文字、公式、图表和箭头。标出模糊内容。可提取文本："+text[:8000],image)})
+                          "text":language_model("解释此课堂材料中的文字、公式、图表和箭头。标出模糊内容。可提取文本："+text[:8000],image)})
         return pages
     if stage == "cleanup":
         rows = req["lesson"]["results"][asset["id"]+"/asr"]
         cleaned = []
         for start in range(0,len(rows),12):
             original = [row["text"] for row in rows[start:start+12]]
-            result = ollama("Return JSON {rows:[strings]}. Restore punctuation in these English transcript rows. "
+            result = language_model("Return JSON {rows:[strings]}. Restore punctuation in these English transcript rows. "
                             "Keep every number, negation, condition, uncertain word and row boundary. "
                             +json.dumps(original),structured=True)["rows"]
             if not isinstance(result,list) or len(result)!=len(original) or not all(isinstance(s,str) and s.strip() for s in result):
