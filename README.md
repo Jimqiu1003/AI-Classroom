@@ -39,11 +39,12 @@ Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相�
 
 ## 当前版本状态
 
-当前 Windows x64 预发行版为 **V1.0-rc2**（应用版本 `1.0.0-rc.2`）。
+本分支的 Windows x64 构建版本为 **1.0.0**，以 V1.0-rc2 为兼容基线。构建和发行验收见[桌面设计文档](docs/design/README.md)。
 
 - 课堂笔记按主题组织并优先展示作业。知识点可直接发起答疑或复制精选上下文。
 - 转录支持阅读版、原始识别和人工修订，来源仍可定位到录音时间或课件页码。
 - 处理中心显示阶段和可测的转写进度，课堂支持归档及恢复。
+- 更新生成中仍可读上一版笔记。作业与课堂共用同一份状态视图，存储路径在重启前可以确认或撤销。
 
 **已知待验收项：**
 - 真实课堂录音的 ASR 准确率和专业术语表现。
@@ -67,14 +68,13 @@ Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相�
 
 ## 安装与模型配置
 
-在 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2) 下载 Windows x64 安装包。
+使用已通过验收且附有 SHA-256 校验文件的 Windows x64 安装包。旧版本和回退用的 RC2 文件见 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2)。
 
-- 首次安装使用 `AI-Classroom-Companion_1.0.0-rc.2_x64-setup.exe`。
-- 从官方 RC1 更新时，先等待课堂任务结束并关闭应用，再运行带 `update-from-1.0.0-rc.1` 的增量包。增量包会校验已安装版本和可复用文件。
-- 增量校验不匹配或从其他版本升级时，用 PowerShell 运行完整安装包的原位更新模式：
+- 本分支生成完整 NSIS 安装器，名称含 `1.0.0` 和 `x64-setup`。
+- 原位更新前，等待课堂任务完成，关闭应用并备份配置和课堂库。使用验收报告中列出的完整安装器：
 
 ```powershell
-& '.\AI-Classroom-Companion_1.0.0-rc.2_x64-setup.exe' /UPDATE /P
+& '.\AI-Classroom-Companion_1.0.0_x64-setup.exe' /UPDATE /P
 ```
 
 原位升级沿用已有安装位置。课堂数据和模型存放于独立数据目录。模型和 GPU Worker 环境需单独配置，见 [验收与模型下载](docs/product/验收与模型下载.md) 和 [云端 Provider 与隐私规则](docs/product/cloud-providers.md)。

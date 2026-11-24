@@ -33,9 +33,19 @@ type StudyNote = {
   schema_version?: number;
 };
 type Speaker = { start: number; end: number; speaker: string };
+type NoteVersion = {
+  summary: StudyNote[];
+  version?: number | null;
+  created_at?: string | null;
+  sources: Record<string, Note[]>;
+};
 type Lesson = {
   summary?: StudyNote[];
   summary_version?: number;
+  summary_dirty?: boolean;
+  summary_created_at?: string;
+  summary_sources?: Record<string, Note[]>;
+  note_versions?: NoteVersion[];
   id: string;
   title: string;
   course: string;
@@ -53,10 +63,12 @@ type Catalog = {
   root: string;
   lessons: Lesson[];
   version?: string;
+  storage?: { pending?: string; previous?: string; message?: string; overridden?: boolean };
 };
 const labels: Record<string, string> = {
   overview: "课堂速览",
   task: "要求与作业",
+  instruction: "随堂要求",
   knowledge: "知识点",
   vocabulary: "英语词汇",
   formula: "公式与代码",
@@ -64,6 +76,10 @@ const labels: Record<string, string> = {
   mistake: "常见错误",
   review: "复习建议",
   uncertainty: "待核对",
+};
+const navigationIcons: Record<string, string> = {
+  首页: "\uE80F", 课程库: "\uE8F1", 作业: "\uE9D5",
+  课堂: "\uE82D", 处理中心: "\uE823", 答疑: "\uE8BD",
 };
 function rows(l: Lesson, a: Asset): Row[] {
   return (
@@ -99,7 +115,7 @@ const reviewKinds = [
 function studyTopics(items: StudyNote[]) {
   const themes = new Map<string, StudyNote[]>();
   for (const item of items) {
-    if (!item.kind || ["overview", "task", "uncertainty"].includes(item.kind))
+    if (!item.kind || ["overview", "task", "instruction", "uncertainty"].includes(item.kind))
       continue;
     const title = item.topic || "本课复习要点";
     const group = themes.get(title) ?? [];
@@ -116,35 +132,76 @@ function summarySources(lesson: Lesson, refs: string[]) {
       (item) => item.id === ref.slice(0, separator),
     );
     const source =
-      asset && notes(lesson, asset)[Number(ref.slice(separator + 1))];
+      asset && (lesson.summary_sources?.[asset.id] ?? notes(lesson, asset))[Number(ref.slice(separator + 1))];
     return asset && source ? [{ ref, asset, source }] : [];
   });
 }
-function otherTaskNotes(lesson: Lesson, curated?: StudyNote[]) {
-  const refs = (curated ?? []).flatMap((item) => item.sources);
-  const covered = new Set(refs);
-  const taskText = (asset: Asset, source: Note) =>
-    (lesson.edits[noteKey(asset, source)] ?? source.text)
-      .trim()
-      .replace(/\s+/g, " ")
-      .toLowerCase();
-  const seen = new Set(
-    summarySources(lesson, refs)
-      .filter(({ source }) => source.kind === "task")
-      .map(({ asset, source }) => taskText(asset, source)),
+type AssignmentCategory = "homework" | "instruction" | "review";
+const assignmentNames = {homework: "课后作业", instruction: "随堂要求", review: "待核对"};
+type AssignmentSource = ReturnType<typeof summarySources>[number];
+
+function classroomAssignments(lesson: Lesson) {
+  const sources = lesson.assets.flatMap((asset) =>
+    (lesson.summary_sources?.[asset.id] ?? notes(lesson, asset)).flatMap((source, index) =>
+      ["task", "instruction"].includes(source.kind)
+        ? [{ asset, source, ref: asset.id + "/" + index }]
+        : [],
+    ),
   );
-  return lesson.assets.flatMap((asset) =>
-    notes(lesson, asset).flatMap((source, index) => {
-      const ref = asset.id + "/" + index;
-      if (source.kind !== "task" || covered.has(ref)) return [];
-      const key = noteKey(asset, source);
-      const edited = key in lesson.edits || key + "/status" in lesson.edits;
-      const text = taskText(asset, source);
-      if (curated && seen.has(text) && !edited) return [];
-      seen.add(text);
-      return [{ asset, source, ref }];
-    }),
-  );
+  type Group = {text: string; category: AssignmentCategory; sources: AssignmentSource[]};
+  const groups: Group[] = [];
+  const normalize = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+  const used = new Set<string>();
+  function add(group: Group) {
+    const key = normalize(group.text);
+    const existing = groups.find((item) => normalize(item.text) === key ||
+      group.sources.some(({ref}) => item.sources.some((previous) => previous.ref === ref)));
+    if (!existing) {
+      groups.push(group);
+      return;
+    }
+    if (existing.category !== group.category || normalize(existing.text) !== key) {
+      if (normalize(existing.text) !== key && !existing.text.includes(group.text))
+        existing.text += "\n另有一条可能冲突的要求：" + group.text;
+      existing.category = "review";
+    }
+    for (const ref of group.sources) {
+      if (!existing.sources.some((previous) => previous.ref === ref.ref)) existing.sources.push(ref);
+    }
+  }
+  for (const item of lesson.summary ?? []) {
+    if (item.kind !== "task" && item.kind !== "instruction") continue;
+    const matched = summarySources(lesson, item.sources);
+    const refs = matched.filter(({source}) => source.kind === "task" || source.kind === "instruction");
+    if (!refs.length) continue;
+    refs.forEach(({ref}) => used.add(ref));
+    const edited = refs.length === 1 ? lesson.edits[noteKey(refs[0].asset, refs[0].source)] : undefined;
+    add({text: edited ?? item.text, category: item.kind === "task" ? "homework" : "instruction", sources: refs});
+  }
+  for (const row of sources) {
+    if (used.has(row.ref)) continue;
+    const key = noteKey(row.asset, row.source);
+    const text = lesson.edits[key] ?? row.source.text;
+    const equivalent = groups.find((item) => normalize(item.text) === normalize(text) ||
+      item.sources.some((entry) => normalize(lesson.edits[noteKey(entry.asset, entry.source)] ?? entry.source.text) === normalize(text)));
+    if (equivalent) {
+      if (!equivalent.sources.some(({ref}) => ref === row.ref)) equivalent.sources.push(row);
+    } else {
+      add({ text, category: row.source.kind === "instruction" ? "instruction" : "review", sources: [row] });
+    }
+  }
+  return groups.map((group) => {
+    const keys = group.sources.map(({asset, source}) => noteKey(asset, source)).sort();
+    const statusKey = keys.find((key) => lesson.edits[key + "/assignment/status"] != null) ?? keys[0];
+    const categoryKey = keys.find((key) => lesson.edits[key + "/category"] != null) ?? statusKey;
+    const category = lesson.edits[categoryKey + "/category"] as AssignmentCategory | undefined;
+    const oldStates = [...new Set(keys.map((key) => lesson.edits[key + "/status"]).filter(Boolean))];
+    return {...group, statusKey, categoryKey,
+      id: lesson.id + "/" + statusKey,
+      category: category && Object.hasOwn(assignmentNames, category) ? category : group.category,
+      status: lesson.edits[statusKey + "/assignment/status"] ?? (oldStates.length === 1 ? oldStates[0] : "待确认"),
+    };
+  });
 }
 function sourceLocation(row?: Row) {
   if (row?.page) return "第 " + row.page + " 页";
@@ -258,9 +315,15 @@ function App() {
   } | null>(null);
   const [tab, setTab] = useState<LessonTab>(() => savedTab(selected));
   const [archived, setArchived] = useState(false);
+  const [assignmentFilter, setAssignmentFilter] = useState("homework");
+  const [assignmentProgress, setAssignmentProgress] = useState("all");
+  const [assignmentFeedback, setAssignmentFeedback] = useState("");
+  const [includeArchivedAssignments, setIncludeArchivedAssignments] = useState(false);
+  const [readVersion, setReadVersion] = useState(-1);
   const [statusFilter, setStatusFilter] = useState("全部");
   const [ascending, setAscending] = useState(false);
   const [audioId, setAudioId] = useState("");
+  const [audioOpen, setAudioOpen] = useState(false);
   const [playhead, setPlayhead] = useState(0);
   const [search, setSearch] = useState("");
   const [follow, setFollow] = useState(false);
@@ -283,6 +346,10 @@ function App() {
     play: boolean;
   } | null>(null);
   const mainArea = React.useRef<HTMLElement>(null);
+  const navigationFocus = React.useRef(false);
+  const [tutorPending, setTutorPending] = useState(false);
+  const [tutorError, setTutorError] = useState("");
+  const tutorRequest = React.useRef(0);
   const [signal, setSignal] = useState<{
     lesson: string;
     asset: string;
@@ -310,7 +377,9 @@ function App() {
   }, [theme]);
 
   const lastRevision = React.useRef(-1);
-  const [selectedRoot, setSelectedRoot] = useState("");
+  const [storageCandidate, setStorageCandidate] = useState<{path: string; kind: "existing" | "empty"} | null>(null);
+  const [storageError, setStorageError] = useState("");
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [checkVersion, setCheckVersion] = useState(0);
   const [checkError, setCheckError] = useState("");
   useEffect(() => {
@@ -425,6 +494,14 @@ function App() {
   }, [running.length]);
 
   function navigate(next: string) {
+    if (editing && !confirm("放弃尚未保存的转录修订？")) return;
+    if (editing) setEditing(null);
+    if (next !== view) navigationFocus.current = true;
+    if (next !== view) {
+      tutorRequest.current++;
+      setTutorPending(false);
+      setTutorError("");
+    }
     if (next !== "课堂") {
       setPanel(null);
       setSource(null);
@@ -438,6 +515,14 @@ function App() {
     setView(next);
   }
 
+  React.useLayoutEffect(() => {
+    if (!navigationFocus.current) return;
+    navigationFocus.current = false;
+    const heading = mainArea.current?.querySelector<HTMLElement>("h2");
+    if (heading) heading.tabIndex = -1;
+    (heading ?? mainArea.current)?.focus({preventScroll: true});
+  }, [view, lesson?.id]);
+
   function seekReady(asset: string) {
     const next = pendingSeek.current;
     const element = player.current;
@@ -449,6 +534,7 @@ function App() {
   }
 
   function jump(asset: Asset, time: number, play = true) {
+    setAudioOpen(true);
     pendingSeek.current = { asset: asset.id, time, play };
     setAudioId(asset.id);
     if (audio?.id === asset.id) seekReady(asset.id);
@@ -458,7 +544,7 @@ function App() {
     setPanel(null);
     requestAnimationFrame(() => {
       if (panelLauncher.current?.isConnected) panelLauncher.current.focus();
-      else pageHeading.current?.focus();
+      if (document.activeElement !== panelLauncher.current) pageHeading.current?.focus();
     });
   }
 
@@ -475,15 +561,14 @@ function App() {
     });
   }
 
-  function showSource(l: Lesson, a: Asset, index: number) {
+  function showSource(l: Lesson, a: Asset, index: number, play = false) {
     const row = rows(l, a)[index];
     if (l.id !== lesson?.id || view !== "课堂") pick(l);
     if (!panel)
       panelLauncher.current = document.activeElement as HTMLElement | null;
     setSource({ asset: a.id, row: index });
     setPanel("来源");
-    if (row?.start !== undefined && a.kind === "audio") jump(a, row.start);
-    if (a.kind !== "audio") setTab("资料");
+    if (play && row?.start !== undefined && a.kind === "audio") jump(a, row.start);
   }
 
   async function queueLesson(l: Pick<Lesson, "id" | "assets">, local = false) {
@@ -515,6 +600,7 @@ function App() {
     const v = await invoke<number>("revision");
     if (v !== lastRevision.current) {
       setData(await invoke<Catalog>("catalog"));
+      setCatalogLoaded(true);
       lastRevision.current = v;
     }
   }
@@ -538,13 +624,37 @@ function App() {
       setBusy(false);
     }
   }
+  async function storageAction(fn: () => Promise<unknown>) {
+    setStorageError("");
+    setBusy(true);
+    try {
+      await fn();
+      setData(await invoke<Catalog>("catalog"));
+    } catch (e) {
+      setStorageError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function checkStorage(path?: string) {
+    setStorageCandidate(null);
+    const candidate = path ?? await invoke<string | null>("choose_data");
+    if (candidate) setStorageCandidate(await invoke("inspect_data", { path: candidate }));
+  }
   function edit(l: Lesson, key: string, value: string) {
     return invoke("revise", { id: l.id, key, value });
   }
   function pick(l: Lesson) {
     if (view !== "课堂") returnView.current = view;
     if (l.id !== selected) {
+      tutorRequest.current++;
+      setTutorPending(false);
+      setTutorError("");
+      navigationFocus.current = true;
       setAudioId("");
+      setAudioOpen(false);
+      setReadVersion(-1);
       setPlayhead(0);
       setTab(savedTab(l.id));
       setOriginal(false);
@@ -554,12 +664,16 @@ function App() {
       setSource(null);
     }
     select(l.id);
+    if (view !== "课堂") navigationFocus.current = true;
     setView("课堂");
     setContext("");
     setAttachment(null);
     setAnswer("");
   }
   function ask(text: string, image: typeof attachment = null, draft = "") {
+    tutorRequest.current++;
+    setTutorPending(false);
+    setTutorError("");
     setAttachment(image);
     setQuestion(draft);
     setContext(text);
@@ -642,7 +756,7 @@ function App() {
   function curatedNote(l: Lesson, item: StudyNote, index: number) {
     const sources = summarySources(l, item.sources);
     return (
-      <article key={index}>
+      <article className="study-note" key={index}>
         {item.kind &&
           !["overview", "task", "uncertainty"].includes(item.kind) && (
             <strong>{labels[item.kind]}</strong>
@@ -730,8 +844,63 @@ function App() {
       </article>
     );
   }
+  function assignmentCard(l: Lesson, item: ReturnType<typeof classroomAssignments>[number]) {
+    const label = item.text.slice(0, 48);
+    return (
+      <article className="assignment-row" key={item.id}>
+        <div className="assignment-content">
+          <small>{assignmentNames[item.category]}</small>
+          <p>{item.text}</p>
+          <details>
+            <summary>查看来源</summary>
+            <div className="inline-actions">
+              {item.sources.map(({ref, asset, source}) => (
+                <button key={ref} onClick={() => showSource(l, asset, source.source)}>
+                  来源 · {asset.name} {sourceLocation(rows(l, asset)[source.source])}
+                </button>
+              ))}
+              <button onClick={() => { pick(l); ask(item.text); }}>就此提问</button>
+              <button onClick={() => {
+                const next = prompt("修订作业内容", item.text);
+                if (next?.trim()) action(() => edit(l, item.statusKey, next.trim()));
+              }}>修订</button>
+            </div>
+          </details>
+        </div>
+        <div className="assignment-fields">
+          <select aria-label={`分类 · ${label}`} value={item.category} disabled={busy || l.queued}
+            onChange={(event) => {
+              const value = event.target.value;
+              setAssignmentFeedback("");
+              action(async () => {
+                await edit(l, item.categoryKey + "/category", value);
+                setAssignmentFeedback("作业分类已保存。");
+              });
+            }}>
+            {Object.entries(assignmentNames).map(([key, name]) => <option value={key} key={key}>{name}</option>)}
+          </select>
+          <select aria-label={`任务状态 · ${label}`} value={item.status} disabled={busy || l.queued}
+            onChange={(event) => {
+              const value = event.target.value;
+              setAssignmentFeedback("");
+              action(async () => {
+                await edit(l, item.statusKey + "/assignment/status", value);
+                setAssignmentFeedback("作业状态已保存。");
+              });
+            }}>
+            {["待确认", "已确认", "已完成"].map((status) => <option key={status}>{status}</option>)}
+          </select>
+        </div>
+      </article>
+    );
+  }
+
   function markdown(l: Lesson) {
     const header = ["# " + l.course + " · " + l.title, l.date];
+    const tasks = classroomAssignments(l).map((item) =>
+      "- " + assignmentNames[item.category] + " · " + item.text + " · " + item.status +
+      " [来源 " + item.sources.map(({asset, source}) => asset.name + " · " + sourceLocation(rows(l, asset)[source.source])).join("；") + "]",
+    );
     function entry(item: StudyNote) {
       const refs = summarySources(l, item.sources).map(
         ({ asset, source }) =>
@@ -747,22 +916,12 @@ function App() {
       );
     }
     if (l.summary_version === 2 && l.summary) {
-      const tasks = l.summary.filter((item) => item.kind === "task");
-      const remainingTasks = otherTaskNotes(l, tasks).map(
-        ({ asset, source, ref }) =>
-          entry({
-            kind: "task",
-            text: l.edits[noteKey(asset, source)] ?? source.text,
-            sources: [ref],
-          }),
-      );
       const overview = l.summary.filter((item) => item.kind === "overview");
       const uncertain = l.summary.filter((item) => item.kind === "uncertainty");
       return [
         ...header,
         "## 作业与要求",
-        ...tasks.map(entry),
-        ...remainingTasks,
+        ...tasks,
         ...(overview.length ? ["## 课堂速览", ...overview.map(entry)] : []),
         ...[...studyTopics(l.summary)].flatMap(([title, items]) => [
           "## " + title,
@@ -773,10 +932,11 @@ function App() {
     }
     return [
       ...header,
+      ...(tasks.length ? ["## 作业与要求", ...tasks] : []),
       ...(l.summary ?? []).map(entry),
       ...l.assets.flatMap((a) => [
         "## " + a.name,
-        ...notes(l, a).map(
+        ...notes(l, a).filter((n) => n.kind !== "task" && n.kind !== "instruction").map(
           (n) =>
             "- " +
             labels[n.kind] +
@@ -802,7 +962,8 @@ function App() {
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        action(async () => {
+        if (tutorPending) return;
+        void (async () => {
           if (
             cloud &&
             !confirm(
@@ -814,16 +975,24 @@ function App() {
             )
           )
             return;
-          setAnswer(
-            await invoke("tutor", {
+          const request = ++tutorRequest.current;
+          setTutorPending(true);
+          setTutorError("");
+          try {
+            const result = await invoke<string>("tutor", {
               context,
               question,
               cloud,
               route: cloud ? { ...route, session: tutorSession.current } : null,
               attachment: attachment?.ref ?? null,
-            }),
-          );
-        });
+            });
+            if (tutorRequest.current === request) setAnswer(result);
+          } catch (error) {
+            if (tutorRequest.current === request) setTutorError(String(error));
+          } finally {
+            if (tutorRequest.current === request) setTutorPending(false);
+          }
+        })();
       }}
     >
       {view === "答疑" && <h2>课堂答疑</h2>}
@@ -865,8 +1034,10 @@ function App() {
         />{" "}
         使用云端 {provider} · {model}
       </label>
-      <button disabled={busy}>提问</button>
-      <div aria-live="polite">
+      <button className="primary" disabled={tutorPending}>{tutorPending ? "正在回答…" : "提问"}</button>
+      <div role="alert">{tutorError}</div>
+      <p role="status">{tutorPending ? "正在生成补充讲解。" : answer ? "补充讲解已就绪。" : ""}</p>
+      <div>
         {answer && (
           <>
             <h3>AI 补充讲解</h3>
@@ -898,7 +1069,8 @@ function App() {
     );
   }
 
-  function lessonTools(l: Lesson) {
+  function lessonTools(l: Lesson, inDetail = false) {
+    const studyReady = l.status === "完成" && !l.summary_dirty;
     return (
       <details className="lesson-tools">
         <summary>更多操作</summary>
@@ -912,6 +1084,12 @@ function App() {
           >
             重命名
           </button>
+          {inDetail && studyReady && !l.archived_at && <>
+            <button disabled={busy || l.queued} onClick={() => action(() => queueLesson(l))}>处理课堂</button>
+            <button disabled={busy || l.queued} onClick={() => action(() => invoke("import_lesson", { ...l }))}>
+              补充资料
+            </button>
+          </>}
           <button
             onClick={() =>
               action(() => invoke("export_text", { text: markdown(l) }))
@@ -1216,22 +1394,30 @@ function App() {
       : undefined;
 
   return (
-    <main className="app-shell">
+    <div className="app-shell">
+      <a className="skip-link" href="#current-page" onClick={(event) => {
+        event.preventDefault();
+        mainArea.current?.focus();
+      }}>跳到当前页面</a>
       <aside className="app-sidebar">
-        <h1>课堂学习伴侣</h1>
+        <h1><span className="app-mark" aria-hidden="true" />课堂学习伴侣</h1>
         <button
           className="primary import-button"
+          aria-current={view === "导入" ? "page" : undefined}
           onClick={() => navigate("导入")}
         >
           导入课堂
         </button>
         <nav aria-label="应用导航">
-          {["首页", "课程库", "课堂", "作业", "处理中心", "答疑"].map((v) => (
+          {["首页", "课程库", "作业", "课堂", "处理中心", "答疑"].map((v) => (
             <button
               key={v}
+              data-page={v}
+              aria-label={v}
               aria-current={v === view ? "page" : undefined}
               onClick={() => navigate(v)}
             >
+              <span className="nav-icon" aria-hidden="true">{navigationIcons[v]}</span>
               {v}
               {v === "处理中心" && running.length > 0
                 ? " · " + running.length
@@ -1247,8 +1433,10 @@ function App() {
           设置
         </button>
       </aside>
-      <section
+      <main
         className="app-main"
+        id="current-page"
+        tabIndex={-1}
         ref={mainArea}
         aria-label="当前页面"
         onScroll={(e) => {
@@ -1261,8 +1449,13 @@ function App() {
         <div role="alert">{error}</div>
         {view === "首页" && (
           <>
-            <h2>{activeLessons.length ? "学习首页" : "开始第一节课堂"}</h2>
-            {!activeLessons.length && (
+            <h2>{!catalogLoaded || activeLessons.length ? "学习首页" : "开始第一节课堂"}</h2>
+            {data.storage?.message && <div className="inline-actions">
+              <p role="status">{data.storage.message}</p>
+              <button className="link-button" onClick={() => navigate("设置")}>查看存储设置</button>
+            </div>}
+            {!catalogLoaded && !error && <p role="status">正在读取课堂库…</p>}
+            {catalogLoaded && !activeLessons.length && (
               <>
                 <p>选一段录音，可同时导入课件或板书。</p>
                 <button className="primary" onClick={() => navigate("导入")}>
@@ -1526,14 +1719,14 @@ function App() {
                       {lesson.title}
                     </h2>
                   </div>
-                  {lessonTools(lesson)}
+                  {lessonTools(lesson, true)}
                 </header>
-                <p role="status">{lesson.status ?? "待处理"}</p>
+                <p className="lesson-state" role="status">{lesson.status ?? "待处理"}{lesson.summary_dirty && lesson.summary ? " · 上一版笔记可读" : ""}</p>
                 <div className="inline-actions">
                   {!lesson.archived_at && (
                     <>
-                      <button
-                        className="primary"
+                      {lesson.status !== "完成" && <button
+                        className={!lesson.summary || lesson.summary_dirty ? "primary" : undefined}
                         disabled={busy || lesson.queued}
                         onClick={() => action(() => queueLesson(lesson))}
                       >
@@ -1541,8 +1734,8 @@ function App() {
                           ? "正在处理或排队"
                           : lesson.status?.startsWith("处理暂停")
                             ? "重试处理"
-                            : "处理课堂"}
-                      </button>
+                            : lesson.summary_dirty ? "更新笔记" : "处理课堂"}
+                      </button>}
                       {localOffer === lesson.id && (
                         <button
                           disabled={busy || lesson.queued}
@@ -1553,17 +1746,22 @@ function App() {
                           改为本地处理
                         </button>
                       )}
-                      <button
+                      {lesson.status !== "完成" && <button
                         disabled={busy || lesson.queued}
                         onClick={() =>
                           action(() => invoke("import_lesson", { ...lesson }))
                         }
                       >
                         补充资料
-                      </button>
+                      </button>}
                     </>
                   )}
                   <button onClick={() => ask("")}>课堂答疑</button>
+                  {audio && tab !== "转录" && <button className="link-button" aria-pressed={audioOpen}
+                    onClick={() => {
+                      if (audioOpen) player.current?.pause();
+                      setAudioOpen(!audioOpen);
+                    }}>{audioOpen ? "收起录音" : "录音"}</button>}
                 </div>
                 {lesson.status !== "完成" && (
                   <StatusDetails lesson={lesson} signal={signal} />
@@ -1588,7 +1786,7 @@ function App() {
                     ))}
                   </div>
                   {audio && (
-                    <div className="player">
+                    <div className="player" hidden={!audioOpen && tab !== "转录"}>
                       <label>
                         录音
                         <select
@@ -1629,34 +1827,60 @@ function App() {
                 {tab === "笔记" && (
                   <div className="reading-column" style={{ fontSize: font }}>
                     {(() => {
+                      const previous = lesson.note_versions?.[readVersion];
                       const curated =
                         lesson.summary_version === 2
                           ? lesson.summary
                           : undefined;
-                      const tasks =
-                        curated?.filter((item) => item.kind === "task") ?? [];
-                      const otherTasks = otherTaskNotes(
-                        lesson,
-                        curated ? tasks : undefined,
-                      ).map(({ asset, source }) => note(lesson, asset, source));
+                      const tasks = classroomAssignments(lesson);
+                      const homework = tasks.filter((item) => item.category === "homework");
                       return (
                         <>
-                          <h3>作业与要求</h3>
-                          {tasks.map((item, index) =>
-                            curatedNote(lesson, item, index),
-                          )}
-                          {otherTasks}
-                          {!tasks.length && !otherTasks.length && (
+                          {!!lesson.note_versions?.length && <label className="note-version">
+                            笔记版本
+                            <select value={readVersion} onChange={(event) => setReadVersion(Number(event.target.value))}>
+                              <option value="-1">当前可读版本</option>
+                              {lesson.note_versions.map((version, index) => (
+                                <option value={index} key={index}>历史版本 {index + 1}{version.created_at ? " · " + version.created_at + " UTC" : ""}</option>
+                              ))}
+                            </select>
+                          </label>}
+                          {previous ? <section className="history-notes">
+                            <h3>历史笔记</h3>
+                            {previous.summary.length === 0 && <p>此版本没有笔记条目。</p>}
+                            {previous.summary.map((item, index) => (
+                              <article className="study-note" key={index}>
+                                <h4>{item.topic ?? labels[item.kind ?? "overview"]}</h4>
+                                <p>{item.text}</p>
+                                {summarySources({...lesson, summary_sources: previous.sources}, item.sources).map(({ref, asset, source}) => (
+                                  <button key={ref} onClick={() => showSource(lesson, asset, source.source)}>
+                                    来源 · {asset.name} {sourceLocation(rows(lesson, asset)[source.source])}
+                                  </button>
+                                ))}
+                              </article>
+                            ))}
+                          </section> : <>
+                          <h3>课后作业</h3>
+                          <p className="quiet-feedback" role="status">{assignmentFeedback}</p>
+                          {homework.map((item) => assignmentCard(lesson, item))}
+                          {!homework.length && (
                             <p>
                               {lesson.assets.length > 0 &&
                               lesson.assets.every(
                                 (asset) =>
                                   lesson.results[asset.id + "/notes"] != null,
                               )
-                                ? "已完成提取，未发现作业。"
+                                ? "没有已确定的课后作业。"
                                 : "作业尚未提取完成。"}
                             </p>
                           )}
+                          {(["review", "instruction"] as const).map((kind) => {
+                            const items = tasks.filter((item) => item.category === kind);
+                            return items.length > 0 && <details className="assignment-group" key={kind}>
+                              <summary>{assignmentNames[kind]} · {items.length}</summary>
+                              {items.map((item) => assignmentCard(lesson, item))}
+                            </details>;
+                          })}
                           <div role="status">
                             {copyStatus?.lesson === lesson.id &&
                               copyStatus.message}
@@ -1721,6 +1945,7 @@ function App() {
                               );
                             },
                           )}
+                          </>}
                         </>
                       );
                     })()}
@@ -1909,26 +2134,42 @@ function App() {
         {view === "作业" && (
           <>
             <h2>课堂作业</h2>
-            {data.lessons.map((l) => {
-              const tasks = l.assets.flatMap((a) =>
-                notes(l, a)
-                  .filter((n) => n.kind === "task")
-                  .map((n) => note(l, a, n)),
-              );
-              return (
-                tasks.length > 0 && (
-                  <div key={l.id}>
-                    <h3>
-                      {l.course} · {l.title}
-                    </h3>
-                    {tasks}
-                  </div>
-                )
-              );
-            })}
-            {!data.lessons.some((l) =>
-              l.assets.some((a) => notes(l, a).some((n) => n.kind === "task")),
-            ) && <p>暂无已提取的任务。</p>}
+            <div className="inline-actions assignment-toolbar">
+              <label>查看{" "}
+                <select value={assignmentFilter} onChange={(event) => setAssignmentFilter(event.target.value)}>
+                  <option value="homework">课后作业</option>
+                  <option value="review">待核对</option>
+                  <option value="instruction">随堂要求</option>
+                  <option value="all">全部</option>
+                </select>
+              </label>
+              <label>进度{" "}
+                <select value={assignmentProgress} onChange={(event) => setAssignmentProgress(event.target.value)}>
+                  <option value="all">全部进度</option>
+                  <option value="open">未完成</option>
+                  <option value="done">已完成</option>
+                </select>
+              </label>
+              <label><input type="checkbox" checked={includeArchivedAssignments}
+                onChange={(event) => setIncludeArchivedAssignments(event.target.checked)} /> 包含已归档课堂</label>
+            </div>
+            <p className="quiet-feedback" role="status">{assignmentFeedback}</p>
+            {(() => {
+              const groups = data.lessons.filter((l) => includeArchivedAssignments || !l.archived_at)
+                .map((l) => ({lesson: l, items: classroomAssignments(l)
+                  .filter((item) => assignmentFilter === "all" || item.category === assignmentFilter)
+                  .filter((item) => assignmentProgress === "all" || ((item.status === "已完成") === (assignmentProgress === "done")))}))
+                .filter(({items}) => items.length > 0);
+              if (!groups.length) return <p>此筛选下暂无条目。可切换到待核对或全部查看其他要求。</p>;
+              return groups.map(({lesson: l, items}) => (
+                <section className="assignment-section" key={l.id}>
+                  <h3><button className="link-button" onClick={() => { pick(l); setTab("笔记"); }}>
+                    {l.course} · {l.title}{l.archived_at ? " · 已归档" : ""}
+                  </button></h3>
+                  {items.map((item) => assignmentCard(l, item))}
+                </section>
+              ));
+            })()}
           </>
         )}
         {view === "答疑" && tutorForm}
@@ -1971,18 +2212,39 @@ function App() {
             <div className="settings-group">
               <h3>数据与存储</h3>
               <p>应用版本 {data.version ?? "读取中"}</p>
-              <p>数据目录 · {data.root}</p>
+              <p>当前课堂库 · {data.root}</p>
+              {data.storage?.message && <p role="status">{data.storage.message}</p>}
+              {data.storage?.overridden && <p>当前目录由环境变量指定。</p>}
               <button
-                onClick={() =>
-                  action(async () => {
-                    const folder = await invoke<string | null>("choose_data");
-                    if (folder) setSelectedRoot(folder);
-                  })
-                }
+                disabled={busy || data.storage?.overridden}
+                onClick={() => storageAction(() => checkStorage())}
               >
-                选择数据根目录
+                检查其他目录
               </button>
-              {selectedRoot && <p role="status">重启后使用 {selectedRoot}</p>}
+              {data.storage?.previous && (
+                <button disabled={busy || data.storage.overridden}
+                  onClick={() => storageAction(() => checkStorage(data.storage?.previous))}>选择上一个课堂库</button>
+              )}
+              {storageCandidate && <div className="storage-confirm">
+                <h4>{storageCandidate.kind === "empty" ? "创建空课堂库" : "打开现有课堂库"}</h4>
+                <p>{storageCandidate.path}</p>
+                <p>下一次启动时生效。当前课堂库、素材及任务保留在原位置。</p>
+                <div className="inline-actions">
+                  <button onClick={() => setStorageCandidate(null)} disabled={busy}>取消</button>
+                  <button className="primary" disabled={busy}
+                    onClick={() => storageAction(async () => {
+                      await invoke("stage_data", { path: storageCandidate.path, initialize: storageCandidate.kind === "empty" });
+                      setStorageCandidate(null);
+                    })}>确认，下次启动时切换</button>
+                </div>
+              </div>}
+              {data.storage?.pending && <>
+                <p role="status">待重启切换到 · {data.storage.pending}</p>
+                <button disabled={busy || data.storage.overridden}
+                  onClick={() => storageAction(() => invoke("cancel_data_switch"))}>撤销待切换</button>
+              </>}
+              <div role="alert">{storageError}</div>
+              {busy && <p role="status">正在执行设置操作…</p>}
               <p>
                 切换数据目录需要重启，文件保留在当前所在位置。课堂详情的更多操作可导出笔记和转录。
               </p>
@@ -2236,8 +2498,8 @@ function App() {
             </div>
           </>
         )}
-      </section>
-    </main>
+      </main>
+    </div>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

@@ -1,6 +1,6 @@
 {
   "productName": "AI Classroom Companion",
-  "version": "1.0.0-rc.2",
+  "version": "1.0.0",
   "identifier": "local.jim.aiclassroom",
   "build": {
     "frontendDist": "../dist",

@@ -1,6 +1,6 @@
 use super::worker::call_worker;
 use super::{err, validate_route, Result, Store};
-use classroom_storage::{load, save};
+use classroom_storage::{load, publish_notes, save};
 use serde_json::{json, Value};
 use tauri::{Manager, State};
 
@@ -104,7 +104,9 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
                                  if rev["key"]!=key {continue}
                                  for n in rev["old"].as_array().into_iter().flatten(){
                                     let k=format!("{aid}/note/{}",json!([n["kind"],n["source"],n["text"]]));
-                                    if (!current["edits"][&k].is_null() || !current["edits"][format!("{k}/status")].is_null()) && !new.contains(n){new.push(n.clone());}
+                                    if ["", "/status", "/category", "/assignment/status"].iter()
+                                        .any(|suffix| !current["edits"][format!("{k}{suffix}")].is_null())
+                                        && !new.contains(n) { new.push(n.clone()); }
                                  }
                                  break
                               }
@@ -125,7 +127,9 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
         }
         let db = state.db.lock().map_err(err)?;
         let mut current = load(&db, &id)?;
-        if current["summary"].is_null() && current["assets"] == initial["assets"] {
+        if (current["summary"].is_null() || current["summary_dirty"] == true)
+            && current["assets"] == initial["assets"]
+        {
             current["active_step"] = json!("summary");
             current["status"] = json!(format!("处理中 {total}/{total} · 整理整课笔记"));
             save(&db, &current)?;
@@ -135,8 +139,8 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
             let mut latest = load(&db, &id)?;
             match output {
                 Ok(summary) if latest["assets"] == current["assets"] && latest["edits"] == current["edits"] => {
-                    latest["summary"] = summary;
-                    latest["summary_version"] = json!(2);
+                    let timestamp = db.query_row("SELECT CURRENT_TIMESTAMP", [], |r| r.get(0)).map_err(err)?;
+                    publish_notes(&mut latest, summary, timestamp);
                     latest["active_step"] = Value::Null;
                     latest["status"] = json!("完成")
                 }

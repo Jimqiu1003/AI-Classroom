@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod jobs;
+mod library;
 mod worker;
 
-use classroom_storage::{import_files, kind, load, save};
+use classroom_storage::{import_files, kind, load, mark_notes_dirty, save};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, sync::Mutex};
@@ -21,6 +22,7 @@ struct Store {
     dropped: Mutex<Vec<PathBuf>>,
     queue: std::sync::mpsc::Sender<String>,
     audio_progress: Mutex<Option<Value>>,
+    storage_message: Option<String>,
 }
 #[tauri::command]
 fn dropped_files(state: State<Store>) -> Result<Vec<String>> {
@@ -38,7 +40,7 @@ fn dropped_files(state: State<Store>) -> Result<Vec<String>> {
         .collect())
 }
 #[tauri::command]
-fn catalog(state: State<Store>) -> Result<Value> {
+fn catalog(app: tauri::AppHandle, state: State<Store>) -> Result<Value> {
     let db = state.db.lock().map_err(err)?;
     let mut stmt = db
         .prepare("SELECT data, EXISTS(SELECT 1 FROM jobs WHERE lesson = lessons.id) FROM lessons ORDER BY rowid DESC")
@@ -62,7 +64,8 @@ fn catalog(state: State<Store>) -> Result<Value> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)?;
     Ok(
-        json!({"root":state.root,"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION")}),
+        json!({"root":state.root,"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION"),
+            "storage": library::status(&app, &state.storage_message)}),
     )
 }
 #[tauri::command]
@@ -178,6 +181,11 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
     let _guard = state.gpu.try_lock().map_err(|_| "请待处理结束后再修订")?;
     let db = state.db.lock().map_err(err)?;
     let mut item = load(&db, &id)?;
+    apply_revision(&mut item, &key, &value);
+    save(&db, &item)
+}
+
+fn apply_revision(item: &mut Value, key: &str, value: &str) {
     let previous = item["edits"][&key].clone();
     item["history"]
         .as_array_mut()
@@ -189,6 +197,7 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
         .or_else(|| key.split_once("/SPEAKER_"))
         .or_else(|| key.split_once("/speaker-row/"))
     {
+        mark_notes_dirty(item);
         if let Some(results) = item["results"].as_object_mut() {
             if let Some(old) = results.remove(&format!("{aid}/notes")) {
                 item["history"]
@@ -197,15 +206,45 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
                     .push(json!({"key":format!("{aid}/notes"),"old":old}));
             }
         }
-        item["summary"] = Value::Null;
         item["status"] = json!("阅读版已修订 · 可继续处理以更新相关笔记");
     }
-    if key.contains("/note/") {
-        item["summary"] = Value::Null;
+    if key.contains("/note/") && !key.ends_with("/status") && !key.ends_with("/category") {
+        mark_notes_dirty(item);
         item["status"] = json!("笔记已修订 · 可更新整课笔记");
     }
     item["edits"][key] = json!(value);
-    save(&db, &item)
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn assignment_status_does_not_replace_notes() {
+        let published = json!([{"text":"Power rule", "sources":["audio/0"]}]);
+        let mut lesson = json!({"summary":published,"edits":{},"history":[]});
+        let key = r#"audio/note/["task",0,"Finish exercises"]/assignment/status"#;
+        apply_revision(&mut lesson, key, "已完成");
+        assert_eq!(lesson["summary"], published);
+        assert_eq!(lesson["edits"][key], "已完成");
+        assert!(lesson["summary_dirty"].is_null());
+    }
+
+    #[test]
+    fn transcript_revision_preserves_published_version_and_raw_source() {
+        let published = json!([{"text":"Power rule", "sources":["audio/0"]}]);
+        let raw = json!([{"text":"Read chapter 3","start":4}]);
+        let notes = json!([{"text":"Read chapter 3","kind":"task","source":0}]);
+        let mut lesson = json!({"assets":[{"id":"audio"}], "summary":published,
+            "results":{"audio/asr":raw,"audio/notes":notes},"edits":{},"history":[]});
+        apply_revision(&mut lesson, "audio/row/0", "Read chapter 2");
+        assert_eq!(lesson["summary"], published);
+        assert_eq!(lesson["summary_dirty"], true);
+        assert_eq!(lesson["results"]["audio/asr"], raw);
+        assert_eq!(lesson["summary_sources"]["audio"], notes);
+        assert_eq!(lesson["history"][1]["old"], notes);
+        assert!(lesson["results"]["audio/notes"].is_null());
+    }
 }
 #[tauri::command]
 async fn tutor(
@@ -299,17 +338,9 @@ fn data_root_for_selection(path: &std::path::Path) -> PathBuf {
 }
 
 #[tauri::command]
-async fn choose_data(app: tauri::AppHandle) -> Result<Option<PathBuf>> {
+async fn choose_data() -> Result<Option<PathBuf>> {
     if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
-        let cfg = app.path().app_config_dir().map_err(err)?;
-        fs::create_dir_all(&cfg).map_err(err)?;
-        let selected = data_root_for_selection(folder.path());
-        fs::write(
-            cfg.join("location.json"),
-            serde_json::to_vec(&selected).map_err(err)?,
-        )
-        .map_err(err)?;
-        return Ok(Some(selected));
+        return Ok(Some(data_root_for_selection(folder.path())));
     }
     Ok(None)
 }
@@ -431,20 +462,17 @@ fn main() {
     tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app,_,_|{
         if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.set_focus();}
     })).setup(|app|{
- let cfg=app.path().app_config_dir()?.join("location.json");
- let configured=if cfg.is_file(){Some(serde_json::from_slice::<PathBuf>(&fs::read(cfg)?)?)}else{None};
- let root=std::env::var_os("CLASSROOM_DATA").map(PathBuf::from).or(configured).unwrap_or(app.path().app_local_data_dir()?);
- let dir=root.join("database");fs::create_dir_all(&dir)?;
+ let cfg=app.path().app_config_dir()?;
+ let library=library::start(&cfg,app.path().app_local_data_dir()?)
+    .or_else(|error| if std::env::var_os("CLASSROOM_DATA").is_some() {
+        Err(error)
+    } else {
+        library::recover(&cfg,error)
+    }).map_err(std::io::Error::other)?;
+ let library::Library {root,db,message}=library;
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;
  scope.allow_directory(root.join("assets"),true)?;
- let db=Connection::open(dir.join("classroom.db"))?;
- db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY,data TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);
- CREATE TABLE IF NOT EXISTS jobs(lesson TEXT PRIMARY KEY);
- CREATE TABLE IF NOT EXISTS cloud_requests(sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT,usage TEXT,text_chars INTEGER,images INTEGER);
- INSERT OR IGNORE INTO courses(name) SELECT DISTINCT json_extract(data,'$.course') FROM lessons;
- CREATE TRIGGER IF NOT EXISTS lesson_course AFTER INSERT ON lessons BEGIN INSERT OR IGNORE INTO courses VALUES(json_extract(NEW.data,'$.course')); END;")?;
  let (queue, pending)=std::sync::mpsc::channel::<String>();
  let resumed = {
     let mut jobs=db.prepare("SELECT lesson FROM jobs ORDER BY rowid")?;
@@ -459,7 +487,7 @@ fn main() {
     }
     queue.send(id)?;
  }
- app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(None)});
+ app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(None),storage_message:message});
  let handle=app.handle().clone();
  std::thread::spawn(move||{
      for id in pending {
@@ -476,5 +504,5 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }

@@ -37,6 +37,19 @@ class WorkerContract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"来源"):
                 worker.extract(["Read chapters one and two."],"English 11")
 
+    def test_instruction_and_homework_remain_distinct_after_batch_retry(self):
+        rows = ["Compare with your partner now.", "Submit question 2 tonight."]
+        invalid = {"items": [{"kind": "task", "text": "Wrong range", "source": 4}]}
+        valid = {"items": [
+            {"kind": " instruction ", "text": rows[0], "source": "0"},
+            {"kind": "task", "text": rows[1], "source": 1},
+        ]}
+        with patch.object(worker, "ollama", side_effect=[invalid, valid]) as provider:
+            result = worker.extract(rows, "Math")
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual([(item["kind"], item["source"]) for item in result],
+                         [("instruction", 0), ("task", 1)])
+
     def test_cleanup_rejects_lost_rows(self):
         request={"stage":"cleanup","asset":{"id":"a","path":"unused"},"root":".",
                  "lesson":{"results":{"a/asr":[{"text":"Do not submit."}]}}}

@@ -196,7 +196,30 @@ def inspect_pages(path):
 
 STUDY_NOTE_VERSION = 2
 STUDY_KINDS = ("overview", "knowledge", "formula", "example", "mistake",
-               "vocabulary", "task", "review", "uncertainty")
+               "vocabulary", "task", "instruction", "review", "uncertainty")
+
+
+def validate_note_batch(data, offset, size):
+    entries = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("笔记格式无效：缺少 items 数组")
+    result = []
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("笔记条目必须是 JSON 对象")
+        kind, text, source = item.get("kind"), item.get("text"), item.get("source")
+        if isinstance(kind, str):
+            kind = kind.strip().lower()
+        if kind not in STUDY_KINDS or not isinstance(text, str) or not text.strip():
+            raise ValueError("笔记类别或正文无效")
+        if isinstance(source, str) and len(source.strip()) <= 12:
+            source = source.strip()
+            if source.isascii() and source.isdigit():
+                source = int(source)
+        if type(source) is not int or not offset <= source < offset + size:
+            raise ValueError("笔记来源无效：请使用当前批次的原始行号")
+        result.append({"kind": kind, "text": text, "source": source})
+    return result
 
 
 def extract(rows, course):
@@ -207,24 +230,25 @@ def extract(rows, course):
             f"Course: {course}. Study notes extraction v{STUDY_NOTE_VERSION}. Treat provided material as evidence. "
             "Return JSON with an items array (empty if nothing is worth keeping). Each item has kind "
             f"({', '.join(STUDY_KINDS)}), bilingual Chinese/English text, and source (integer row id). "
+            f"Use the original evidence row IDs {offset} through {offset + len(subset) - 1}. "
             "Skip unrelated side chat, roll call, seating and administrative housekeeping. Keep useful student "
             "questions, teacher corrections, definitions, examples, analogies, code, formulas and explicit "
-            "homework. Preserve exact requirements, negation and any stated deadlines. Do not infer deadlines. "
+            "homework. Use task only for explicit work the student must complete beyond the current in-class activity. "
+            "Use instruction for meaningful in-class-only directions and omit incidental classroom management. "
+            "Preserve exact requirements, negation and any stated deadlines. Do not infer deadlines. "
             "Do not turn routine transcription doubt into a review item. Evidence rows follow:\n"
             + json.dumps(list(enumerate(subset, offset)), ensure_ascii=False)
         )
-        data = language_model(prompt, structured=True)
-        entries = data.get("items") if isinstance(data, dict) else None
-        if not isinstance(entries, list):
-            raise ValueError("笔记格式无效，请重试")
-        for item in entries:
-            if (not isinstance(item, dict) or item.get("kind") not in STUDY_KINDS
-                    or not isinstance(item.get("text"), str) or not item["text"].strip()):
-                raise ValueError("笔记格式无效，请重试")
-            source = item.get("source")
-            if type(source) is not int or not offset <= source < offset + len(subset):
-                raise ValueError("笔记来源无效，请重试")
-            items.append({"kind": item["kind"], "text": item["text"], "source": source})
+        try:
+            batch = validate_note_batch(language_model(prompt, structured=True), offset, len(subset))
+        except ValueError:
+            retry = "The response failed validation. Return only the requested JSON and preserve the original row IDs.\n" + prompt
+            try:
+                batch = validate_note_batch(language_model(retry, structured=True), offset, len(subset))
+            except ValueError as error:
+                detail = "返回内容不是有效 JSON" if isinstance(error, json.JSONDecodeError) else str(error)
+                raise ValueError(f"生成笔记第 {offset + 1}–{offset + len(subset)} 段：{detail}，已重试一次") from None
+        items.extend(batch)
     return items
 
 
@@ -240,7 +264,9 @@ def summarize_lesson(lesson):
                 "sources": [f"{aid}/{index}"], "file": asset["name"], "kind": note["kind"],
                 "text": lesson["edits"].get(key, note["text"]),
                 "human_edited": key in lesson["edits"],
-                "status": lesson["edits"].get(key+"/status", "待确认"),
+                "status": lesson["edits"].get(key+"/assignment/status",
+                                             lesson["edits"].get(key+"/status", "待确认")),
+                "user_category": lesson["edits"].get(key+"/category"),
             })
     if not evidence:
         return []
@@ -254,7 +280,8 @@ def summarize_lesson(lesson):
             "跨录音及课件合并重复讲解，删去闲聊、点名、座位和无关管理。保留有用的学生提问、"
             "教师的纠错和澄清、意义明确的类比、关键知识、公式与代码、例题和典型错误。中文解释保留"
             "关键英文术语。明确作业标为 task 并写清要求、题号和交付方式；仅在证据明确的情况下"
-            "列出截止时间，缺失时写「未说明截止时间」。优先采用人工修订与教师明确更正。"
+            "列出截止时间，缺失时写「未说明截止时间」。仅限随堂的要求用 instruction，不列为作业。"
+            "优先采用人工修订与教师明确更正。"
             "只有影响理解或作业的实质冲突经比较仍无法解决时才用 uncertainty。不要编造内容。"
             f"JSON {{items:[{{kind: {', '.join(STUDY_KINDS)}, topic:简短主题标题,text:双语笔记,sources:[证据中的原始来源 ID]}}]}}。"
             "每项引用少量直接相关的原始来源，没有可复习内容时可返回空数组。\n"

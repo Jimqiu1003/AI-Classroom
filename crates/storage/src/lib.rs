@@ -19,6 +19,53 @@ pub fn save(db: &Connection, lesson: &Value) -> Result<()> {
     db.execute("INSERT INTO lessons(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![lesson["id"].as_str(),lesson.to_string()]).map_err(err)?;
     Ok(())
 }
+
+// Capture source notes before invalidating any of their positional indices.
+pub fn mark_notes_dirty(lesson: &mut Value) {
+    if lesson["summary"].is_array() {
+        if !lesson["summary_sources"].is_object() {
+            lesson["summary_sources"] = note_sources(lesson);
+        }
+        lesson["summary_dirty"] = json!(true);
+    }
+}
+
+fn note_sources(lesson: &Value) -> Value {
+    let mut sources = serde_json::Map::new();
+    for asset in lesson["assets"].as_array().into_iter().flatten() {
+        if let Some(id) = asset["id"].as_str() {
+            let notes = &lesson["results"][format!("{id}/notes")];
+            if notes.is_array() {
+                sources.insert(id.to_owned(), notes.clone());
+            }
+        }
+    }
+    Value::Object(sources)
+}
+
+pub fn publish_notes(lesson: &mut Value, summary: Value, timestamp: String) {
+    if lesson["summary"].is_array() {
+        let previous = json!({
+            "summary": lesson["summary"],
+            "version": lesson["summary_version"],
+            "created_at": lesson["summary_created_at"],
+            "sources": if lesson["summary_sources"].is_object() {
+                lesson["summary_sources"].clone()
+            } else {
+                note_sources(lesson)
+            },
+        });
+        if !lesson["note_versions"].is_array() {
+            lesson["note_versions"] = json!([]);
+        }
+        lesson["note_versions"].as_array_mut().unwrap().push(previous);
+    }
+    lesson["summary"] = summary;
+    lesson["summary_version"] = json!(2);
+    lesson["summary_created_at"] = json!(timestamp);
+    lesson["summary_sources"] = note_sources(lesson);
+    lesson["summary_dirty"] = json!(false);
+}
 pub fn kind(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "wav" | "mp3" | "m4a" => Some("audio"),
@@ -96,7 +143,7 @@ pub fn import_files(
                 json!({"id":aid,"name":name,"kind":category,"path":dest,"size":size,"sha256":hash}),
             );
         }
-        lesson["summary"] = Value::Null;
+        mark_notes_dirty(&mut lesson);
         lesson["status"] = json!("待处理");
         save(db, &lesson)?;
         Ok(sid)
