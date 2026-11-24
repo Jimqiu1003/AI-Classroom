@@ -16,7 +16,12 @@ if (!(Test-Path $py)) {
 }
 & $py -m pip install $wheel.FullName 'https://download.pytorch.org/whl/cu128/torchaudio-2.9.1%2Bcu128-cp312-cp312-win_amd64.whl' 'torchcodec>=0.8,<0.9'
 if ($LASTEXITCODE) { throw 'GPU dependency install failed.' }
-& $py -m pip install qwen-asr 'pyannote.audio>=4,<5' faster-whisper PyMuPDF Pillow pillow-heif keyring imageio-ffmpeg
+# Expose the CUDA DLLs shipped by PyTorch to CTranslate2 in this venv.
+$cudaPathFile = Join-Path $envPath 'Lib/site-packages/classroom_cuda.pth'
+$cudaPath = 'import os, sys; os.environ["PATH"] = os.path.join(sys.prefix, "Lib", "site-packages", "torch", "lib") + os.pathsep + os.environ.get("PATH", "")'
+Set-Content -LiteralPath $cudaPathFile -Value $cudaPath -Encoding ascii
+# faster-whisper 1.2.1 still uses the audio metadata argument removed by PyAV 19.
+& $py -m pip install 'torch==2.9.1+cu128' 'torchaudio==2.9.1+cu128' 'torchcodec>=0.8,<0.9' qwen-asr 'pyannote.audio>=4,<5' 'faster-whisper==1.2.1' 'av<19' PyMuPDF Pillow pillow-heif keyring imageio-ffmpeg
 if ($LASTEXITCODE) { throw 'AI dependencies install failed.' }
 & $py -m pip check
 if ($LASTEXITCODE) { throw 'Dependency verification failed.' }
