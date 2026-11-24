@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
+from uuid import UUID
 import urllib.request
 
 
@@ -222,8 +224,10 @@ def validate_note_batch(data, offset, size):
     return result
 
 
-def extract(rows, course):
+def extract(rows, course, progress=lambda *_: None):
     items = []
+    total = (len(rows) + 15) // 16
+    progress('start', 0, total)
     for offset in range(0, len(rows), 16):
         subset = rows[offset:offset+16]
         prompt = (
@@ -239,17 +243,48 @@ def extract(rows, course):
             "Do not turn routine transcription doubt into a review item. Evidence rows follow:\n"
             + json.dumps(list(enumerate(subset, offset)), ensure_ascii=False)
         )
+        completed = offset // 16
+        progress("request", completed, total)
         try:
-            batch = validate_note_batch(language_model(prompt, structured=True), offset, len(subset))
-        except ValueError:
-            retry = "The response failed validation. Return only the requested JSON and preserve the original row IDs.\n" + prompt
             try:
-                batch = validate_note_batch(language_model(retry, structured=True), offset, len(subset))
-            except ValueError as error:
-                detail = "返回内容不是有效 JSON" if isinstance(error, json.JSONDecodeError) else str(error)
-                raise ValueError(f"生成笔记第 {offset + 1}–{offset + len(subset)} 段：{detail}，已重试一次") from None
+                batch = validate_note_batch(language_model(prompt, structured=True), offset, len(subset))
+            except ValueError:
+                progress('retry', completed, total)
+                retry = "The response failed validation. Return only the requested JSON and preserve the original row IDs.\n" + prompt
+                try:
+                    batch = validate_note_batch(language_model(retry, structured=True), offset, len(subset))
+                except ValueError as error:
+                    detail = "返回内容不是有效 JSON" if isinstance(error, json.JSONDecodeError) else str(error)
+                    raise ValueError(f"生成笔记第 {offset + 1}–{offset + len(subset)} 段：{detail}，已重试一次") from None
+        except Exception:
+            progress("failed", completed, total)
+            raise
         items.extend(batch)
+        progress('batch_done', completed+1, total)
+    progress('done', total, total)
     return items
+
+
+def extract_with_progress(passages, lesson, asset, root):
+    try:
+        lesson_id, asset_id = UUID(lesson["id"]), UUID(asset["id"])
+        log = root / "logs" / f"notes-{lesson_id}-{asset_id}.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        stream = log.open("w", encoding="utf-8")
+    except (OSError, ValueError, KeyError):
+        return extract(passages, lesson["course"])
+
+    def progress(event, completed, total):
+        entry = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "event": event, "completed": completed, "total": total}
+        try:
+            stream.write(json.dumps(entry) + "\n")
+            stream.flush()
+        except OSError:
+            pass
+
+    with stream:
+        return extract(passages, lesson["course"], progress)
 
 
 def summarize_lesson(lesson):
@@ -447,7 +482,7 @@ def dispatch(req):
                 speaker=lesson["edits"].get(prefix+"speaker-row/"+str(i),", ".join(sorted(speakers)))
                 passage="["+speaker+"] "+passage
             passages.append(passage)
-        return extract(passages,lesson["course"])
+        return extract_with_progress(passages, lesson, asset, root)
     raise ValueError("未知处理阶段")
 
 

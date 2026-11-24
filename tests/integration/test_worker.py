@@ -50,6 +50,23 @@ class WorkerContract(unittest.TestCase):
         self.assertEqual([(item["kind"], item["source"]) for item in result],
                          [("instruction", 0), ("task", 1)])
 
+    def test_note_progress_logs_batches_without_classroom_text(self):
+        lesson = {"id": "12345678-1234-1234-1234-123456789abc", "course": "Private class"}
+        asset = {"id": "abcdefab-1234-1234-1234-123456789abc"}
+        invalid = {"items": "invalid"}
+        valid = {"items": [{"kind": "knowledge", "text": "Private answer", "source": 0}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(worker, "ollama", side_effect=[invalid, valid]):
+                notes = worker.extract_with_progress(["Private transcript"], lesson, asset, Path(tmp))
+            self.assertEqual(notes, valid["items"])
+            log, = (Path(tmp) / "logs").glob("*.jsonl")
+            raw = log.read_text(encoding="utf-8")
+            self.assertNotIn("Private", raw)
+            events = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual([e["event"] for e in events], ["start", "request", "retry", "batch_done", "done"])
+            self.assertEqual([e["completed"] for e in events], [0, 0, 0, 1, 1])
+            self.assertTrue(all(e["total"] == 1 for e in events))
+
     def test_cleanup_rejects_lost_rows(self):
         request={"stage":"cleanup","asset":{"id":"a","path":"unused"},"root":".",
                  "lesson":{"results":{"a/asr":[{"text":"Do not submit."}]}}}

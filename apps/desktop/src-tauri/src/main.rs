@@ -74,6 +74,27 @@ fn processing_audio(state: State<Store>) -> Result<Option<Value>> {
 }
 
 #[tauri::command]
+fn notes_progress(state: State<Store>, id: String, asset: String) -> Result<Vec<Value>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let id = uuid::Uuid::parse_str(&id).map_err(err)?;
+    let asset = uuid::Uuid::parse_str(&asset).map_err(err)?;
+    let path = state.root.join("logs").join(format!("notes-{id}-{asset}.jsonl"));
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e)),
+    };
+    let end = file.metadata().map_err(err)?.len();
+    file.seek(SeekFrom::Start(end.saturating_sub(8192))).map_err(err)?;
+    let mut bytes = Vec::new();
+    file.take(8192).read_to_end(&mut bytes).map_err(err)?;
+    let mut entries: Vec<Value> = bytes.split(|byte| *byte == b'\n').rev()
+        .filter_map(|line| serde_json::from_slice(line).ok()).take(12).collect();
+    entries.reverse();
+    Ok(entries)
+}
+
+#[tauri::command]
 fn archive_lesson(state: State<Store>, id: String, archive: bool) -> Result<()> {
     let db = state.db.lock().map_err(err)?;
     let queued: bool = db
@@ -504,5 +525,5 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,notes_progress,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }

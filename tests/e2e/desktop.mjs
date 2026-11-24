@@ -40,6 +40,7 @@ const http = await import("node:http");
 let fixtureSource = "";
 let tutorCalls = 0;
 let rejectSummary = false;
+let delayFirstNotes = true;
 const inferenceFixture = http.createServer(async (req, res) => {
   if (req.url === "/api/tags") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -59,7 +60,11 @@ const inferenceFixture = http.createServer(async (req, res) => {
         "Reminder: submit questions one to three.",
       ],
     };
-  else if (prompt.includes("Study notes extraction"))
+  else if (prompt.includes("Study notes extraction")) {
+    if (delayFirstNotes) {
+      delayFirstNotes = false;
+      await delay(6200);
+    }
     content = {
       items: [
         { kind: "task", text: "完成第 1–3 题", source: 0 },
@@ -72,7 +77,7 @@ const inferenceFixture = http.createServer(async (req, res) => {
         { kind: "instruction", text: "现在和同桌讨论", source: 1 },
       ],
     };
-  else if (prompt.includes("整课学习笔记"))
+  } else if (prompt.includes("整课学习笔记"))
     content = {
       items: [
         {
@@ -86,7 +91,11 @@ const inferenceFixture = http.createServer(async (req, res) => {
           text: "导数描述瞬时变化率（instantaneous rate of change）。",
           sources: [fixtureSource + "/1"],
         },
-        { kind: "instruction", text: "现在和同桌讨论", sources: [fixtureSource + "/3"] },
+        {
+          kind: "instruction",
+          text: "现在和同桌讨论",
+          sources: [fixtureSource + "/3"],
+        },
       ],
     };
   else {
@@ -96,7 +105,9 @@ const inferenceFixture = http.createServer(async (req, res) => {
     content = "合成讲解：导数给出某一点的切线斜率。";
   }
   if (rejectSummary && prompt.includes("整课学习笔记")) {
-    content = { items: [{ kind: "task", text: "无效引用", sources: ["missing/0"] }] };
+    content = {
+      items: [{ kind: "task", text: "无效引用", sources: ["missing/0"] }],
+    };
   }
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(
@@ -240,8 +251,11 @@ try {
     const output = process.env.CLASSROOM_UX_EVIDENCE;
     if (!output) return;
     await delay(180);
-    assert.ok(await evaluate(`[document.documentElement, document.querySelector('#current-page')]
-      .every(el => el && el.scrollWidth <= el.clientWidth + 1)`), `Unexpected horizontal overflow: ${name}`);
+    assert.ok(
+      await evaluate(`[document.documentElement, document.querySelector('#current-page')]
+      .every(el => el && el.scrollWidth <= el.clientWidth + 1)`),
+      `Unexpected horizontal overflow: ${name}`,
+    );
     await fs.mkdir(output, { recursive: true });
     const result = await cdp("Page.captureScreenshot", { format: "png" });
     await fs.writeFile(
@@ -269,11 +283,20 @@ try {
   );
   assert.equal((await invoke("catalog")).lessons.length, 0);
   await cdp("Emulation.setDeviceMetricsOverride", {
-    width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    width: 1440,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
   });
-  await until(() => evaluate("document.body.innerText.includes('开始第一节课堂')"), "Empty home missing");
+  await until(
+    () => evaluate("document.body.innerText.includes('开始第一节课堂')"),
+    "Empty home missing",
+  );
   await click("导入课堂");
-  await until(() => evaluate("document.body.innerText.includes('导入一节课')"), "Import page missing");
+  await until(
+    () => evaluate("document.body.innerText.includes('导入一节课')"),
+    "Import page missing",
+  );
   await capture("import-1440");
   await click("首页");
   const lessonInput = {
@@ -455,16 +478,41 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     }
     throw Error("Queue timeout");
   }
-  const finished = await complete();
+  const finishing = complete();
+  await until(
+    () =>
+      evaluate(
+        "document.querySelector('progress[aria-label=笔记批次进度]')?.value === 0 && document.body.innerText.includes('等待模型回复')",
+      ),
+    "Live notes progress is missing",
+    11000,
+  );
+  await capture("notes-batch-wait");
+  const finished = await finishing;
+  const noteEvents = await invoke("notes_progress", {
+    id: lesson.id,
+    asset: fixtureSource,
+  });
+  assert.deepEqual(
+    noteEvents.map((e) => e.event),
+    ["start", "request", "batch_done", "done"],
+  );
+  assert.ok(noteEvents.every((e) => e.total === 1));
+  assert.equal(noteEvents.at(-1).completed, 1);
   assert.equal(finished.results[fixtureSource + "/notes"][0].source, 0);
   assert.deepEqual(finished.summary[0].sources, [fixtureSource + "/0"]);
   assert.equal(finished.summary_version, 2);
   assert.equal(finished.summary[1].kind, "knowledge");
   const emptyLibrary = path.join(dir, "empty-library");
   await fs.mkdir(emptyLibrary);
-  assert.equal((await invoke("inspect_data", {path: emptyLibrary})).kind, "empty");
-  await assert.rejects(fs.stat(path.join(emptyLibrary, "database")), {code: "ENOENT"});
-  assert.equal((await invoke("inspect_data", {path: dir})).kind, "existing");
+  assert.equal(
+    (await invoke("inspect_data", { path: emptyLibrary })).kind,
+    "empty",
+  );
+  await assert.rejects(fs.stat(path.join(emptyLibrary, "database")), {
+    code: "ENOENT",
+  });
+  assert.equal((await invoke("inspect_data", { path: dir })).kind, "existing");
   const task =
     fixtureSource + "/note/" + JSON.stringify(["task", 0, "完成第 1–3 题"]);
   await invoke("revise", {
@@ -472,7 +520,10 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     key: task + "/status",
     value: "已确认",
   });
-  assert.deepEqual((await invoke("catalog")).lessons[0].summary, finished.summary);
+  assert.deepEqual(
+    (await invoke("catalog")).lessons[0].summary,
+    finished.summary,
+  );
   await invoke("revise", {
     id: lesson.id,
     key: fixtureSource + "/row/0",
@@ -484,8 +535,14 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   assert.equal(pendingRevision.summary_sources[fixtureSource][0].source, 0);
   rejectSummary = true;
   await assert.rejects(complete(), /处理暂停/);
-  await until(async () => !(await invoke("catalog")).lessons[0].queued, "Failed note regeneration did not leave the queue");
-  assert.deepEqual((await invoke("catalog")).lessons[0].summary, finished.summary);
+  await until(
+    async () => !(await invoke("catalog")).lessons[0].queued,
+    "Failed note regeneration did not leave the queue",
+  );
+  assert.deepEqual(
+    (await invoke("catalog")).lessons[0].summary,
+    finished.summary,
+  );
   rejectSummary = false;
   const regenerated = await complete();
   assert.deepEqual(regenerated.note_versions[0].summary, finished.summary);
@@ -517,19 +574,36 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     () => evaluate("document.body.innerText.includes('完成第 1–3 题')"),
     "Homework note not visible",
   );
-  const selectVersion = (value) => evaluate(`(() => {
+  const selectVersion = (value) =>
+    evaluate(`(() => {
     const select = document.querySelector('.note-version select');
     if (!select) return false;
     select.value = ${JSON.stringify(value)};
     select.dispatchEvent(new Event("change", {bubbles:true}));
     return true;
   })()`);
-  await until(() => evaluate("!!document.querySelector('.note-version select')"), "Updated note versions did not reach the React catalog");
+  await until(
+    () => evaluate("!!document.querySelector('.note-version select')"),
+    "Updated note versions did not reach the React catalog",
+  );
   assert.ok(await selectVersion("0"));
-  await until(() => evaluate("document.querySelector('.history-notes')?.innerText.includes('历史笔记')"), "Historical notes not visible");
-  assert.ok(await evaluate("document.querySelectorAll('.history-notes button').length > 0"));
+  await until(
+    () =>
+      evaluate(
+        "document.querySelector('.history-notes')?.innerText.includes('历史笔记')",
+      ),
+    "Historical notes not visible",
+  );
+  assert.ok(
+    await evaluate(
+      "document.querySelectorAll('.history-notes button').length > 0",
+    ),
+  );
   assert.ok(await selectVersion("-1"));
-  await until(() => evaluate("!document.querySelector('.history-notes')"), "Could not return to the current note version");
+  await until(
+    () => evaluate("!document.querySelector('.history-notes')"),
+    "Could not return to the current note version",
+  );
   assert.equal(
     await evaluate("document.body.innerText.includes('Roll call')"),
     false,
@@ -548,17 +622,43 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   await evaluate("document.documentElement.dataset.theme = 'light'");
   await capture("study-notes-wide");
   await click("作业");
-  await until(() => evaluate("document.querySelector('.assignment-row')?.innerText.includes('完成第 1–3 题')"), "Global assignment missing");
-  assert.equal(await evaluate("document.querySelectorAll('.assignment-row').length"), 1);
-  assert.equal(await evaluate("document.querySelector('.assignment-section').innerText.includes('现在和同桌讨论')"), false);
+  await until(
+    () =>
+      evaluate(
+        "document.querySelector('.assignment-row')?.innerText.includes('完成第 1–3 题')",
+      ),
+    "Global assignment missing",
+  );
+  assert.equal(
+    await evaluate("document.querySelectorAll('.assignment-row').length"),
+    1,
+  );
+  assert.equal(
+    await evaluate(
+      "document.querySelector('.assignment-section').innerText.includes('现在和同桌讨论')",
+    ),
+    false,
+  );
   await evaluate(`(() => {
     const field = document.querySelector('.assignment-row select[aria-label^="任务状态"]');
     field.value = '已完成'; field.dispatchEvent(new Event('change', {bubbles:true}));
   })()`);
-  await until(async () => Object.values((await invoke("catalog")).lessons[0].edits).includes("已完成"), "Assignment update not saved");
+  await until(
+    async () =>
+      Object.values((await invoke("catalog")).lessons[0].edits).includes(
+        "已完成",
+      ),
+    "Assignment update not saved",
+  );
   await capture("assignments-1440");
   await click("课堂");
-  await until(() => evaluate("document.querySelector('.assignment-row select[aria-label^=\"任务状态\"]')?.value === '已完成'"), "Assignment status differs between views");
+  await until(
+    () =>
+      evaluate(
+        "document.querySelector('.assignment-row select[aria-label^=\"任务状态\"]')?.value === '已完成'",
+      ),
+    "Assignment status differs between views",
+  );
   await click("资料");
   await capture("materials-1440");
   await click("首页");
@@ -668,7 +768,10 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     "Settings not visible",
   );
   await cdp("Emulation.setDeviceMetricsOverride", {
-    width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 1,
+    mobile: false,
   });
   await capture("settings-1280");
   await evaluate(
@@ -746,10 +849,18 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   await invoke("delete_lesson", { id: lesson.id });
   assert.equal((await invoke("catalog")).lessons.length, 0);
   assert.deepEqual(await fs.readFile(original), wav);
-  const closing = new Promise((resolve) => app.once("exit", (code) => resolve(code)));
-  execFileSync("powershell.exe", ["-NoProfile", "-Command",
-    `if (!(Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`,
-  ], {windowsHide: true});
+  const closing = new Promise((resolve) =>
+    app.once("exit", (code) => resolve(code)),
+  );
+  execFileSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-Command",
+      `if (!(Get-Process -Id ${app.pid}).CloseMainWindow()) { exit 1 }`,
+    ],
+    { windowsHide: true },
+  );
   assert.equal(await Promise.race([closing, delay(8000, "timeout")]), 0);
   console.log(
     "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor and cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
