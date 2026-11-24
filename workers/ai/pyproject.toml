@@ -1,5 +1,5 @@
 [project]
 name = "classroom-ai-worker"
-version = "0.9.4"
+version = "1.0.0-rc.1"
 requires-python = ">=3.11,<3.14"
 dependencies = ["qwen-asr", "faster-whisper==1.2.1", "av<19", "pyannote.audio>=4,<5", "PyMuPDF", "Pillow", "pillow-heif", "keyring"]

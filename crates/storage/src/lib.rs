@@ -35,10 +35,22 @@ pub fn import_files(
     title: String,
     date: String,
     paths: Vec<PathBuf>,
-) -> Result<()> {
+) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut lesson = match id {
-        Some(id) => load(db, &id)?,
+        Some(id) => {
+            let queued: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE lesson=?1)",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if queued {
+                return Err("课堂正在处理或排队，稍后再补充资料".into());
+            }
+            load(db, &id)?
+        }
         None => {
             json!({"id":Uuid::new_v4().to_string(),"course":course,"title":title,"date":date,"assets":[],"results":{},"edits":{},"history":[]})
         }
@@ -86,7 +98,8 @@ pub fn import_files(
         }
         lesson["summary"] = Value::Null;
         lesson["status"] = json!("待处理");
-        save(db, &lesson)
+        save(db, &lesson)?;
+        Ok(sid)
     })();
     if result.is_err() {
         for file in copied {

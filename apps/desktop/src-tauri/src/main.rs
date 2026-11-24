@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod jobs;
+mod worker;
+
 use classroom_storage::{import_files, kind, load, save};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf, process::Command, sync::Mutex};
+use std::{fs, path::PathBuf, sync::Mutex};
 use tauri::{Manager, State};
 use uuid::Uuid;
+use worker::call_worker;
 
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
@@ -36,12 +40,17 @@ fn dropped_files(state: State<Store>) -> Result<Vec<String>> {
 fn catalog(state: State<Store>) -> Result<Value> {
     let db = state.db.lock().map_err(err)?;
     let mut stmt = db
-        .prepare("SELECT data FROM lessons ORDER BY rowid DESC")
+        .prepare("SELECT data, EXISTS(SELECT 1 FROM jobs WHERE lesson = lessons.id) FROM lessons ORDER BY rowid DESC")
         .map_err(err)?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .map_err(err)?;
     let mut lessons = vec![];
     for row in rows {
-        lessons.push(serde_json::from_str::<Value>(&row.map_err(err)?).map_err(err)?);
+        let (raw, queued) = row.map_err(err)?;
+        let mut lesson: Value = serde_json::from_str(&raw).map_err(err)?;
+        lesson["queued"] = json!(queued);
+        lessons.push(lesson);
     }
     let mut courses = db
         .prepare("SELECT name FROM courses ORDER BY name COLLATE NOCASE")
@@ -90,7 +99,7 @@ async fn import_lesson(
     course: String,
     title: String,
     date: String,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if course.trim().is_empty() || title.trim().is_empty() {
         return Err("请填写课程与标题".into());
     }
@@ -104,7 +113,8 @@ async fn import_lesson(
             title,
             date,
             dropped,
-        );
+        )
+        .map(Some);
     }
     let paths = rfd::AsyncFileDialog::new()
         .add_filter(
@@ -115,7 +125,7 @@ async fn import_lesson(
         )
         .pick_files()
         .await;
-    let Some(paths) = paths else { return Ok(()) };
+    let Some(paths) = paths else { return Ok(None) };
     let paths = paths.into_iter().map(|p| p.path().to_owned()).collect();
     import_files(
         &state.root,
@@ -126,6 +136,7 @@ async fn import_lesson(
         date,
         paths,
     )
+    .map(Some)
 }
 #[tauri::command]
 fn revise(state: State<Store>, id: String, key: String, value: String) -> Result<()> {
@@ -161,181 +172,13 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
     item["edits"][key] = json!(value);
     save(&db, &item)
 }
-fn call_worker(app: &tauri::AppHandle, request: Value) -> Result<Value> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-    let script = app.path().resource_dir().map_err(err)?.join("worker.py");
-    let state = app.state::<Store>();
-    let local = state.root.join("models/worker-env/Scripts/python.exe");
-    let python = std::env::var_os("CLASSROOM_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if local.is_file() {
-                local
-            } else {
-                script.parent().unwrap().join("runtime/python.exe")
-            }
-        });
-    let mut child = Command::new(python)
-        .arg("-X")
-        .arg("utf8")
-        .arg(script)
-        .creation_flags(0x08000000)
-        .env("HF_HUB_OFFLINE", "1")
-        .env("PYANNOTE_METRICS_ENABLED", "0")
-        .env("CLASSROOM_PARENT_PID", std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(err)?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(request.to_string().as_bytes())
-        .map_err(err)?;
-    let out = child.wait_with_output().map_err(err)?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .chars()
-            .rev()
-            .take(1800)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect());
-    }
-    serde_json::from_slice(&out.stdout).map_err(err)
-}
-#[tauri::command]
-fn enqueue(state: State<Store>, id: String, route:Option<Value>, assets:Option<Vec<String>>) -> Result<()> {
-    let db = state.db.lock().map_err(err)?;
-    let mut current = load(&db, &id)?;
-    if let Some(cfg)=&route {
-        validate_route(cfg)?;
-        let actual:Vec<_>=current["assets"].as_array().ok_or("资料无效")?.iter().filter_map(|a|a["id"].as_str()).collect();
-        if assets.as_ref().is_none_or(|ids| *ids!=actual){return Err("资料已变更，请重新核对发送范围".into())}
-    }
-    if db
-        .execute("INSERT OR IGNORE INTO jobs(lesson) VALUES(?1)", [&id])
-        .map_err(err)?
-        == 1
-    {
-        current["approved_assets"]=json!(assets);
-        current["llm_route"]=json!(route);
-        current["status"] = json!("已排队");
-        save(&db, &current)?;
-        state.queue.send(id).map_err(err)?;
-    }
-    Ok(())
-}
-async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Store>();
-        let _guard = state.gpu.lock().map_err(err)?;
-        let initial = {
-            let db = state.db.lock().map_err(err)?;
-            load(&db, &id)?
-        };
-        if !initial["llm_route"].is_null() {
-            let actual:Vec<_>=initial["assets"].as_array().ok_or("资料无效")?.iter().map(|a|&a["id"]).collect();
-            if json!(actual)!=initial["approved_assets"]{return Err("资料已变更，请重新授权云端处理".into())}
-        }
-        for asset in initial["assets"].as_array().ok_or("缺少资料")? {
-            let aid = asset["id"].as_str().unwrap();
-            for stage in if asset["kind"] == "audio" {
-                vec!["asr", "speakers", "verify", "cleanup", "notes"]
-            } else {
-                vec!["vision", "notes"]
-            } {
-                let key = format!("{aid}/{stage}");
-                let lesson = {
-                    let db = state.db.lock().map_err(err)?;
-                    let mut current = load(&db, &id)?;
-                    if !current["results"][&key].is_null() {
-                        continue;
-                    }
-                    current["status"] = json!(format!("{} · {stage}", asset["name"]));
-                    save(&db, &current)?;
-                    current
-                };
-                let started=std::time::Instant::now();
-                let result = call_worker(
-                    &app,
-                    json!({"stage":stage,"route":initial["llm_route"],"asset":asset,"lesson":lesson,"root":state.root}),
-                );
-                let db = state.db.lock().map_err(err)?;
-                let mut current = load(&db, &id)?;
-                match result {
-                    Ok(mut data) => {
-                        if stage=="notes" {
-                           // Keep user-reviewed items visible even if a later model run phrases them differently.
-                           if let Some(new)=data.as_array_mut(){
-                              for rev in current["history"].as_array().into_iter().flatten().rev(){
-                                 if rev["key"]!=key {continue}
-                                 for n in rev["old"].as_array().into_iter().flatten(){
-                                    let k=format!("{aid}/note/{}",json!([n["kind"],n["source"],n["text"]]));
-                                    if (!current["edits"][&k].is_null() || !current["edits"][format!("{k}/status")].is_null()) && !new.contains(n){new.push(n.clone());}
-                                 }
-                                 break
-                              }
-                           }
-                        }
-                        current["runs"][&key]=json!({"duration_ms":started.elapsed().as_millis() as u64,"source_sha256":asset["sha256"],"worker_version":env!("CARGO_PKG_VERSION"),"asr":std::env::var("CLASSROOM_ASR").unwrap_or_else(|_|"qwen".into()),"llm":std::env::var("CLASSROOM_LLM").unwrap_or_else(|_|"qwen3.5:4b".into())});
-                        if !initial["llm_route"].is_null() && matches!(stage,"notes"|"cleanup"|"vision"){current["runs"][&key]["llm"]=initial["llm_route"].clone();}
-                        current["results"][&key] = data;
-                        save(&db, &current)?
-                    }
-                    Err(e) => {
-                        current["status"] = json!(format!("处理暂停 · {e}"));
-                        save(&db, &current)?;
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        let db = state.db.lock().map_err(err)?;
-        let mut current = load(&db, &id)?;
-        if current["summary"].is_null() && current["assets"] == initial["assets"] {
-            current["status"] = json!("生成整课速览");
-            save(&db, &current)?;
-            drop(db);
-            let output = call_worker(&app, json!({"stage":"summary","route":initial["llm_route"],"lesson":current}));
-            let db = state.db.lock().map_err(err)?;
-            let mut latest = load(&db, &id)?;
-            match output {
-                Ok(summary) if latest["assets"] == current["assets"] => {
-                    latest["summary"] = summary;
-                    latest["status"] = json!("完成")
-                }
-                Ok(_) => latest["status"] = json!("待处理"),
-                Err(e) => {
-                    latest["status"] = json!(format!("处理暂停 · {e}"));
-                    save(&db, &latest)?;
-                    return Err(e);
-                }
-            }
-            return save(&db, &latest);
-        }
-        current["status"] = if current["assets"] == initial["assets"] {
-            json!("完成")
-        } else {
-            json!("待处理")
-        };
-        save(&db, &current)
-    })
-    .await
-    .map_err(err)?
-}
 #[tauri::command]
 async fn tutor(
     app: tauri::AppHandle,
     question: String,
     context: String,
     cloud: bool,
-    route:Option<Value>,
+    route: Option<Value>,
     attachment: Option<(String, String, usize)>,
 ) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -409,7 +252,10 @@ async fn review_segment(
     .map_err(err)?
 }
 fn data_root_for_selection(path: &std::path::Path) -> PathBuf {
-    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("models")) {
+    if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("models"))
+    {
         if let Some(parent) = path.parent() {
             return parent.to_path_buf();
         }
@@ -437,6 +283,16 @@ async fn choose_data(app: tauri::AppHandle) -> Result<Option<PathBuf>> {
 fn delete_lesson(state: State<Store>, id: String) -> Result<()> {
     let _guard = state.gpu.try_lock().map_err(|_| "请先等待处理完成")?;
     let db = state.db.lock().map_err(err)?;
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE lesson=?1)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(err)?
+    {
+        return Err("课堂正在处理或排队".into());
+    }
     let lesson = load(&db, &id)?;
     Uuid::parse_str(&id).map_err(err)?;
     // Keep the database record until all owned copies have been removed. A retry is safe.
@@ -482,13 +338,20 @@ fn delete_lesson(state: State<Store>, id: String) -> Result<()> {
 async fn diagnostics(app: tauri::AppHandle, cloud: Option<bool>) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        call_worker(&app, json!({"stage":"diagnostics","root":state.root,"cloud":cloud.unwrap_or(false)}))
+        call_worker(
+            &app,
+            json!({"stage":"diagnostics","root":state.root,"cloud":cloud.unwrap_or(false)}),
+        )
     })
     .await
     .map_err(err)?
 }
 #[tauri::command]
-async fn store_cloud_key(app: tauri::AppHandle, key: String,provider:Option<String>) -> Result<()> {
+async fn store_cloud_key(
+    app: tauri::AppHandle,
+    key: String,
+    provider: Option<String>,
+) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         call_worker(&app, json!({"stage":"credential","provider":provider.unwrap_or_else(||"OpenAI".into()),"key":key})).map(|_| ())
     })
@@ -496,15 +359,37 @@ async fn store_cloud_key(app: tauri::AppHandle, key: String,provider:Option<Stri
     .map_err(err)?
 }
 #[tauri::command]
-async fn cloud_key_status(app:tauri::AppHandle,provider:String)->Result<Value>{
-    tauri::async_runtime::spawn_blocking(move||call_worker(&app,json!({"stage":"credential_status","provider":provider}))).await.map_err(err)?
+async fn cloud_key_status(app: tauri::AppHandle, provider: String) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        call_worker(
+            &app,
+            json!({"stage":"credential_status","provider":provider}),
+        )
+    })
+    .await
+    .map_err(err)?
 }
 #[tauri::command]
-async fn check_go_usage(app:tauri::AppHandle,reuse_console:bool)->Result<Value>{
-    tauri::async_runtime::spawn_blocking(move||call_worker(&app,json!({"stage":"go_usage","reuse_console":reuse_console}))).await.map_err(err)?
+async fn check_go_usage(app: tauri::AppHandle, reuse_console: bool) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        call_worker(
+            &app,
+            json!({"stage":"go_usage","reuse_console":reuse_console}),
+        )
+    })
+    .await
+    .map_err(err)?
 }
-fn validate_route(cfg:&Value)->Result<()> {
-    if !matches!(cfg["provider"].as_str(),Some("DeepSeek"|"OpenCode"|"OpenCode Go"|"OpenAI")) || cfg["model"].as_str().is_none_or(|s|s.trim().is_empty()||s.len()>200){return Err("云端服务或模型 ID 无效".into())}
+fn validate_route(cfg: &Value) -> Result<()> {
+    if !matches!(
+        cfg["provider"].as_str(),
+        Some("DeepSeek" | "OpenCode" | "OpenCode Go" | "OpenAI")
+    ) || cfg["model"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty() || s.len() > 200)
+    {
+        return Err("云端服务或模型 ID 无效".into());
+    }
     Ok(())
 }
 fn main() {
@@ -533,7 +418,7 @@ fn main() {
  let handle=app.handle().clone();
  std::thread::spawn(move||{
      for id in pending {
-         let result=tauri::async_runtime::block_on(process_lesson(handle.clone(),id.clone()));
+         let result=tauri::async_runtime::block_on(jobs::process_lesson(handle.clone(),id.clone()));
          let state=handle.state::<Store>();
          if let Ok(db)=state.db.lock(){
              if let Err(e)=result{if let Ok(mut lesson)=load(&db,&id){lesson["status"]=json!(format!("处理暂停 · {e}"));let _=save(&db,&lesson);}}
@@ -546,5 +431,5 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }

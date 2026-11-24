@@ -76,6 +76,7 @@ AI Classroom-workspace/
 ```text
 D:\01_MyProjects\AI Classroom\
 ├── AI Classroom-workspace/        # 代码工作区
+├── AI Classroom Lab/              # 本机安装与验收环境
 └── AI Classroom Data/             # 工作区外的本机数据目录
     ├── database/
     │   └── classroom.db           # 课程、课堂、任务、索引与处理状态

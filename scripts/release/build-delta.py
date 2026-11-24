@@ -8,7 +8,7 @@ from pathlib import Path
 
 DEFINE = re.compile(r'^!define (\w+) "([^"]*)"$', re.MULTILINE)
 RESOURCE = re.compile(r'^\s*File /a "/oname=([^"]+)" "([^"]+)"$', re.MULTILINE)
-VERSION = re.compile(r"_(\d+\.\d+\.\d+)_x64-setup\.exe$", re.IGNORECASE)
+VERSION = re.compile(r"_(\d+\.\d+\.\d+(?:-rc\.\d+)?)_x64-setup\.exe$", re.IGNORECASE)
 MAIN_FILE = '  File "${MAINBINARYSRCPATH}"'
 INIT = "  !insertmacro SetContext\n\n  ${If} $INSTDIR"
 BASE_GUARD = r'''
@@ -25,6 +25,11 @@ BASE_GUARD = r'''
   ${EndIf}
   SetOutPath "$INSTDIR"
 '''
+
+
+def version_key(version):
+    numbers, _, rc = version.partition("-rc.")
+    return (*map(int, numbers.split(".")), not rc, int(rc or 0))
 
 
 def sha(path):
@@ -62,7 +67,7 @@ def build_delta(template, target, baselines, seven_zip, makensis, output, scratc
     old_versions = {}
     for baseline in baselines:
         match = VERSION.search(baseline.name)
-        if not match or tuple(map(int, match[1].split("."))) >= tuple(map(int, target_version.split("."))):
+        if not match or version_key(match[1]) >= version_key(target_version):
             raise ValueError(f"Invalid previous installer version: {baseline.name}")
         old_version = match[1]
         if old_version in old_versions:

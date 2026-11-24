@@ -1,6 +1,6 @@
 # AI Classroom Companion
 
-AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows 学习应用。它将课后导入的英文课堂录音、PPT、PDF 和板书照片整理为可查证的双语 **AI笔记**，帮助学生理解老师的讲解、核对作业并复习专业英语。
+AI Classroom Companion（AI 课堂学习伴侣）是一款 Windows 学习应用。它将课后导入的英文课堂录音、PPT、PDF 和板书照片整理为可查证的双语 **AI笔记**，帮助学生理解老师的讲解、核对作业并复习专业英语。
 
 ## V1 目标
 
@@ -9,7 +9,7 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 - 生成包含课堂速览、知识点、作业和英语词汇的 AI笔记。用户可以回听原始录音、查看课件证据并纠错。
 - 支持按课程管理历史课堂与待办任务，从笔记直接发起本地答疑，或在用户授权后按需使用云端 AI。
 
-计划采用 Tauri 2、Rust、React、TypeScript 和独立的 Python AI Worker，使用 SQLite 和本机文件保存课堂数据。
+采用 Tauri 2、Rust、React、TypeScript 和独立的 Python AI Worker，使用 SQLite 和本机文件保存课堂数据。
 
 ## 项目位置
 
@@ -21,9 +21,9 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 ## 当前状态
 
-当前交付 V1 功能验收候选版 **0.9.4**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+当前交付 V1 功能验收候选版 **V1.0-rc1**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
 
-## v0.9.1 云端 LLM
+## 云端 LLM
 
 在「设置」选择 DeepSeek、OpenCode Console 或 OpenAI，填写有权使用的模型 ID，保存对应 API Key。点击「发送测试问题验证 API」可用一个简短问题检查账户权限。密钥分服务保存在 Windows 凭据管理器，兼容 v0.9.0 的 OpenAI 密钥。
 
@@ -31,7 +31,7 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 服务接口见 [DeepSeek](https://api-docs.deepseek.com/)、[OpenCode Console](https://opencode.ai/docs/console/models/) 和 [OpenAI Responses](https://platform.openai.com/docs/api-reference/responses)。OpenCode 使用 Console API Key 和可供第三方客户端调用的模型。
 
-## v0.9.2 OpenCode Go
+## OpenCode Go
 
 已订阅 Go 时，在「设置」选 **OpenCode Go**。用 v0.9.1 保存过 Go Key 的用户可以勾选「在 Go 中使用之前保存的 OpenCode Key」。点击「验证 Go 订阅并查看用量」查询 5 小时、每周与每月额度。该操作只读取用量。再用「发送测试问题验证 API」检查选定模型能否返回文本。该请求计入模型用量。
 
@@ -39,15 +39,22 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 ## Windows 原位升级
 
-关闭应用。已安装 v0.9.2 或 v0.9.3 的用户可直接运行匹配的 v0.9.4 文件增量包。它沿用 Windows 记录的安装位置，复用 SHA-256 匹配的文件，保留课堂资料、模型和设置。
+关闭应用后，运行与已安装版本匹配的增量包。V1.0-rc1 提供从 v0.9.2、v0.9.3 和 v0.9.4 原位升级的增量包。它沿用 Windows 记录的安装位置，复用 SHA-256 匹配的文件，保留课堂资料、模型和设置。
 
-首次安装用完整包。若安装版本或文件不匹配，关闭应用后用完整包进入原位更新模式。在 PowerShell 里将当前目录切换到安装包所在的目录后执行：
+安装包发布在 [GitHub Releases](https://github.com/Jimqiu1003/AI-Classroom/releases)。首次安装用完整包。若安装版本或文件不匹配，关闭应用后用完整包进入原位更新模式。在 PowerShell 里将当前目录切换到安装包所在的目录后执行：
 
 ```powershell
-& '.\AI Classroom Companion_0.9.4_x64-setup.exe' /UPDATE /P
+& '.\AI-Classroom-Companion_1.0.0-rc.1_x64-setup.exe' /UPDATE /P
 ```
 
 发布时先构建完整包，再将生成的 Tauri NSIS 模板、当版完整包和保留的旧版完整包交给 `scripts/release/build-delta.py`。通过 `--baseline` 可指定多个旧版本，该脚本省略所有基线都已有且内容一致的资源。运行 `python scripts/release/build-delta.py --help` 查看工具和路径参数。
+
+## 代码入口
+
+- `apps/desktop/src/` 提供课堂、任务、答疑和设置界面。
+- `apps/desktop/src-tauri/src/main.rs` 注册桌面命令，`jobs.rs` 处理队列、阶段进度和任务恢复，`worker.rs` 负责启动 Python 和读取结果。
+- `crates/storage/` 保存课堂记录和导入的资料，`workers/ai/` 提供本地音频和云端模型适配。
+- `tests/` 保存合成资料测试，GitHub Actions 在 Windows 上执行 Worker 测试和安装包构建。
 
 ## 本地构建
 

@@ -27,6 +27,7 @@ type Lesson = {
   course: string;
   date: string;
   status: string;
+  queued?: boolean;
   assets: Asset[];
   results: Record<string, unknown>;
   edits: Record<string, string>;
@@ -402,14 +403,17 @@ function App() {
             onSubmit={(e) => {
               e.preventDefault();
               action(async () => {
-                await invoke("import_lesson", {
+                const imported = await invoke<string | null>("import_lesson", {
                   id: null,
                   course,
                   title,
                   date,
                 });
-                setView("课堂");
-                select("");
+                if (imported) {
+                  setView("课堂");
+                  select(imported);
+                  setTitle("");
+                }
               });
             }}
           >
@@ -486,9 +490,9 @@ function App() {
               >
                 编辑标题
               </button>
-              <p role="status">{lesson.status}</p>
+              <p role="status">{lesson.status ?? "待处理"}</p>
               <button
-                disabled={busy}
+                disabled={busy || lesson.queued}
                 onClick={() =>
                   action(async () => {
                     if (
@@ -511,10 +515,14 @@ function App() {
                   })
                 }
               >
-                处理 / 继续
+                {lesson.queued
+                  ? "正在处理或排队"
+                  : lesson.status?.startsWith("处理暂停")
+                    ? "重试处理"
+                    : "处理课堂"}
               </button>{" "}
               <button
-                disabled={busy}
+                disabled={busy || lesson.queued}
                 onClick={() =>
                   action(() => invoke("import_lesson", { ...lesson }))
                 }
@@ -531,7 +539,7 @@ function App() {
                 导出 Markdown
               </button>{" "}
               <button
-                disabled={busy}
+                disabled={busy || lesson.queued}
                 onClick={() => {
                   if (confirm("删除本节课堂的导入副本、修订、笔记与任务？"))
                     action(() => invoke("delete_lesson", { id: lesson.id }));

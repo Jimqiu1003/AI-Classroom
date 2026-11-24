@@ -160,13 +160,14 @@ try {
     windowsHide: true,
     timeout: 25000,
   });
-  await Promise.race([
+  const importedId = await Promise.race([
     importing,
     delay(12000, undefined, { ref: false }).then(() => {
       throw Error("File picker import timed out");
     }),
   ]);
   const [lesson] = (await invoke("catalog")).lessons;
+  assert.equal(importedId, lesson.id);
   assert.equal(lesson.title, "Synthetic smoke test");
   assert.equal(lesson.assets[0].sha256.length, 64);
   assert.deepEqual(await fs.readFile(lesson.assets[0].path), wav);
