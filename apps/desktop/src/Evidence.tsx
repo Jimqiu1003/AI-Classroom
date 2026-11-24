@@ -5,11 +5,13 @@ export function Evidence({
   clips,
   confirmed,
   save,
+  onJump,
 }: {
   page: string;
   clips: Reference[];
   confirmed: string | undefined;
   save: (v: string) => void;
+  onJump?: (id: string) => void;
 }) {
   const words = (s: string) =>
     new Set(s.toLowerCase().match(/[a-z]{4,}/g) || []);
@@ -48,7 +50,12 @@ export function Evidence({
           ))}
         </select>
       </label>
-      {chosen && <a href={"#" + chosen.id}>查看已确认片段</a>}
+      {chosen &&
+        (onJump ? (
+          <button onClick={() => onJump(chosen.id)}>查看已确认片段</button>
+        ) : (
+          <a href={"#" + chosen.id}>查看已确认片段</a>
+        ))}
     </details>
   );
 }

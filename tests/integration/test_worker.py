@@ -62,12 +62,47 @@ class WorkerContract(unittest.TestCase):
     def test_summary_uses_corrected_task_and_rejects_invented_sources(self):
         lesson={"assets":[{"id":"a","name":"test.wav"}],"course":"Math","results":{"a/notes":[{"kind":"task","text":"Do 1-5","source":0}]},
                 "edits":{'a/note/["task",0,"Do 1-5"]':"Do 1-3"}}
-        with patch.object(worker,"ollama",return_value={"items":[{"text":"作业","sources":["a/0"]}]}) as provider:
+        with patch.object(worker,"ollama",return_value={"items":[{"kind":"task","text":"作业","sources":["a/0"]}]}) as provider:
             self.assertEqual(worker.run({"stage":"summary","lesson":lesson})[0]["sources"],["a/0"])
             self.assertIn("Do 1-3",provider.call_args.args[0])
-        with patch.object(worker,"ollama",return_value={"items":[{"text":"作业","sources":["wrong"]}]}):
+        with patch.object(worker,"ollama",return_value={"items":[{"kind":"task","text":"作业","sources":["wrong"]}]}):
             with self.assertRaises(ValueError):
                 worker.run({"stage":"summary","lesson":lesson})
+
+    def test_study_note_reduction_preserves_original_references(self):
+        rows = [
+            "Roll call. Turn off the hallway lights.",
+            "Did you see last night's game?",
+            "A derivative is the instantaneous rate of change.",
+            "Student: can a derivative be zero even though the function changes elsewhere?",
+            "Teacher: yes. Correction: at zero the derivative of x squared is zero.",
+            "Example: the tangent to x squared at x=2 has slope 4.",
+            "Submit questions 1–3 in the portal by Friday.",
+            "Repeating: a derivative is the instantaneous rate of change.",
+        ]
+        candidates = [
+            {"kind": "knowledge", "text": rows[2], "source": 2},
+            {"kind": "mistake", "text": rows[3] + " " + rows[4], "source": 4},
+            {"kind": "example", "text": rows[5], "source": 5},
+            {"kind": "task", "text": rows[6], "source": 6},
+        ]
+        with patch.object(worker, "ollama", return_value={"items": candidates}) as provider:
+            self.assertEqual(worker.extract(rows, "Math"), candidates)
+            prompt = provider.call_args.args[0]
+            for phrase in ("Skip unrelated side chat", "useful student", "teacher corrections", "by Friday"):
+                self.assertIn(phrase, prompt)
+        lesson = {"course": "Math", "assets": [{"id": "a", "name": "lesson.wav"}], "edits": {},
+                  "results": {"a/notes": candidates + [candidates[0]] * 45}}
+        first = [{"kind": note["kind"], "text": note["text"], "sources": [f"a/{i}"]}
+                 for i, note in enumerate(candidates)]
+        final = [dict(first[0], sources=["a/0", "a/48"]), *first[1:]]
+        with patch.object(worker, "ollama", side_effect=[{"items": first}, {"items": final}]) as provider:
+            output = worker.summarize_lesson(lesson)
+            self.assertEqual(provider.call_count, 2)
+            self.assertIn("整课最终笔记", provider.call_args.args[0])
+            self.assertEqual([item["kind"] for item in output], ["knowledge", "mistake", "example", "task"])
+            self.assertEqual(output[0]["sources"], ["a/0", "a/48"])
+            self.assertTrue(all(item["schema_version"] == 2 for item in output))
 
     def test_local_tutor_never_enters_cloud_branch(self):
         with patch.object(worker,"ollama",return_value="test answer") as provider:

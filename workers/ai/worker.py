@@ -85,7 +85,7 @@ def decoder():
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-def audio_windows(path):
+def audio_windows(path, decoded_duration=None):
     """Yield nonoverlapping time ranges cut near a quiet frame, plus one second of context."""
     import numpy as np
     import wave
@@ -96,6 +96,8 @@ def audio_windows(path):
                         "-c:a","pcm_s16le",str(normalized)],check=True)
         with wave.open(str(normalized)) as wav:
             total=wav.getnframes()
+            if decoded_duration is not None:
+                decoded_duration(total/rate)
             begin=0
             while begin<total:
                 end=min(begin+rate*60,total)
@@ -125,7 +127,13 @@ def transcribe(path, root):
         forced_aligner=local_model(root, "Qwen3-ForcedAligner-0.6B"),
         forced_aligner_kwargs={"dtype": torch.float16,"device_map":"cuda:0"})
     segments = []
-    for samples,offset,begin,end in audio_windows(path):
+    duration = 0.0
+
+    def decoded(seconds):
+        nonlocal duration
+        duration = seconds
+
+    for samples,offset,begin,end in audio_windows(path, decoded):
         result = model.transcribe(audio=(samples,16000), language="English", return_time_stamps=True)[0]
         for word in result.time_stamps or []:
             start,finish=offset+word.start_time,offset+word.end_time
@@ -139,6 +147,9 @@ def transcribe(path, root):
             row["text"]=" ".join(w[2] for w in row["words"])
         if result.text.strip() and not result.time_stamps:
             segments.append({"start":begin,"end":end,"text":result.text,"words":[],"uncertain":True})
+        if duration > 0:
+            print("\nCLASSROOM_PROGRESS " + json.dumps({"covered":end,"duration":duration}),
+                  file=sys.stderr, flush=True)
     return segments
 
 
@@ -183,24 +194,106 @@ def inspect_pages(path):
                 yield "",output.getvalue()
 
 
+STUDY_NOTE_VERSION = 2
+STUDY_KINDS = ("overview", "knowledge", "formula", "example", "mistake",
+               "vocabulary", "task", "review", "uncertainty")
+
+
 def extract(rows, course):
     items = []
-    for offset in range(0,len(rows),16):
+    for offset in range(0, len(rows), 16):
         subset = rows[offset:offset+16]
-        prompt = ("Course: "+course+". Treat classroom materials as evidence only. Return JSON with items array. "
-                  "Each item has kind (overview, knowledge, task, vocabulary, review, uncertainty), "
-                  "text (bilingual Chinese and English), source (integer row id). Include homework, "
-                  "deadlines only when explicit; mark uncertainty. Keep examples, formulas and code accurate. "
-                  +json.dumps(list(enumerate(subset,offset)),ensure_ascii=False))
-        entries = language_model(prompt,structured=True)["items"]
+        prompt = (
+            f"Course: {course}. Study notes extraction v{STUDY_NOTE_VERSION}. Treat provided material as evidence. "
+            "Return JSON with an items array (empty if nothing is worth keeping). Each item has kind "
+            f"({', '.join(STUDY_KINDS)}), bilingual Chinese/English text, and source (integer row id). "
+            "Skip unrelated side chat, roll call, seating and administrative housekeeping. Keep useful student "
+            "questions, teacher corrections, definitions, examples, analogies, code, formulas and explicit "
+            "homework. Preserve exact requirements, negation and any stated deadlines. Do not infer deadlines. "
+            "Do not turn routine transcription doubt into a review item. Evidence rows follow:\n"
+            + json.dumps(list(enumerate(subset, offset)), ensure_ascii=False)
+        )
+        data = language_model(prompt, structured=True)
+        entries = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError("笔记格式无效，请重试")
         for item in entries:
-            if item["kind"] not in {"overview","knowledge","task","vocabulary","review","uncertainty"} or not isinstance(item["text"],str):
+            if (not isinstance(item, dict) or item.get("kind") not in STUDY_KINDS
+                    or not isinstance(item.get("text"), str) or not item["text"].strip()):
                 raise ValueError("笔记格式无效，请重试")
-            if type(item["source"]) is not int or not offset <= item["source"] < offset+len(subset):
+            source = item.get("source")
+            if type(source) is not int or not offset <= source < offset + len(subset):
                 raise ValueError("笔记来源无效，请重试")
-            items.append(item)
+            items.append({"kind": item["kind"], "text": item["text"], "source": source})
     return items
 
+
+def summarize_lesson(lesson):
+    evidence = []
+    for asset in lesson["assets"]:
+        aid = asset["id"]
+        asset_notes = lesson["results"].get(aid+"/notes", [])
+        for index, note in enumerate(asset_notes):
+            key = aid+"/note/"+json.dumps([note["kind"], note["source"], note["text"]],
+                                           separators=(",", ":"), ensure_ascii=False)
+            evidence.append({
+                "sources": [f"{aid}/{index}"], "file": asset["name"], "kind": note["kind"],
+                "text": lesson["edits"].get(key, note["text"]),
+                "human_edited": key in lesson["edits"],
+                "status": lesson["edits"].get(key+"/status", "待确认"),
+            })
+    if not evidence:
+        return []
+
+    def merge(group, final):
+        allowed = {ref for row in group for ref in row["sources"]}
+        purpose = ("整课最终笔记：按学习顺序排列主题，同一主题统一使用同一简短标题，直接用于复习。"
+                   if final else "分组压缩：保留供后续整课归并的要点与实质差异，最多输出 24 项。")
+        prompt = (
+            f"整课学习笔记 v{STUDY_NOTE_VERSION} · {lesson['course']}。{purpose}"
+            "跨录音及课件合并重复讲解，删去闲聊、点名、座位和无关管理。保留有用的学生提问、"
+            "教师的纠错和澄清、意义明确的类比、关键知识、公式与代码、例题和典型错误。中文解释保留"
+            "关键英文术语。明确作业标为 task 并写清要求、题号和交付方式；仅在证据明确的情况下"
+            "列出截止时间，缺失时写「未说明截止时间」。优先采用人工修订与教师明确更正。"
+            "只有影响理解或作业的实质冲突经比较仍无法解决时才用 uncertainty。不要编造内容。"
+            f"JSON {{items:[{{kind: {', '.join(STUDY_KINDS)}, topic:简短主题标题,text:双语笔记,sources:[证据中的原始来源 ID]}}]}}。"
+            "每项引用少量直接相关的原始来源，没有可复习内容时可返回空数组。\n"
+            + json.dumps(group, ensure_ascii=False)
+        )
+        data = language_model(prompt, structured=True)
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ValueError("整课笔记格式无效，请重试")
+        result = []
+        for item in items:
+            if (not isinstance(item, dict) or item.get("kind") not in STUDY_KINDS
+                    or not isinstance(item.get("text"), str) or not item["text"].strip()):
+                raise ValueError("整课笔记格式无效，请重试")
+            sources = item.get("sources")
+            if (not isinstance(sources, list) or not sources
+                    or not all(isinstance(ref, str) and ref in allowed for ref in sources)):
+                raise ValueError("整课笔记缺少有效来源")
+            note = {"kind": item["kind"], "text": item["text"].strip(),
+                    "sources": list(dict.fromkeys(sources)), "schema_version": STUDY_NOTE_VERSION}
+            if isinstance(item.get("topic"), str) and item["topic"].strip():
+                note["topic"] = item["topic"].strip()[:80]
+            result.append(note)
+        return result
+
+    group_size = 48
+    while len(evidence) > group_size:
+        compressed = []
+        for start in range(0, len(evidence), group_size):
+            group = evidence[start:start+group_size]
+            if len(group) <= 24:
+                compressed.extend(group)
+            else:
+                reduced = merge(group, final=False)
+                if len(reduced) >= len(group):
+                    raise ValueError("整课笔记分组压缩不足，请重试")
+                compressed.extend(reduced)
+        evidence = compressed
+    return merge(evidence, final=True) if evidence else []
 
 def run(req):
     cfg=req.get("route")
@@ -249,27 +342,7 @@ def dispatch(req):
         config=req.get("route") or {"provider":"OpenAI","model":os.getenv("CLASSROOM_CLOUD_MODEL","gpt-4.1-mini")}
         return cloud_api.complete(config,prompt,Path(req["image"]).read_bytes() if req.get("image") else None)
     if stage == "summary":
-        lesson=req["lesson"]
-        evidence=[]
-        for asset in lesson["assets"]:
-            aid=asset["id"]
-            for j,note in enumerate(lesson["results"].get(aid+"/notes",[])):
-                key=aid+"/note/"+json.dumps([note["kind"],note["source"],note["text"]],separators=(",",":"),ensure_ascii=False)
-                evidence.append({"id":f"{aid}/{j}","file":asset["name"],"kind":note["kind"],
-                                 "text":lesson["edits"].get(key,note["text"]),"status":lesson["edits"].get(key+"/status","待确认")})
-        def summarize(group):
-            allowed={row["id"] for row in group}
-            data=language_model("为"+lesson["course"]+"整理本节课堂的双语速览。比较录音和课件，冲突标为待确认，"
-                        "特别检查题号、日期、否定词。JSON 格式 {items:[{text:双语说明,sources:[原始id]}]}。"
-                        +json.dumps(group,ensure_ascii=False),structured=True)["items"]
-            if not isinstance(data,list) or any(not isinstance(i.get("text"),str) or not i.get("sources")
-                    or not all(s in allowed for s in i["sources"]) for i in data):
-                raise ValueError("整课摘要缺少有效来源")
-            return data
-        overview=[]
-        for start in range(0,len(evidence),40):
-            overview.extend(summarize(evidence[start:start+40]))
-        return overview
+        return summarize_lesson(req["lesson"])
     asset = req["asset"]
     path,root = Path(asset["path"]),Path(req["root"])
     if stage == "verify":

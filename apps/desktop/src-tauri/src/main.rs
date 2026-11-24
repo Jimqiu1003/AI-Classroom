@@ -20,6 +20,7 @@ struct Store {
     gpu: Mutex<()>,
     dropped: Mutex<Vec<PathBuf>>,
     queue: std::sync::mpsc::Sender<String>,
+    audio_progress: Mutex<Option<Value>>,
 }
 #[tauri::command]
 fn dropped_files(state: State<Store>) -> Result<Vec<String>> {
@@ -60,8 +61,42 @@ fn catalog(state: State<Store>) -> Result<Value> {
         .map_err(err)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)?;
-    Ok(json!({"root":state.root,"lessons":lessons,"courses":names}))
+    Ok(
+        json!({"root":state.root,"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION")}),
+    )
 }
+#[tauri::command]
+fn processing_audio(state: State<Store>) -> Result<Option<Value>> {
+    Ok(state.audio_progress.lock().map_err(err)?.clone())
+}
+
+#[tauri::command]
+fn archive_lesson(state: State<Store>, id: String, archive: bool) -> Result<()> {
+    let db = state.db.lock().map_err(err)?;
+    let queued: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE lesson = ?1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if queued {
+        return Err("课堂正在排队或处理，结束后可以归档".into());
+    }
+    let mut lesson = load(&db, &id)?;
+    if archive {
+        if lesson["archived_at"].is_null() {
+            let timestamp: String = db
+                .query_row("SELECT CURRENT_TIMESTAMP", [], |r| r.get(0))
+                .map_err(err)?;
+            lesson["archived_at"] = json!(timestamp);
+        }
+    } else {
+        lesson["archived_at"] = Value::Null;
+    }
+    save(&db, &lesson)
+}
+
 #[tauri::command]
 fn create_course(state: State<Store>, name: String) -> Result<()> {
     if name.trim().is_empty() {
@@ -167,7 +202,7 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
     }
     if key.contains("/note/") {
         item["summary"] = Value::Null;
-        item["status"] = json!("笔记已修订 · 可更新整课速览");
+        item["status"] = json!("笔记已修订 · 可更新整课笔记");
     }
     item["edits"][key] = json!(value);
     save(&db, &item)
@@ -411,10 +446,20 @@ fn main() {
  INSERT OR IGNORE INTO courses(name) SELECT DISTINCT json_extract(data,'$.course') FROM lessons;
  CREATE TRIGGER IF NOT EXISTS lesson_course AFTER INSERT ON lessons BEGIN INSERT OR IGNORE INTO courses VALUES(json_extract(NEW.data,'$.course')); END;")?;
  let (queue, pending)=std::sync::mpsc::channel::<String>();
- {let mut jobs=db.prepare("SELECT lesson FROM jobs ORDER BY rowid")?;
-  for id in jobs.query_map([],|row|row.get::<_,String>(0))?{queue.send(id?)?;}
+ let resumed = {
+    let mut jobs=db.prepare("SELECT lesson FROM jobs ORDER BY rowid")?;
+    let rows=jobs.query_map([],|row|row.get::<_,String>(0))?;
+    rows.collect::<std::result::Result<Vec<_>,_>>()?
+ };
+ for id in resumed {
+    if let Ok(mut lesson)=load(&db,&id) {
+        lesson["status"]=json!("等待恢复");
+        lesson["active_step"]=Value::Null;
+        save(&db,&lesson)?;
+    }
+    queue.send(id)?;
  }
- app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),dropped:Mutex::new(vec![]),queue});
+ app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(None)});
  let handle=app.handle().clone();
  std::thread::spawn(move||{
      for id in pending {
@@ -431,5 +476,5 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }

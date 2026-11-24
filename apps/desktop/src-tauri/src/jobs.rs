@@ -14,6 +14,10 @@ pub(super) fn enqueue(
     let mut db = state.db.lock().map_err(err)?;
     let tx = db.transaction().map_err(err)?;
     let mut current = load(&tx, &id)?;
+    if !current["archived_at"].is_null() {
+        return Err("请先恢复已归档课堂".into());
+    }
+
     if let Some(cfg) = &route {
         validate_route(cfg)?;
         let actual: Vec<_> = current["assets"]
@@ -34,6 +38,7 @@ pub(super) fn enqueue(
         current["approved_assets"] = json!(assets);
         current["llm_route"] = json!(route);
         current["status"] = json!("已排队");
+        current["active_step"] = Value::Null;
         save(&tx, &current)?;
         tx.commit().map_err(err)?;
         state.queue.send(id).map_err(err)?;
@@ -78,6 +83,7 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
                         "notes" => "生成笔记",
                         _ => "分析课件",
                     };
+                    current["active_step"] = json!(key);
                     current["status"] = json!(format!("处理中 {step}/{total} · {label} · {}", asset["name"].as_str().unwrap_or("资料")));
                     save(&db, &current)?;
                     current
@@ -120,18 +126,24 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
         let db = state.db.lock().map_err(err)?;
         let mut current = load(&db, &id)?;
         if current["summary"].is_null() && current["assets"] == initial["assets"] {
-            current["status"] = json!(format!("处理中 {total}/{total} · 生成整课速览"));
+            current["active_step"] = json!("summary");
+            current["status"] = json!(format!("处理中 {total}/{total} · 整理整课笔记"));
             save(&db, &current)?;
             drop(db);
             let output = call_worker(&app, json!({"stage":"summary","route":initial["llm_route"],"lesson":current}));
             let db = state.db.lock().map_err(err)?;
             let mut latest = load(&db, &id)?;
             match output {
-                Ok(summary) if latest["assets"] == current["assets"] => {
+                Ok(summary) if latest["assets"] == current["assets"] && latest["edits"] == current["edits"] => {
                     latest["summary"] = summary;
+                    latest["summary_version"] = json!(2);
+                    latest["active_step"] = Value::Null;
                     latest["status"] = json!("完成")
                 }
-                Ok(_) => latest["status"] = json!("待处理"),
+                Ok(_) => {
+                    latest["active_step"] = Value::Null;
+                    latest["status"] = json!("待处理");
+                }
                 Err(e) => {
                     latest["status"] = json!(format!("处理暂停 · {e}"));
                     save(&db, &latest)?;
@@ -140,6 +152,7 @@ pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<
             }
             return save(&db, &latest);
         }
+        current["active_step"] = Value::Null;
         current["status"] = if current["assets"] == initial["assets"] {
             json!("完成")
         } else {
