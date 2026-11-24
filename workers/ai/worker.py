@@ -174,7 +174,11 @@ def extract(rows, course):
 
 
 def run(req):
-    token=route.set(req.get("route"))
+    cfg=req.get("route")
+    if cfg and req.get("lesson",{}).get("id"):
+        cfg={**cfg,"session":req["lesson"]["id"]}
+        req={**req,"route":cfg}
+    token=route.set(cfg)
     try:
         return dispatch(req)
     finally:
@@ -183,6 +187,10 @@ def run(req):
 
 def dispatch(req):
     stage = req["stage"]
+    if stage == "credential_status":
+        return cloud_api.key_status(req["provider"])
+    if stage == "go_usage":
+        return cloud_api.go_usage(req.get("reuse_console") is True)
     if stage == "credential":
         return cloud_api.credential(req.get("provider","OpenAI"),req["key"])
     if stage == "diagnostics":

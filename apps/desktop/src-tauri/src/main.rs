@@ -484,8 +484,16 @@ async fn store_cloud_key(app: tauri::AppHandle, key: String,provider:Option<Stri
     .await
     .map_err(err)?
 }
+#[tauri::command]
+async fn cloud_key_status(app:tauri::AppHandle,provider:String)->Result<Value>{
+    tauri::async_runtime::spawn_blocking(move||call_worker(&app,json!({"stage":"credential_status","provider":provider}))).await.map_err(err)?
+}
+#[tauri::command]
+async fn check_go_usage(app:tauri::AppHandle,reuse_console:bool)->Result<Value>{
+    tauri::async_runtime::spawn_blocking(move||call_worker(&app,json!({"stage":"go_usage","reuse_console":reuse_console}))).await.map_err(err)?
+}
 fn validate_route(cfg:&Value)->Result<()> {
-    if !matches!(cfg["provider"].as_str(),Some("DeepSeek"|"OpenCode"|"OpenAI")) || cfg["model"].as_str().is_none_or(|s|s.trim().is_empty()||s.len()>200){return Err("云端服务或模型 ID 无效".into())}
+    if !matches!(cfg["provider"].as_str(),Some("DeepSeek"|"OpenCode"|"OpenCode Go"|"OpenAI")) || cfg["model"].as_str().is_none_or(|s|s.trim().is_empty()||s.len()>200){return Err("云端服务或模型 ID 无效".into())}
     Ok(())
 }
 fn main() {
@@ -527,5 +535,5 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,enqueue,tutor,export_text,choose_data,delete_lesson,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
