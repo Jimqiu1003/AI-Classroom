@@ -628,6 +628,13 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   app = launch();
   await connect();
   socket.onmessage = receive;
+  await until(
+    () =>
+      evaluate(
+        "typeof window.__TAURI_INTERNALS__?.invoke === 'function' && !!document.querySelector('h1')",
+      ),
+    "Desktop did not finish loading after restart",
+  );
   const archivedLesson = (await invoke("catalog")).lessons[0];
   assert.ok(archivedLesson.archived_at);
   assert.equal(
