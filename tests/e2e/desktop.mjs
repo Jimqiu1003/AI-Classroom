@@ -524,6 +524,7 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     select.dispatchEvent(new Event("change", {bubbles:true}));
     return true;
   })()`);
+  await until(() => evaluate("!!document.querySelector('.note-version select')"), "Updated note versions did not reach the React catalog");
   assert.ok(await selectVersion("0"));
   await until(() => evaluate("document.querySelector('.history-notes')?.innerText.includes('历史笔记')"), "Historical notes not visible");
   assert.ok(await evaluate("document.querySelectorAll('.history-notes button').length > 0"));
