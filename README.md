@@ -1,64 +1,99 @@
 # AI Classroom Companion
 
-AI Classroom Companion（AI 课堂学习伴侣）是一款 Windows 学习应用。它将课后导入的英文课堂录音、PPT、PDF 和板书照片整理为可查证的双语 **AI笔记**，帮助学生理解老师的讲解、核对作业并复习专业英语。
+AI Classroom Companion（AI 课堂学习伴侣）是一款 Windows 学习应用。用户课后导入英文课堂录音，以及可选的 PPT、PDF 和板书照片，应用将资料整理为可查证的双语 **AI笔记**，帮助学生理解老师讲解、核对课堂要求与作业，并复习专业英语。
 
-## V1 目标
+## V1.0 目标
 
-- 导入 60–90 分钟的课堂录音，在本地完成语音转录、说话人分离和时间对齐。
-- 理解静态课件、板书、图表和公式，并关联到相关的课堂讲解。
-- 生成包含课堂速览、知识点、作业和英语词汇的 AI笔记。用户可以回听原始录音、查看课件证据并纠错。
-- 支持按课程管理历史课堂与待办任务，从笔记直接发起本地答疑，或在用户授权后按需使用云端 AI。
+- 导入约 60–90 分钟课堂录音，在本机完成语音转录、说话人分离和时间对齐。
+- 理解静态课件、板书、图表和公式，并关联到相关课堂讲解。
+- 生成课堂速览、知识点、作业/要求和英语词汇等 AI笔记。
+- 允许用户回听原始录音、查看课件证据、修订转录与说话人并纠正笔记。
+- 支持按课程管理历史课堂和待办任务。
+- 支持本地答疑；云端 AI 仅在用户查看发送范围并明确授权后使用。
 
-采用 Tauri 2、Rust、React、TypeScript 和独立的 Python AI Worker，使用 SQLite 和本机文件保存课堂数据。
+## V1.0 范围与非目标
+
+**V1.0：**
+- Windows 11 x64 桌面应用。
+- 课后导入录音笔文件；MP3、WAV、M4A 为优先格式，其他格式以实际解码测试为准。
+- 静态 PPT、PDF、图片和板书材料。
+- 本地 AI 处理与用户授权的云端 AI。
+- 可追溯 AI笔记、人工修订、任务管理和导出。
+
+**不属于 V1.0：**
+- 实时课堂录音或实时转写。
+- 实时视频/屏幕理解。
+- macOS、iOS、Android 客户端。
+- 多用户云端协作或在线课堂平台集成。
+- 未经用户确认的自动云端上传。
+
+## 技术架构
+
+当前技术基线：
+- Tauri 2、Rust、React、TypeScript、Vite。
+- 独立 Python AI Worker。
+- SQLite + 本机文件存储。
+- 本地模型与云端 Provider Adapter。
+
+Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相关处理。模型名称、量化配置和 GPU 执行策略以真实课堂样本与目标电脑实测为准。
+
+## 当前版本状态
+
+当前 Windows x64 预发行版为 **V1.0-rc2**（应用版本 `1.0.0-rc.2`）。
+
+- 课堂笔记按主题组织并优先展示作业。知识点可直接发起答疑或复制精选上下文。
+- 转录支持阅读版、原始识别和人工修订，来源仍可定位到录音时间或课件页码。
+- 处理中心显示阶段和可测的转写进度，课堂支持归档及恢复。
+
+**已知待验收项：**
+- 真实课堂录音的 ASR 准确率和专业术语表现。
+- 目标 GPU 上的显存峰值、稳定性与完整处理时间。
+- 说话人区分和教师归属准确率。
+- PPTX、HEIC 及真实板书材料的保真度。
+- 真实云端 Provider 调用与用量记录。
+- 未预装运行环境的 Windows 安装体验，以及完整一小时课堂的复习效果。
+
+合成数据测试、模拟模型测试和真实课堂验收是不同层级，不能互相替代。详细状态见 [V1.0 验收标准](docs/product/acceptance.md)。
 
 ## 项目位置
 
-- 项目总目录为 `D:\01_MyProjects\AI Classroom`。
-- 代码工作区为 `D:\01_MyProjects\AI Classroom\AI Classroom-workspace`。
-- 本机运行数据目录为 `D:\01_MyProjects\AI Classroom\AI Classroom Data`。
+默认开发机路径：
+- 项目总目录：`D:\01_MyProjects\AI Classroom`
+- 代码工作区：`D:\01_MyProjects\AI Classroom\AI Classroom-workspace`
+- 本机运行数据：`D:\01_MyProjects\AI Classroom\AI Classroom Data`
+- 安装与验收环境：`D:\01_MyProjects\AI Classroom\AI Classroom Lab`
 
-完整目录规范及按需创建规则见 [AGENTS.md](AGENTS.md)。
+完整目录规范见 [AGENTS.md](AGENTS.md)。源码不得依赖上述开发机绝对路径；发布版数据位置应由应用配置解析。
 
-## 当前状态
+## 安装与模型配置
 
-当前交付 V1 功能验收候选版 **V1.0-rc1**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+在 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2) 下载 Windows x64 安装包。
 
-## 云端 LLM
-
-在「设置」选择 DeepSeek、OpenCode Console 或 OpenAI，填写有权使用的模型 ID，保存对应 API Key。点击「发送测试问题验证 API」可用一个简短问题检查账户权限。密钥分服务保存在 Windows 凭据管理器，兼容 v0.9.0 的 OpenAI 密钥。
-
-开启「课堂整理与笔记使用云端模型」，即可跳过 Ollama 和 Qwen3.5 下载。确认一节课的发送范围后，应用按阶段发送转录片段、课件页面与提取结果，生成阅读版、知识点、作业及整课摘要。答疑可独立切换。课件及带图答疑需要模型支持图片，课堂处理需要模型能返回 JSON。本机继续承担录音转写、对齐和说话人分离。
-
-服务接口见 [DeepSeek](https://api-docs.deepseek.com/)、[OpenCode Console](https://opencode.ai/docs/console/models/) 和 [OpenAI Responses](https://platform.openai.com/docs/api-reference/responses)。OpenCode 使用 Console API Key 和可供第三方客户端调用的模型。
-
-## OpenCode Go
-
-已订阅 Go 时，在「设置」选 **OpenCode Go**。用 v0.9.1 保存过 Go Key 的用户可以勾选「在 Go 中使用之前保存的 OpenCode Key」。点击「验证 Go 订阅并查看用量」查询 5 小时、每周与每月额度。该操作只读取用量。再用「发送测试问题验证 API」检查选定模型能否返回文本。该请求计入模型用量。
-
-默认模型为 `deepseek-v4.1-flash`，可选择 Go 模型或填写模型 ID，支持粘贴带 `opencode-go/` 前缀的名称。模型接口可由应用自动选择，也可手动指定。订阅、模型或区域访问问题请参阅 [OpenCode Go 文档](https://opencode.ai/docs/console/go/)。
-
-## Windows 原位升级
-
-关闭应用后，运行与已安装版本匹配的增量包。V1.0-rc1 提供从 v0.9.2、v0.9.3 和 v0.9.4 原位升级的增量包。它沿用 Windows 记录的安装位置，复用 SHA-256 匹配的文件，保留课堂资料、模型和设置。
-
-安装包发布在 [GitHub Releases](https://github.com/Jimqiu1003/AI-Classroom/releases)。首次安装用完整包。若安装版本或文件不匹配，关闭应用后用完整包进入原位更新模式。在 PowerShell 里将当前目录切换到安装包所在的目录后执行：
+- 首次安装使用 `AI-Classroom-Companion_1.0.0-rc.2_x64-setup.exe`。
+- 从官方 RC1 更新时，先等待课堂任务结束并关闭应用，再运行带 `update-from-1.0.0-rc.1` 的增量包。增量包会校验已安装版本和可复用文件。
+- 增量校验不匹配或从其他版本升级时，用 PowerShell 运行完整安装包的原位更新模式：
 
 ```powershell
-& '.\AI-Classroom-Companion_1.0.0-rc.1_x64-setup.exe' /UPDATE /P
+& '.\AI-Classroom-Companion_1.0.0-rc.2_x64-setup.exe' /UPDATE /P
 ```
 
-发布时先构建完整包，再将生成的 Tauri NSIS 模板、当版完整包和保留的旧版完整包交给 `scripts/release/build-delta.py`。通过 `--baseline` 可指定多个旧版本，该脚本省略所有基线都已有且内容一致的资源。运行 `python scripts/release/build-delta.py --help` 查看工具和路径参数。
+原位升级沿用已有安装位置。课堂数据和模型存放于独立数据目录。模型和 GPU Worker 环境需单独配置，见 [验收与模型下载](docs/product/验收与模型下载.md) 和 [云端 Provider 与隐私规则](docs/product/cloud-providers.md)。
 
-## 代码入口
+模型文件、CUDA/PyTorch 兼容性和访问许可可能随版本变化。下载前核对官方模型卡、许可证和文件校验信息；不要从不可信镜像获取可执行文件或模型权重。
 
-- `apps/desktop/src/` 提供课堂、任务、答疑和设置界面。
-- `apps/desktop/src-tauri/src/main.rs` 注册桌面命令，`jobs.rs` 处理队列、阶段进度和任务恢复，`worker.rs` 负责启动 Python 和读取结果。
-- `crates/storage/` 保存课堂记录和导入的资料，`workers/ai/` 提供本地音频和云端模型适配。
-- `tests/` 保存合成资料测试，GitHub Actions 在 Windows 上执行 Worker 测试和安装包构建。
+## 云端 AI
+
+当前项目说明列出的 Provider 包括 DeepSeek、OpenCode Console、OpenCode Go 和 OpenAI。实际可用模型、端点、订阅权益和接口兼容性以服务商当前文档及用户账号为准。
+
+- API Key 通过 Windows 凭据管理器保存。
+- 用户必须确认本次发送范围。
+- 默认只发送完成任务所需的最小资料。
+- 不应默认上传整节原始录音或整套课件。
+- Provider 详细配置与隐私规则见 [cloud-providers.md](docs/product/cloud-providers.md)。
 
 ## 本地构建
 
-在具备 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2 的环境中，从代码根目录执行以下命令。若终端找不到链接器，请使用 x64 Native Tools Command Prompt。
+在具备 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2 的环境中，从代码根目录执行：
 
 ```powershell
 cd apps/desktop
@@ -66,10 +101,33 @@ npm ci
 npm run tauri build
 ```
 
-安装包位于 `apps/desktop/src-tauri/target/release/bundle/nsis/`。构建脚本获取带哈希校验的 Windows 嵌入式 Python。应用优先使用数据目录中的 `models/worker-env/Scripts/python.exe`，也支持用 `CLASSROOM_PYTHON` 指定解释器。开发运行前先执行 `scripts/release/prepare-runtime.ps1` 准备基础解释器。
+安装包位置以当前 Tauri 构建配置为准。当前项目说明记录的 NSIS 输出目录为：
 
-## 验证记录
+`apps/desktop/src-tauri/target/release/bundle/nsis/`
 
-2026-11-24 在 Windows 本机完成 TypeScript 检查、Vite 构建、Rust release 编译和 NSIS 打包。6 项 Worker 检查通过，包含 90 分钟合成音频分段完整性、PDF 页码与预览、错误来源拦截和人工修订输入。桌面端到端测试在独立临时资料库运行，覆盖原生文件选择、SQLite、回听、缺模型失败、从检查点继续、修订后重算及删除课堂时保留外部原件。从安装包解出的程序也通过同一测试。模型响应使用本地测试替身。
+构建脚本和 Worker Runtime 准备方式可能随版本调整；开始构建前先阅读仓库中的脚本和对应文档。若终端找不到链接器，请使用 x64 Native Tools Command Prompt。
 
-真实录音识别准确率、GPU 显存、说话人区分、PPTX/HEIC 实际材料保真、真实云端答疑、安装向导及用户学习体验均待验收。
+## 验证与测试
+
+测试分为：
+1. 单元/静态检查。
+2. 合成资料的集成与 E2E 测试。
+3. 真实模型推理、性能和资源测试。
+4. 经授权且人工校对的真实课堂端到端验收。
+
+每次发布在 GitHub Release 中记录构建提交、安装包校验值和实测范围。详见 [基准测试计划](docs/testing/benchmark.md)。
+
+## 文档索引
+
+- [AGENTS.md](AGENTS.md)：Agent 开发约定和安全边界。
+- [V1.0 验收标准](docs/product/acceptance.md)：功能范围、验收门槛和发布条件。
+- [架构总览](docs/architecture/overview.md)：组件职责、数据流和任务执行。
+- [数据契约](docs/architecture/data-contracts.md)：数据对象、证据关系和版本兼容原则。
+- [模型基准测试计划](docs/testing/benchmark.md)：WER、DER、RTF、显存和真实课堂评估。
+- [云端 Provider 与隐私](docs/product/cloud-providers.md)：授权、最小化发送、密钥与 Provider 适配。
+- [开发工作流](docs/development/workflow.md)：分支、PR、测试和 Agent 协作。
+- [架构决策记录索引](docs/decisions/README.md)：关键决策及其原因。
+
+## 许可证
+
+许可证文件以仓库根目录 `LICENSE` 为准。若仓库尚未提供 LICENSE，不应仅凭 README 推断项目已采用某种开源许可证。
