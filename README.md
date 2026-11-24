@@ -21,7 +21,7 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 
 ## 当前状态
 
-当前交付 V1 功能验收候选版 **0.9.3**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
+当前交付 V1 功能验收候选版 **0.9.4**。课堂管理、资料导入、持久化处理队列、笔记与任务、证据回听、人工修订、导出及答疑通过 Windows 桌面入口提供。模型权重由用户单独配置。详见[验收与模型下载](docs/product/验收与模型下载.md)。
 
 ## v0.9.1 云端 LLM
 
@@ -36,6 +36,18 @@ AI Classroom Companion（AI 课堂学习伴侣）是一款规划中的 Windows �
 已订阅 Go 时，在「设置」选 **OpenCode Go**。用 v0.9.1 保存过 Go Key 的用户可以勾选「在 Go 中使用之前保存的 OpenCode Key」。点击「验证 Go 订阅并查看用量」查询 5 小时、每周与每月额度。该操作只读取用量。再用「发送测试问题验证 API」检查选定模型能否返回文本。该请求计入模型用量。
 
 默认模型为 `deepseek-v4.1-flash`，可选择 Go 模型或填写模型 ID，支持粘贴带 `opencode-go/` 前缀的名称。模型接口可由应用自动选择，也可手动指定。订阅、模型或区域访问问题请参阅 [OpenCode Go 文档](https://opencode.ai/docs/console/go/)。
+
+## Windows 原位升级
+
+关闭应用。已安装 v0.9.2 或 v0.9.3 的用户可直接运行匹配的 v0.9.4 文件增量包。它沿用 Windows 记录的安装位置，复用 SHA-256 匹配的文件，保留课堂资料、模型和设置。
+
+首次安装用完整包。若安装版本或文件不匹配，关闭应用后用完整包进入原位更新模式。在 PowerShell 里将当前目录切换到安装包所在的目录后执行：
+
+```powershell
+& '.\AI Classroom Companion_0.9.4_x64-setup.exe' /UPDATE /P
+```
+
+发布时先构建完整包，再将生成的 Tauri NSIS 模板、当版完整包和保留的旧版完整包交给 `scripts/release/build-delta.py`。通过 `--baseline` 可指定多个旧版本，该脚本省略所有基线都已有且内容一致的资源。运行 `python scripts/release/build-delta.py --help` 查看工具和路径参数。
 
 ## 本地构建
 
