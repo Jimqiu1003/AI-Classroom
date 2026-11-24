@@ -83,6 +83,14 @@ const usageLabels: Record<string, string> = {
   monthly: "本月",
 };
 
+type ModelChecks = {
+  modelDir: string;
+  python: string;
+  models: { name: string; status: string; detail: string }[];
+  packages: Record<string, boolean>;
+  ollama: boolean | null;
+};
+
 function App() {
   const saved = localStorage.getItem("classroom.provider");
   const [provider, setProvider] = useState<Provider>(
@@ -143,7 +151,7 @@ function App() {
     [answer, setAnswer] = useState(""),
     [cloud, setCloud] = useState(cloudLessons);
   const [pending, setPending] = useState<string[]>([]),
-    [checks, setChecks] = useState<Record<string, boolean>>({}),
+    [checks, setChecks] = useState<ModelChecks | null>(null),
     [secret, setSecret] = useState("");
   const [attachment, setAttachment] = useState<{
     ref: [string, string, number];
@@ -151,6 +159,26 @@ function App() {
   } | null>(null);
   const [deep, setDeep] = useState(false);
   const lastRevision = React.useRef(-1);
+  const [selectedRoot, setSelectedRoot] = useState("");
+  const [checkVersion, setCheckVersion] = useState(0);
+  const [checkError, setCheckError] = useState("");
+  useEffect(() => {
+    if (view !== "设置") return;
+    let active = true;
+    setChecks(null);
+    setCheckError("");
+    invoke<ModelChecks>("diagnostics", { cloud: cloudLessons }).then(
+      (value) => {
+        if (active) setChecks(value);
+      },
+      (error) => {
+        if (active) setCheckError(String(error));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [view, cloudLessons, checkVersion]);
   const lesson = data.lessons.find((l) => l.id === selected) ?? data.lessons[0];
   async function refresh() {
     setPending(await invoke<string[]>("dropped_files"));
@@ -858,23 +886,51 @@ function App() {
           <>
             <h2>本机配置</h2>
             <p>数据目录 · {data.root}</p>
-            <button onClick={() => action(() => invoke("choose_data"))}>
-              选择数据目录（重启后生效）
+            <button
+              onClick={() =>
+                action(async () => {
+                  const folder = await invoke<string | null>("choose_data");
+                  if (folder) setSelectedRoot(folder);
+                })
+              }
+            >
+              选择数据根目录
             </button>
+            {selectedRoot && <p role="status">重启后使用 {selectedRoot}</p>}
             <div>
-              <button
-                disabled={busy}
-                onClick={() =>
-                  action(async () => setChecks(await invoke("diagnostics")))
-                }
-              >
-                检查模型与运行环境
+              <button onClick={() => setCheckVersion((v) => v + 1)}>
+                重新检查模型与运行环境
               </button>
-              {Object.entries(checks).map(([name, ok]) => (
-                <p key={name}>
-                  {name} · {ok ? "已找到" : "待配置"}
-                </p>
-              ))}
+              {checkError && <p role="alert">{checkError}</p>}
+              {!checks && !checkError && <p role="status">正在检查本机配置…</p>}
+              {checks && (
+                <>
+                  <h3>模型权重</h3>
+                  <p>{checks.modelDir}</p>
+                  {checks.models.map((model) => (
+                    <p key={model.name}>
+                      {model.name} · {model.detail}
+                    </p>
+                  ))}
+                  <h3>Python 运行依赖</h3>
+                  <p>{checks.python}</p>
+                  {Object.entries(checks.packages).map(([name, found]) => (
+                    <p key={name}>
+                      {name} · {found ? "已安装" : "缺少依赖"}
+                    </p>
+                  ))}
+                  {checks.ollama === null ? (
+                    <p>课堂整理使用云端模型</p>
+                  ) : (
+                    <p>
+                      Ollama ·{" "}
+                      {checks.ollama
+                        ? "找到指定模型"
+                        : "服务未运行或指定模型未下载"}
+                    </p>
+                  )}
+                </>
+              )}
             </div>
             <label>
               云端 API 服务

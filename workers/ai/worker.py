@@ -42,11 +42,40 @@ def ollama(prompt, image=None, structured=False):
     return json.loads(content) if structured else content
 
 
+MODEL_FILES = {
+    "Qwen3-ASR-1.7B": ("config.json",),
+    "Qwen3-ForcedAligner-0.6B": ("config.json", "model.safetensors"),
+    "speaker-diarization-community-1": ("config.yaml", "segmentation/pytorch_model.bin",
+        "embedding/pytorch_model.bin", "plda/plda.npz", "plda/xvec_transform.npz"),
+    "faster-whisper-large-v3": ("config.json", "model.bin", "tokenizer.json"),
+}
+
+
+def model_status(root, name):
+    folder = root / "models" / name
+    files = list(MODEL_FILES[name])
+    if name == "Qwen3-ASR-1.7B":
+        index = folder / "model.safetensors.index.json"
+        if index.is_file():
+            try:
+                shards = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+                if not shards or any(not isinstance(f,str) or Path(f).name != f for f in shards):
+                    raise ValueError("invalid shard index")
+                files.extend(sorted(shards))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return "config_error", "分片索引无效"
+        else:
+            files.append("model.safetensors")
+    missing = [f for f in files if not (folder/f).is_file() or
+               (folder/f).stat().st_size < (1024 if f.endswith((".bin",".safetensors")) else 1)]
+    return ("missing", "缺少或未下载完整："+", ".join(missing)) if missing else ("found", "找到所需文件")
+
+
 def local_model(root, name):
-    path = root / "models" / name
-    if not path.is_dir():
-        raise ValueError(f"请安装本地模型到 {path}")
-    return str(path)
+    status, detail = model_status(root,name)
+    if status != "found":
+        raise ValueError(f"{root / 'models' / name} · {detail}")
+    return str(root / "models" / name)
 
 
 def decoder():
@@ -196,16 +225,23 @@ def dispatch(req):
     if stage == "diagnostics":
         from importlib.util import find_spec
         root=Path(req["root"])
-        result = {p:bool(find_spec(p)) for p in ["torch","qwen_asr","pyannote","faster_whisper","keyring","PIL","pymupdf","pillow_heif"]}
-        result.update({name:(root/"models"/name/file).is_file() for name,file in [
-            ("Qwen3-ASR-1.7B","config.json"),("Qwen3-ForcedAligner-0.6B","config.json"),
-            ("speaker-diarization-community-1","config.yaml"),("faster-whisper-large-v3","model.bin")]})
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags",timeout=3) as response:
-                result["Ollama "+os.getenv("CLASSROOM_LLM","qwen3.5:4b")]=any(m["name"]==os.getenv("CLASSROOM_LLM","qwen3.5:4b") for m in json.load(response)["models"])
-        except OSError:
-            result["Ollama"]=False
-        return result
+        models = []
+        for name in MODEL_FILES:
+            status, detail = model_status(root,name)
+            models.append({"name":name,"status":status,"detail":detail})
+        packages = {p:bool(find_spec(p)) for p in ["torch","qwen_asr","pyannote","faster_whisper","PIL","pymupdf","pillow_heif"]}
+        ollama_status = None
+        if not req.get("cloud"):
+            llm = os.getenv("CLASSROOM_LLM","qwen3.5:4b")
+            port = int(os.getenv("CLASSROOM_OLLAMA_PORT","11434"))
+            try:
+                local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with local.open(f"http://127.0.0.1:{port}/api/tags",timeout=3) as response:
+                    ollama_status = any(m["name"] == llm for m in json.load(response)["models"])
+            except (OSError, ValueError, KeyError):
+                ollama_status = False
+        return {"modelDir":str(root/"models"),"python":sys.executable,"models":models,
+                "packages":packages,"ollama":ollama_status}
     if stage == "tutor":
         prompt = "根据以下课堂材料分步答疑，中文解释并保留英文术语。材料："+req["context"]+"\n问题："+req["question"]
         if not req["cloud"]:

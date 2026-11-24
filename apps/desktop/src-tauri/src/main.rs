@@ -408,18 +408,29 @@ async fn review_segment(
     .await
     .map_err(err)?
 }
+fn data_root_for_selection(path: &std::path::Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("models")) {
+        if let Some(parent) = path.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    path.to_path_buf()
+}
+
 #[tauri::command]
-async fn choose_data(app: tauri::AppHandle) -> Result<()> {
+async fn choose_data(app: tauri::AppHandle) -> Result<Option<PathBuf>> {
     if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
         let cfg = app.path().app_config_dir().map_err(err)?;
         fs::create_dir_all(&cfg).map_err(err)?;
+        let selected = data_root_for_selection(folder.path());
         fs::write(
             cfg.join("location.json"),
-            serde_json::to_vec(folder.path()).map_err(err)?,
+            serde_json::to_vec(&selected).map_err(err)?,
         )
         .map_err(err)?;
+        return Ok(Some(selected));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[tauri::command]
@@ -468,10 +479,10 @@ fn delete_lesson(state: State<Store>, id: String) -> Result<()> {
     Ok(())
 }
 #[tauri::command]
-async fn diagnostics(app: tauri::AppHandle) -> Result<Value> {
+async fn diagnostics(app: tauri::AppHandle, cloud: Option<bool>) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        call_worker(&app, json!({"stage":"diagnostics","root":state.root}))
+        call_worker(&app, json!({"stage":"diagnostics","root":state.root,"cloud":cloud.unwrap_or(false)}))
     })
     .await
     .map_err(err)?
