@@ -1,4 +1,5 @@
 mod artifact;
+mod attempt;
 mod backup;
 mod cache;
 mod library_backup;
@@ -9,6 +10,12 @@ mod source;
 mod workflow;
 
 pub use artifact::{mark_notes_dirty, publish_artifact, publish_notes, read_artifact};
+pub use attempt::{
+    attempt_by_id, begin_attempt, converge_stale_attempts, finish_attempt,
+    latest_attempt_for_fingerprint, open_attempts, record_user_decision, request_fingerprint,
+    unsettled_attempts, AttemptOutcome, CloudAttempt, CloudAttemptState, CloudErrorClass,
+    NewAttempt, CLOUD_STAGES,
+};
 pub use cache::{prune_stage_cache, read_stage_cache, stage_cache_key, write_stage_cache};
 pub use backup::{create_database_snapshot, restore_database_snapshot};
 

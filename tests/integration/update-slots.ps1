@@ -31,13 +31,22 @@ path, operation = sys.argv[1:3]
 with sqlite3.connect(path) as db:
     if operation == "init":
         db.executescript("""
-            PRAGMA user_version = 3;
+            PRAGMA user_version = 4;
             CREATE TABLE lessons (id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE jobs (lesson TEXT PRIMARY KEY);
             CREATE TABLE courses (name TEXT PRIMARY KEY);
             CREATE TABLE source_imports (batch TEXT, lesson TEXT, asset TEXT PRIMARY KEY, extension TEXT);
             CREATE TABLE removed_lessons (id TEXT PRIMARY KEY, data TEXT, removed_at TEXT);
             CREATE TABLE job_queue_order (lesson TEXT PRIMARY KEY, priority INTEGER, queued_at INTEGER);
+            CREATE TABLE cloud_requests (
+                sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT, usage TEXT,
+                text_chars INTEGER, images INTEGER, attempt_id TEXT, retry_of TEXT,
+                attempt_no INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'succeeded',
+                stage TEXT NOT NULL DEFAULT 'tutor', provider TEXT, request_fingerprint TEXT,
+                error_class TEXT, error_http INTEGER, finished_at TEXT);
+            CREATE UNIQUE INDEX cloud_attempt_id
+                ON cloud_requests(attempt_id) WHERE attempt_id IS NOT NULL;
+            CREATE INDEX cloud_attempt_open ON cloud_requests(state, sent_at);
         """)
     elif operation == "enqueue":
         db.execute("INSERT INTO jobs VALUES ('queued')")
@@ -51,9 +60,9 @@ with sqlite3.connect(path) as db:
         assert json.loads(data[0]) == {"notes": "Manual edit after upgrade"}
         assert Path(path).with_name("source.wav").read_bytes() == b"synthetic source"
     elif operation == "schema":
-        db.execute("PRAGMA user_version = 4")
+        db.execute("PRAGMA user_version = 5")
     elif operation == "restore-test-schema":
-        db.execute("PRAGMA user_version = 3")
+        db.execute("PRAGMA user_version = 4")
 '@ | Set-Content -LiteralPath $fixture -Encoding ascii
 
 function Use-Fixture([string]$operation) {
@@ -81,7 +90,7 @@ $launcherArgs = @{UpdateRoot=$update; TrustedPublicKey=$public}
 function Add-SignedSlot([string]$parent, [string]$source, [string]$version, [string]$contract) {
     $definition = [ordered]@{
         format=1; product='local.jim.aiclassroom'; platform='windows-x64'; version=$version
-        base_sha=$parent; source_sha=$source; data_schema=3; data_contract=$contract; files=$files
+        base_sha=$parent; source_sha=$source; data_schema=4; data_contract=$contract; files=$files
     }
     [IO.File]::WriteAllText($manifest, ($definition | ConvertTo-Json -Depth 8))
     $signed = $rsa.SignData([IO.File]::ReadAllBytes($manifest), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -136,9 +145,9 @@ function Test-ManagedWindow([string]$directory) {
 
 try {
     $rsa.ToXmlString($false) | Set-Content -LiteralPath $public
-    $first = Add-SignedSlot $base $firstSource '1.1.0' 'classroom-v3'
-    $second = Add-SignedSlot $firstSource $secondSource '2.0.0-rc.1' 'classroom-v3'
-    $incompatible = Add-SignedSlot $firstSource ('c' * 40) '2.0.0-rc.2' 'incompatible-v3'
+    $first = Add-SignedSlot $base $firstSource '1.1.0' 'classroom-v4'
+    $second = Add-SignedSlot $firstSource $secondSource '2.0.0-rc.1' 'classroom-v4'
+    $incompatible = Add-SignedSlot $firstSource ('c' * 40) '2.0.0-rc.2' 'incompatible-v4'
     & $launch @launcherArgs -Action Initialize -LibraryRoot $library -Candidate $first.Name -ExpectedBaseSha $base -LegacyExecutable $entry
     Assert-Active $first.Name
     Assert-Refused { & $launch @launcherArgs -Action Activate -Candidate $incompatible.Name } 'matching signed data contract'
