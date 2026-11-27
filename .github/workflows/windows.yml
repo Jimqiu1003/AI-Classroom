@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
@@ -35,3 +35,8 @@ jobs:
         run: ./scripts/release/build-windows.ps1
       - name: Test Rust desktop and classroom storage
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --bins --tests
+      # Uses only %TEMP% and the release build output; starts the real desktop app twice,
+      # so it runs after the fast gates and needs the WebView2-capable windows-2022 image.
+      - name: Test program slots and update launcher
+        run: ./tests/integration/update-slots.ps1 -BuildDirectory ./apps/desktop/src-tauri/target/release
+        timeout-minutes: 20
