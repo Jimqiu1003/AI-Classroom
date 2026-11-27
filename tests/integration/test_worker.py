@@ -198,6 +198,67 @@ class WorkerContract(unittest.TestCase):
             self.assertEqual(worker.run({"stage":"tutor","cloud":False,"context":"small excerpt","question":"why?"}),"test answer")
             self.assertIn("small excerpt",provider.call_args.args[0])
 
+    def test_vision_publishes_only_after_every_page_is_written(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "sample.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((70, 70), "Chapter one")
+                doc.new_page().insert_text((70, 70), "Chapter two")
+                doc.save(file)
+            request = {"stage": "vision", "root": tmp,
+                       "asset": {"id": "asset", "path": str(file)}, "lesson": {"id": "sample"}}
+            lesson_root = Path(tmp) / "derived/visual-analysis/sample"
+            published = lesson_root / "asset"
+
+            seen = {"calls": 0}
+
+            def fail_on_second_page(prompt, image=None, structured=False):
+                seen["calls"] += 1
+                if seen["calls"] == 2:
+                    raise RuntimeError("provider failed")
+                return "description"
+
+            with patch.object(worker, "language_model", side_effect=fail_on_second_page):
+                with self.assertRaises(RuntimeError):
+                    worker.run(request)
+            self.assertFalse(published.exists(), "a failed run must not publish any page")
+            self.assertEqual(list(lesson_root.iterdir()), [], "staging must not survive a failure")
+
+            with patch.object(worker, "language_model", return_value="description"):
+                result = worker.run(request)
+            self.assertEqual([page["page"] for page in result], [1, 2])
+            self.assertEqual(sorted(page.name for page in published.iterdir()), ["1.png", "2.png"])
+            self.assertEqual(sorted(page.name for page in lesson_root.iterdir()), ["asset"])
+
+    def test_vision_replaces_a_previous_page_set_without_mixing_versions(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "sample.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((70, 70), "Chapter one")
+                doc.new_page().insert_text((70, 70), "Chapter two")
+                doc.save(file)
+            request = {"stage": "vision", "root": tmp,
+                       "asset": {"id": "asset", "path": str(file)}, "lesson": {"id": "sample"}}
+            lesson_root = Path(tmp) / "derived/visual-analysis/sample"
+            published = lesson_root / "asset"
+
+            with patch.object(worker, "language_model", return_value="description"):
+                worker.run(request)
+            self.assertEqual(sorted(page.name for page in published.iterdir()), ["1.png", "2.png"])
+
+            # The second revision has one page; the stale second page must not survive.
+            file.unlink()
+            with pymupdf.open() as doc:
+                doc.new_page().insert_text((70, 70), "Chapter one only")
+                doc.save(file)
+            with patch.object(worker, "language_model", return_value="description"):
+                result = worker.run(request)
+            self.assertEqual([page["page"] for page in result], [1])
+            self.assertEqual(sorted(page.name for page in published.iterdir()), ["1.png"])
+            self.assertEqual(sorted(page.name for page in lesson_root.iterdir()), ["asset"])
+
 
 if __name__=="__main__":
     unittest.main()

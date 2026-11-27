@@ -415,6 +415,22 @@ def summarize_lesson(lesson):
         evidence = compressed
     return merge(evidence, final=True) if evidence else []
 
+def publish_directory(staging, final):
+    """Swap a fully written staging directory into place with one rename."""
+    retired = None
+    if final.exists():
+        retired = final.with_name(final.name + ".retired-" + uuid.uuid4().hex)
+        final.rename(retired)
+    try:
+        staging.rename(final)
+    except BaseException:
+        if retired is not None:
+            retired.rename(final)
+        raise
+    if retired is not None:
+        shutil.rmtree(retired, ignore_errors=True)
+
+
 def run(req):
     cfg=req.get("route")
     if cfg and req.get("lesson",{}).get("id"):
@@ -512,15 +528,29 @@ def dispatch(req):
     if stage == "speakers":
         return diarize(path,root)
     if stage == "vision":
-        pages=[]
-        preview=root/"derived"/"visual-analysis"/req["lesson"]["id"]/asset["id"]
-        preview.mkdir(parents=True,exist_ok=True)
-        for i,(text,image) in enumerate(inspect_pages(path),1):
-            dest=preview/(str(i)+(".png" if image.startswith(bytes.fromhex("89504e47")) else ".jpg"))
-            dest.write_bytes(image)
-            pages.append({"page":i,"preview":str(dest),"native":text,
-                          "text":language_model("解释此课堂材料中的文字、公式、图表和箭头。标出模糊内容。可提取文本："+text[:8000],image)})
-        return pages
+        # Pages are rendered into a staging directory and published with a single
+        # rename, so an interrupted run never leaves half a lesson of previews in
+        # the directory that the reader and the tutor both trust.
+        lesson_root = root / "derived" / "visual-analysis" / req["lesson"]["id"]
+        lesson_root.mkdir(parents=True, exist_ok=True)
+        final = lesson_root / asset["id"]
+        for leftover in lesson_root.glob(asset["id"] + ".*"):
+            if leftover.is_dir() and (".partial-" in leftover.name or ".retired-" in leftover.name):
+                shutil.rmtree(leftover, ignore_errors=True)
+        staging = lesson_root / (asset["id"] + ".partial-" + uuid.uuid4().hex)
+        staging.mkdir()
+        try:
+            pages = []
+            for i, (text, image) in enumerate(inspect_pages(path), 1):
+                name = str(i) + (".png" if image.startswith(b"\x89PNG") else ".jpg")
+                (staging / name).write_bytes(image)
+                pages.append({"page": i, "preview": str(final / name), "native": text,
+                              "text": language_model("解释此课堂材料中的文字、公式、图表和箭头。标出模糊内容。可提取文本：" + text[:8000], image)})
+            publish_directory(staging, final)
+            return pages
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     if stage == "cleanup":
         rows = req["lesson"]["results"][asset["id"]+"/asr"]
         cleaned = []
