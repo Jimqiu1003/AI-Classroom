@@ -1,8 +1,12 @@
+import contextlib
 import io
 import json
+import socket
+import ssl
 import sys
 from pathlib import Path
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"workers/ai"))
@@ -10,7 +14,133 @@ import worker
 import cloud_api
 
 
+class InterruptedBody(io.BytesIO):
+    """A status line arrived, then reading the body failed."""
+
+    def read(self, *args):
+        raise TimeoutError("read timed out")
+
+
+class CloudFailureClassification(unittest.TestCase):
+    """Where a request stopped is what decides whether it may ever be resent."""
+
+    def send(self, *, raises=None, response=None):
+        opener = Mock()
+        if raises is not None:
+            opener.open.side_effect = raises
+        else:
+            opener.open.return_value = response
+        with patch.object(cloud_api.urllib.request, "build_opener", return_value=opener):
+            return cloud_api.send("OpenAI", cloud_api.ENDPOINTS["OpenAI"], "synthetic")
+
+    def failure(self, **kwargs):
+        with self.assertRaises(cloud_api.CloudFailure) as caught:
+            self.send(**kwargs)
+        return caught.exception
+
+    def test_a_request_that_never_left_is_safe_to_resend(self):
+        for reason in (socket.gaierror(11001, "no such host"),
+                       ConnectionRefusedError(10061, "refused"),
+                       ssl.SSLCertVerificationError("certificate verify failed")):
+            with self.subTest(reason=type(reason).__name__):
+                failure = self.failure(raises=urllib.error.URLError(reason))
+                self.assertEqual(failure.phase, cloud_api.PRE_SEND)
+                self.assertIsNone(failure.http)
+                self.assertTrue(failure.retryable)
+
+    def test_a_timeout_cannot_prove_the_request_was_never_sent(self):
+        # urllib merges a slow connect with a slow status line, so this is not
+        # provably pre-send and must stay unresolved.
+        failure = self.failure(raises=urllib.error.URLError(TimeoutError("timed out")))
+        self.assertEqual(failure.phase, cloud_api.AMBIGUOUS)
+        self.assertFalse(failure.retryable)
+
+    def test_an_unknown_connection_failure_stays_unresolved(self):
+        failure = self.failure(raises=urllib.error.URLError(ConnectionResetError("reset")))
+        self.assertEqual(failure.phase, cloud_api.AMBIGUOUS)
+        self.assertFalse(failure.retryable)
+
+    def test_a_refusal_is_reported_with_its_status_code(self):
+        for code in (400, 401, 403, 404, 422, 429):
+            with self.subTest(code=code):
+                failure = self.failure(
+                    raises=urllib.error.HTTPError("https://x", code, "no", {}, None))
+                self.assertEqual(failure.phase, cloud_api.RESPONSE)
+                self.assertEqual(failure.http, code)
+                self.assertFalse(failure.retryable)
+
+    def test_a_server_error_may_have_inferred_before_it_failed(self):
+        for code in (500, 502, 503, 504):
+            with self.subTest(code=code):
+                failure = self.failure(
+                    raises=urllib.error.HTTPError("https://x", code, "no", {}, None))
+                self.assertEqual(failure.phase, cloud_api.AMBIGUOUS)
+                self.assertEqual(failure.http, code)
+                self.assertFalse(failure.retryable)
+
+    def test_a_redirect_is_a_refusal_because_no_body_is_processed(self):
+        failure = self.failure(
+            raises=urllib.error.HTTPError("https://x", 302, "found", {}, None))
+        self.assertEqual(failure.phase, cloud_api.RESPONSE)
+        self.assertFalse(failure.retryable)
+
+    def test_a_body_that_never_finished_arriving_is_unresolved(self):
+        failure = self.failure(response=InterruptedBody())
+        self.assertEqual(failure.phase, cloud_api.RESPONSE_PARTIAL)
+        self.assertFalse(failure.retryable)
+
+    def test_an_unparsable_body_finished_and_is_already_paid_for(self):
+        failure = self.failure(response=io.BytesIO(b"<html>not json</html>"))
+        self.assertEqual(failure.phase, cloud_api.RESPONSE_COMPLETE)
+        self.assertFalse(failure.retryable)
+
+    def test_a_missing_key_never_touches_the_network(self):
+        with patch.object(cloud_api, "credential",
+                          side_effect=cloud_api.MissingCredential("请先在设置中保存 OpenAI API Key")):
+            with self.assertRaises(cloud_api.CloudFailure) as caught:
+                cloud_api.complete({"provider": "OpenAI", "model": "test"}, "probe")
+        self.assertEqual(caught.exception.phase, cloud_api.PRE_SEND)
+        self.assertTrue(caught.exception.retryable)
+
+    def test_an_empty_answer_after_http_200_was_still_billed(self):
+        body = {"choices": [{"message": {"content": ""}}]}
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(json.dumps(body).encode())
+        with patch.object(cloud_api, "credential", return_value="synthetic"), \
+                patch.object(cloud_api.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaises(cloud_api.CloudFailure) as caught:
+                cloud_api.complete({"provider": "DeepSeek", "model": "m"}, "probe")
+        self.assertEqual(caught.exception.phase, cloud_api.RESPONSE_COMPLETE)
+        self.assertFalse(caught.exception.retryable)
+
+    def test_the_framing_survives_the_jsonl_boundary(self):
+        requests = "".join(json.dumps(frame) + "\n" for frame in [
+            {"type": "hello", "version": 1},
+            {"type": "request", "version": 1, "id": "cloud",
+             "request": {"stage": "tutor", "cloud": True, "context": "材料", "question": "为什么"}},
+            {"type": "request", "version": 1, "id": "local", "request": {"stage": "test"}},
+        ])
+        replies = io.StringIO()
+        with patch.object(
+                cloud_api, "credential",
+                side_effect=cloud_api.MissingCredential("请先在设置中保存 API Key")), \
+                contextlib.redirect_stdout(replies):
+            worker.serve_jsonl(io.BytesIO(requests.encode()))
+        hello, classified, unclear = [json.loads(line) for line in replies.getvalue().splitlines()]
+        self.assertEqual(hello["type"], "hello")
+        self.assertEqual(classified["id"], "cloud")
+        self.assertEqual(classified["type"], "error")
+        self.assertEqual(classified["phase"], cloud_api.PRE_SEND)
+        self.assertNotIn("http", classified)
+        # An exception that knows nothing about phases reports none, which the
+        # desktop reads as unresolved rather than as a safe retry.
+        self.assertEqual(unclear["id"], "local")
+        self.assertNotIn("phase", unclear)
+
+
 class CloudTests(unittest.TestCase):
+    """Endpoint, protocol and payload shape for every supported provider."""
+
     def test_cloud_cleanup_uses_selected_protocol_and_validates_json(self):
         for provider in ("DeepSeek","OpenCode","OpenAI"):
             with self.subTest(provider=provider):
@@ -61,8 +191,11 @@ class CloudTests(unittest.TestCase):
 
     def test_unknown_provider_rejected_before_secret_access(self):
         with patch.object(cloud_api,"credential",side_effect=AssertionError):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(cloud_api.CloudFailure) as caught:
                 cloud_api.complete({"provider":"unknown","model":"m"},"test")
+        # A local refusal must never be reported as a request that may have run.
+        self.assertEqual(caught.exception.phase, cloud_api.PRE_SEND)
+        self.assertTrue(caught.exception.retryable)
 
 if __name__=="__main__":
     unittest.main()

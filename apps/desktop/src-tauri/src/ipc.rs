@@ -1,4 +1,5 @@
 use super::{err, Result};
+use classroom_storage::CloudErrorClass;
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -15,6 +16,60 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
 /// honest unknown keeps the run record from claiming the desktop's version.
 pub(super) const UNKNOWN_WORKER_VERSION: &str = "unknown";
 const MAX_WORKER_VERSION: usize = 64;
+
+/// A failed call, kept together with what the worker reported about where it
+/// stopped. `message` stays human-readable for the existing `?` chains; the
+/// class is what decides whether a cloud attempt may ever be resent.
+#[derive(Debug)]
+pub(super) struct FrameFailure {
+    pub(super) class: CloudErrorClass,
+    pub(super) http: Option<u16>,
+    pub(super) message: String,
+}
+
+impl FrameFailure {
+    pub(super) fn new(class: CloudErrorClass, http: Option<u16>, message: impl Into<String>) -> Self {
+        Self {
+            class,
+            http,
+            message: message.into(),
+        }
+    }
+
+    /// Nothing was written, so nothing can have been billed.
+    pub(super) fn pre_send(message: impl Into<String>) -> Self {
+        Self::new(CloudErrorClass::PreSend, None, message)
+    }
+
+    /// The worker answered, but not with something this request can use.
+    pub(super) fn result_unusable(message: impl Into<String>) -> Self {
+        Self::new(CloudErrorClass::ResultUnusable, None, message)
+    }
+
+    /// The worker is gone; whether it had answered is unknowable from here.
+    pub(super) fn worker_lost(message: impl Into<String>) -> Self {
+        Self::new(CloudErrorClass::WorkerLost, None, message)
+    }
+}
+
+/// Map a reported phase onto the only question that matters afterwards: may this
+/// request be sent again without asking the user for more money.
+fn classify(phase: Option<&str>, http: Option<u16>) -> CloudErrorClass {
+    match phase {
+        Some("pre_send") => CloudErrorClass::PreSend,
+        // A refusal proves the provider answered instead of inferring; a 5xx does
+        // not, so an unexpected status stays unresolved.
+        Some("response") => match http {
+            Some(code) if (300..500).contains(&code) => CloudErrorClass::Rejected,
+            _ => CloudErrorClass::Ambiguous,
+        },
+        Some("response_partial") | Some("ambiguous") => CloudErrorClass::Ambiguous,
+        Some("response_complete") | Some("result_unusable") => CloudErrorClass::ResultUnusable,
+        // No phase: an older worker, or a stage that never goes near the network.
+        // Unresolved is the only answer that cannot double-bill.
+        _ => CloudErrorClass::Ambiguous,
+    }
+}
 
 pub(super) struct Session {
     child: Child,
@@ -75,13 +130,18 @@ impl Session {
         &self.worker_version
     }
 
-    pub(super) fn request(&mut self, id: &str, data: &Value) -> Result<Value> {
-        self.write(&json!({"type":"request", "version": VERSION, "id":id, "request":data}))?;
+    pub(super) fn request(
+        &mut self,
+        id: &str,
+        data: &Value,
+    ) -> std::result::Result<Value, FrameFailure> {
+        self.write(&json!({"type":"request", "version": VERSION, "id":id, "request":data}))
+            .map_err(FrameFailure::pre_send)?;
         let response = self
             .frames
             .recv()
-            .map_err(|_| "Worker closed before responding")??;
-        parse_response(response, id)
+            .map_err(|_| FrameFailure::worker_lost("Worker closed before responding"))?;
+        parse_response(response.map_err(FrameFailure::result_unusable)?, id)
     }
 
     fn write(&mut self, value: &Value) -> Result<()> {
@@ -142,20 +202,32 @@ fn negotiated_version(response: &Value) -> Result<String> {
     Ok(version.unwrap_or(UNKNOWN_WORKER_VERSION).to_owned())
 }
 
-fn parse_response(response: Value, id: &str) -> Result<Value> {
+fn parse_response(response: Value, id: &str) -> std::result::Result<Value, FrameFailure> {
     if response["id"] != id || response["version"] != VERSION {
-        return Err("Worker IPC response does not match the active request".into());
+        return Err(FrameFailure::result_unusable(
+            "Worker IPC response does not match the active request",
+        ));
     }
     match response["type"].as_str() {
         Some("result") => response
             .get("data")
             .cloned()
-            .ok_or("Worker result has no data".into()),
-        Some("error") => Err(response["message"]
-            .as_str()
-            .unwrap_or("Worker request failed")
-            .to_owned()),
-        _ => Err("Unexpected Worker IPC response".into()),
+            .ok_or_else(|| FrameFailure::result_unusable("Worker result has no data")),
+        Some("error") => Err(FrameFailure::new(
+            classify(
+                response["phase"].as_str(),
+                response["http"].as_u64().and_then(|code| u16::try_from(code).ok()),
+            ),
+            response["http"]
+                .as_u64()
+                .and_then(|code| u16::try_from(code).ok()),
+            response["message"]
+                .as_str()
+                .unwrap_or("Worker request failed"),
+        )),
+        _ => Err(FrameFailure::result_unusable(
+            "Unexpected Worker IPC response",
+        )),
     }
 }
 
@@ -171,14 +243,70 @@ mod tests {
         assert!(
             parse_response(json!({"type":"result","version":2,"id":"a","data":1}), "a").is_err()
         );
+        let failure =
+            parse_response(json!({"type":"error","version":1,"id":"a","message":"failed"}), "a")
+                .unwrap_err();
+        assert_eq!(failure.message, "failed");
+        // A worker that reports no phase cannot prove anything either way.
+        assert_eq!(failure.class, CloudErrorClass::Ambiguous);
+        assert_eq!(failure.http, None);
+    }
+
+    /// The phase a worker reports decides whether a cloud request may ever be
+    /// resent, so every phase in the protocol has one expected answer.
+    #[test]
+    fn a_reported_phase_decides_whether_the_request_may_be_resent() {
+        for (phase, http, expected) in [
+            (Some("pre_send"), None, CloudErrorClass::PreSend),
+            (Some("response"), Some(401), CloudErrorClass::Rejected),
+            (Some("response"), Some(429), CloudErrorClass::Rejected),
+            (Some("response"), Some(302), CloudErrorClass::Rejected),
+            (Some("response"), Some(503), CloudErrorClass::Ambiguous),
+            (Some("ambiguous"), None, CloudErrorClass::Ambiguous),
+            (Some("response_partial"), None, CloudErrorClass::Ambiguous),
+            (Some("response_complete"), None, CloudErrorClass::ResultUnusable),
+            (Some("result_unusable"), None, CloudErrorClass::ResultUnusable),
+            (None, None, CloudErrorClass::Ambiguous),
+            (Some("something_new"), None, CloudErrorClass::Ambiguous),
+        ] {
+            assert_eq!(classify(phase, http), expected, "phase {phase:?} http {http:?}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_on_a_status_line_and_a_dead_worker_both_stay_unresolved() {
+        let timed_out = parse_response(
+            json!({"type":"error","version":1,"id":"a","message":"请求超时","phase":"ambiguous"}),
+            "a",
+        )
+        .unwrap_err();
+        assert_eq!(timed_out.class, CloudErrorClass::Ambiguous);
+        assert!(!timed_out.class.safe_to_resend());
         assert_eq!(
-            parse_response(
-                json!({"type":"error","version":1,"id":"a","message":"failed"}),
-                "a"
-            )
-            .unwrap_err(),
-            "failed"
+            timed_out.class.terminal_state(),
+            classroom_storage::CloudAttemptState::Unknown
         );
+
+        let refused = parse_response(
+            json!({"type":"error","version":1,"id":"a","message":"no key","phase":"pre_send"}),
+            "a",
+        )
+        .unwrap_err();
+        assert_eq!(refused.class, CloudErrorClass::PreSend);
+        assert!(refused.class.safe_to_resend());
+    }
+
+    #[test]
+    fn an_answered_but_unusable_result_is_not_treated_as_unsent() {
+        for response in [
+            json!({"type":"result","version":1,"id":"a"}),
+            json!({"type":"result","version":2,"id":"a","data":1}),
+            json!({"type":"greeting","version":1,"id":"a"}),
+        ] {
+            let failure = parse_response(response, "a").unwrap_err();
+            assert_eq!(failure.class, CloudErrorClass::ResultUnusable);
+            assert!(!failure.class.safe_to_resend());
+        }
     }
 
     #[test]
@@ -270,5 +398,37 @@ mod tests {
             )
             .unwrap();
         assert!(diagnostics["models"].is_array());
+    }
+
+    /// A worker that dies after taking a request may already have reached the
+    /// provider, so the outcome cannot be read as a failure to repeat.
+    #[test]
+    fn a_worker_that_dies_after_accepting_a_request_leaves_it_unresolved() {
+        use std::{path::Path, process::Stdio};
+
+        let script = "import json,os,sys\n\
+             print(json.dumps({'type':'hello','version':1,'worker_version':'synthetic'}),flush=True)\n\
+             sys.stdin.readline()\n\
+             os._exit(1)\n";
+        let desktop = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut command = Command::new(desktop.join("runtime/python.exe"));
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut worker = Session::spawn(&mut command).unwrap();
+        worker.negotiate().unwrap();
+
+        let failure = worker
+            .request("x", &json!({"stage":"diagnostics","root":std::env::temp_dir()}))
+            .unwrap_err();
+        assert_eq!(failure.class, CloudErrorClass::WorkerLost);
+        assert!(!failure.class.safe_to_resend());
+        assert_eq!(
+            failure.class.terminal_state(),
+            classroom_storage::CloudAttemptState::Unknown
+        );
     }
 }
