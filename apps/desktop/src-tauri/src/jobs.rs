@@ -188,7 +188,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             let hash = if let Some(asset) = asset {
                 let aid = stage.asset.as_deref().ok_or("课堂资料缺少 ID")?;
                 if stage.operation == "notes" {
-                    keep_reviewed_notes(&latest, &stage.key, aid, &mut output);
+                    keep_reviewed_notes(&mut latest, &stage.key, aid, &mut output);
                 }
                 let artifact = portable_artifact(&state.root, &stage.operation, &output)?;
                 let hash = classroom_storage::publish_artifact(&state.root, &artifact)?;
@@ -298,21 +298,29 @@ fn portable_artifact(root: &std::path::Path, operation: &str, output: &Value) ->
     Ok(artifact)
 }
 
-fn keep_reviewed_notes(lesson: &Value, key: &str, aid: &str, output: &mut Value) {
+/// Carry corrections made against an older note set onto the rerun's notes.
+///
+/// The correction key embeds the source row, and a rerun renumbers rows, so matching
+/// on the row would duplicate the note instead of carrying the correction over. The
+/// note that now holds the same kind and text receives the correction, which keeps it
+/// attached to the content. A corrected note that the rerun dropped is appended back
+/// so the learner's writing is never silently discarded.
+fn keep_reviewed_notes(lesson: &mut Value, key: &str, aid: &str, output: &mut Value) {
     let Some(notes) = output.as_array_mut() else {
         return;
     };
-    let previous = lesson["history"]
+    let previous: Vec<Value> = lesson["history"]
         .as_array()
         .into_iter()
         .flatten()
         .rev()
-        .find(|event| event["key"] == key);
-    for item in previous
+        .find(|event| event["key"] == key)
         .into_iter()
         .flat_map(|event| event["old"].as_array())
         .flatten()
-    {
+        .cloned()
+        .collect();
+    for item in previous {
         let legacy_key = format!(
             "{aid}/note/{}",
             json!([item["kind"], item["source"], item["text"]])
@@ -320,13 +328,28 @@ fn keep_reviewed_notes(lesson: &Value, key: &str, aid: &str, output: &mut Value)
         let edited = ["", "/status", "/category", "/assignment/status"]
             .iter()
             .any(|suffix| !lesson["edits"][format!("{legacy_key}{suffix}")].is_null());
-        let already_present = notes.iter().any(|note| {
-            note["kind"] == item["kind"]
-                && note["source"] == item["source"]
-                && note["text"] == item["text"]
-        });
-        if edited && !already_present {
-            notes.push(item.clone());
+        if !edited {
+            continue;
+        }
+        match notes
+            .iter()
+            .position(|note| note["kind"] == item["kind"] && note["text"] == item["text"])
+        {
+            Some(index) => {
+                let moved_key = format!(
+                    "{aid}/note/{}",
+                    json!([item["kind"], notes[index]["source"], item["text"]])
+                );
+                if moved_key != legacy_key {
+                    for suffix in ["", "/status", "/category", "/assignment/status"] {
+                        let from = format!("{legacy_key}{suffix}");
+                        if let Some(value) = lesson["edits"][&from].as_str().map(str::to_owned) {
+                            lesson["edits"][format!("{moved_key}{suffix}")] = json!(value);
+                        }
+                    }
+                }
+            }
+            None => notes.push(item),
         }
     }
     for note in notes {
@@ -428,4 +451,66 @@ pub(super) fn start_dispatcher(app: tauri::AppHandle, pending: std::sync::mpsc::
             }
         }
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AID: &str = "asset-1";
+
+    /// A lesson whose first note was corrected by the learner before a rerun.
+    fn corrected_lesson() -> Value {
+        let notes_key = format!("{AID}/notes");
+        let mut lesson = json!({
+            "results": {},
+            "history": [{
+                "key": notes_key,
+                "old": [
+                    {"kind": "task", "source": 0, "text": "Do 1-5"},
+                    {"kind": "knowledge", "source": 5, "text": "Definition"}
+                ]
+            }],
+            "edits": {}
+        });
+        let legacy = format!("{AID}/note/{}", json!(["task", 0, "Do 1-5"]));
+        lesson["edits"][legacy] = json!("Do 1-3");
+        lesson
+    }
+
+    #[test]
+    fn a_rerun_moves_a_correction_onto_the_note_that_replaced_it() {
+        let mut lesson = corrected_lesson();
+        let key = format!("{AID}/notes");
+        // The rerun renumbers rows: the same content now sits on row 2.
+        let mut output = json!([
+            {"kind": "task", "source": 2, "text": "Do 1-5"},
+            {"kind": "knowledge", "source": 7, "text": "Definition"}
+        ]);
+
+        keep_reviewed_notes(&mut lesson, &key, AID, &mut output);
+
+        let notes = output.as_array().unwrap();
+        assert_eq!(
+            notes.len(),
+            2,
+            "a correction must move to the new row, not duplicate the note"
+        );
+        let moved = format!("{AID}/note/{}", json!(["task", 2, "Do 1-5"]));
+        assert_eq!(lesson["edits"][&moved], json!("Do 1-3"));
+    }
+
+    #[test]
+    fn a_corrected_note_without_a_replacement_is_kept() {
+        let mut lesson = corrected_lesson();
+        let key = format!("{AID}/notes");
+        let mut output = json!([{"kind": "knowledge", "source": 0, "text": "Definition"}]);
+
+        keep_reviewed_notes(&mut lesson, &key, AID, &mut output);
+
+        let notes = output.as_array().unwrap();
+        assert_eq!(notes.len(), 2, "a dropped note must fall back to the corrected copy");
+        assert!(notes.iter().any(|note| note["text"] == "Do 1-5"));
+    }
 }
