@@ -308,24 +308,6 @@ fn hold_lane(lane: &Mutex<()>, hold: bool) -> Result<Option<MutexGuard<'_, ()>>>
         Ok(None)
     }
 }
-
-/// Stages the cloud route can answer instead of a local model.
-///
-/// These are the same four operations `Workflow::recover` treats as unconfirmed
-/// cloud work, because they are the same set the worker can send upstream.
-fn runs_on_provider(operation: &str) -> bool {
-    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
-}
-
-/// Whether a stage needs the lane before it runs.
-///
-/// A provider-answered stage uploads text or pages and then waits on a network
-/// reply; the machine runs no model, so another job may hold the lane meanwhile.
-/// Everything else keeps exclusive use, exactly as before.
-fn holds_lane(operation: &str, cloud: bool) -> bool {
-    !(cloud && runs_on_provider(operation))
-}
-
 /// One run record: what produced this artifact, and for how long.
 ///
 /// `worker_version` is the build the worker itself reported. The desktop's own
@@ -1417,13 +1399,6 @@ mod tests {
         .unwrap();
         assert!(vision.images, "a page analysis sends pictures");
     }
-
-    /// Asked from a thread of its own: a shared reference in this thread cannot
-    /// stand in for a held lock the way `try_lock` can.
-    fn another_job_gets_the_lane(lane: &std::sync::Mutex<()>) -> bool {
-        std::thread::scope(|scope| scope.spawn(|| lane.try_lock().is_ok()).join().unwrap())
-    }
-
     /// The invariant this task adds: the lane is held exactly while a model runs.
     /// A reused checkpoint runs nothing, so another job must get the lane.
     #[test]
