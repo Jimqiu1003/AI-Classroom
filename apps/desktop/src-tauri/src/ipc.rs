@@ -11,11 +11,16 @@ use std::{
 const VERSION: u64 = 1;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
+/// A worker older than the versioned hello reports nothing about itself. An
+/// honest unknown keeps the run record from claiming the desktop's version.
+pub(super) const UNKNOWN_WORKER_VERSION: &str = "unknown";
+const MAX_WORKER_VERSION: usize = 64;
 
 pub(super) struct Session {
     child: Child,
     input: Option<ChildStdin>,
     frames: Receiver<Result<Value>>,
+    worker_version: String,
 }
 
 impl Session {
@@ -45,6 +50,7 @@ impl Session {
             child,
             input: Some(input),
             frames: rx,
+            worker_version: UNKNOWN_WORKER_VERSION.to_owned(),
         })
     }
 
@@ -60,10 +66,13 @@ impl Session {
         let hello = json!({"type": "hello", "version": VERSION});
         self.write(&hello)?;
         let response = self.frames.recv_timeout(STARTUP_TIMEOUT).map_err(err)??;
-        if response != hello {
-            return Err("Worker IPC handshake is not compatible".into());
-        }
+        self.worker_version = negotiated_version(&response)?;
         Ok(())
+    }
+
+    /// Worker build the handshake reported, or `unknown` for a legacy worker.
+    pub(super) fn worker_version(&self) -> &str {
+        &self.worker_version
     }
 
     pub(super) fn request(&mut self, id: &str, data: &Value) -> Result<Value> {
@@ -119,6 +128,20 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
     serde_json::from_slice(&line).map(Some).map_err(err)
 }
 
+/// Accept any hello that speaks our type and version. Every other field is a
+/// capability this desktop uses when it is present and ignores otherwise, so a
+/// worker that predates the version report still negotiates successfully.
+fn negotiated_version(response: &Value) -> Result<String> {
+    if response["type"] != "hello" || response["version"] != VERSION {
+        return Err("Worker IPC handshake is not compatible".into());
+    }
+    let version = response["worker_version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|version| !version.is_empty() && version.len() <= MAX_WORKER_VERSION);
+    Ok(version.unwrap_or(UNKNOWN_WORKER_VERSION).to_owned())
+}
+
 fn parse_response(response: Value, id: &str) -> Result<Value> {
     if response["id"] != id || response["version"] != VERSION {
         return Err("Worker IPC response does not match the active request".into());
@@ -168,7 +191,39 @@ mod tests {
     }
 
     #[test]
-    fn bundled_worker_reuses_a_real_jsonl_process_after_a_request_error() {
+    fn a_worker_that_reports_a_version_hands_that_version_to_the_desktop() {
+        let response =
+            json!({"type":"hello","version":1,"worker_version":"2.0.0rc1","note_schema":2});
+        assert_eq!(negotiated_version(&response).unwrap(), "2.0.0rc1");
+    }
+
+    #[test]
+    fn a_worker_without_a_version_still_negotiates_and_reports_unknown() {
+        // A worker that predates the version report speaks only the old hello.
+        let legacy = json!({"type":"hello","version":1});
+        assert_eq!(negotiated_version(&legacy).unwrap(), UNKNOWN_WORKER_VERSION);
+
+        // Unknown shapes of the optional field must never fail the handshake.
+        for version in [json!(""), json!("   "), json!(7), json!(null)] {
+            let response = json!({"type":"hello","version":1,"worker_version":version});
+            assert_eq!(
+                negotiated_version(&response).unwrap(),
+                UNKNOWN_WORKER_VERSION
+            );
+        }
+        // A future worker may add fields this desktop does not know yet.
+        let extended = json!({"type":"hello","version":1,"note_schema":9,"capabilities":["x"]});
+        assert_eq!(
+            negotiated_version(&extended).unwrap(),
+            UNKNOWN_WORKER_VERSION
+        );
+
+        assert!(negotiated_version(&json!({"type":"hello","version":2})).is_err());
+        assert!(negotiated_version(&json!({"type":"result","version":1})).is_err());
+    }
+
+    /// The real bundled worker, started the way the desktop starts it.
+    fn bundled_worker() -> Session {
         use std::{path::Path, process::Stdio};
 
         let desktop = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -179,7 +234,33 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut worker = Session::spawn(&mut command).unwrap();
+        Session::spawn(&mut command).unwrap()
+    }
+
+    /// The version the worker package declares for itself.
+    fn declared_worker_version() -> String {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../workers/ai/pyproject.toml"),
+        )
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("version = "))
+        .map(|value| value.trim_matches('"').to_owned())
+        .expect("workers/ai/pyproject.toml declares a version")
+    }
+
+    #[test]
+    fn bundled_worker_reports_the_version_its_package_declares() {
+        let mut worker = bundled_worker();
+        worker.negotiate().unwrap();
+        assert_ne!(worker.worker_version(), UNKNOWN_WORKER_VERSION);
+        assert_eq!(worker.worker_version(), declared_worker_version());
+    }
+
+    #[test]
+    fn bundled_worker_reuses_a_real_jsonl_process_after_a_request_error() {
+        let mut worker = bundled_worker();
         worker.negotiate().unwrap();
         assert!(worker.request("error", &json!({})).is_err());
         let diagnostics = worker

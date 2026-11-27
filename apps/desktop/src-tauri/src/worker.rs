@@ -1,4 +1,9 @@
-use super::{err, ipc::Session, job_control::JobControl, Result, Store};
+use super::{
+    err,
+    ipc::{Session, UNKNOWN_WORKER_VERSION},
+    job_control::JobControl,
+    Result, Store,
+};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader},
@@ -26,6 +31,7 @@ pub(super) struct Worker<'a> {
     session: Option<Session>,
     legacy: bool,
     profile: Option<String>,
+    worker_version: Option<String>,
     progress: Arc<Mutex<Progress>>,
     control: Option<Arc<JobControl>>,
 }
@@ -37,6 +43,7 @@ impl<'a> Worker<'a> {
             session: None,
             profile: None,
             legacy: std::env::var("CLASSROOM_IPC").as_deref() == Ok("legacy"),
+            worker_version: None,
             progress: Arc::default(),
             control: None,
         }
@@ -65,6 +72,7 @@ impl<'a> Worker<'a> {
             let stderr = session.take_stderr().ok_or("Worker stderr unavailable")?;
             drain_stderr(stderr, self.app.clone(), self.progress.clone());
             if session.negotiate().is_ok() {
+                self.worker_version = Some(session.worker_version().to_owned());
                 self.session = Some(session);
             } else {
                 // No actual request has been sent yet. Compatibility fallback
@@ -93,6 +101,15 @@ impl<'a> Worker<'a> {
                 .remove(&lesson);
         }
         result
+    }
+
+    /// Worker build that answered the handshake. The legacy spawn mode has no
+    /// handshake, so its runs are recorded as unknown instead of borrowing the
+    /// desktop's own version.
+    pub(super) fn worker_version(&self) -> &str {
+        self.worker_version
+            .as_deref()
+            .unwrap_or(UNKNOWN_WORKER_VERSION)
     }
 
     fn set_progress(&self, request: &Value, id: Option<String>) -> Result<()> {

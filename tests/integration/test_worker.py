@@ -47,7 +47,9 @@ class WorkerContract(unittest.TestCase):
         with contextlib.redirect_stdout(replies), patch.object(worker, "run", side_effect=[ValueError("failed"), {"ok": True}]):
             worker.serve_jsonl(data)
         hello, error, result = [json.loads(line) for line in replies.getvalue().splitlines()]
-        self.assertEqual(hello, {"type": "hello", "version": 1})
+        self.assertEqual(hello, {"type": "hello", "version": 1,
+                                 "worker_version": worker.WORKER_VERSION,
+                                 "note_schema": worker.STUDY_NOTE_VERSION})
         self.assertEqual(error["id"], "first")
         self.assertEqual(error["type"], "error")
         self.assertEqual(result, {"id": "second", "version": 1, "type": "result", "data": {"ok": True}})

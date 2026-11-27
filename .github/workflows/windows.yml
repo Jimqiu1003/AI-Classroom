@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # windows-latest resolves to win25-vs2026, where WebView2 never opens its CDP
+    # endpoint (actions/runner-images#14738). The desktop E2E needs the 2022 image.
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
@@ -35,3 +37,49 @@ jobs:
         run: ./scripts/release/build-windows.ps1
       - name: Test Rust desktop and classroom storage
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --bins --tests
+      # The image's own runtime is the one that works. windows-2022 ships 131.0.2903.86,
+      # which drives CDP; upgrading it to 158 breaks the endpoint exactly as
+      # actions/runner-images#14738 reports for newer runtimes. Report the version and
+      # install only when the image has no runtime at all.
+      - name: Report WebView2 runtime
+        run: |
+          $keys = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          )
+          function Get-WebView2Version {
+            foreach ($key in $keys) {
+              $pv = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).pv
+              if ($pv) { return $pv }
+            }
+            return $null
+          }
+          $version = Get-WebView2Version
+          Write-Host "WebView2 runtime: $version"
+          if ($version) { exit 0 }
+          Write-Host "No WebView2 runtime found; installing the bootstrapper"
+          $installer = Join-Path $env:RUNNER_TEMP "MicrosoftEdgeWebview2Setup.exe"
+          $ProgressPreference = "SilentlyContinue"
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList "/silent", "/install" -Wait
+          $version = Get-WebView2Version
+          Write-Host "WebView2 runtime after install: $version"
+          if (-not $version) {
+            throw "WebView2 runtime registry key missing after install"
+          }
+      - name: Report runner image
+        run: |
+          Write-Host "ImageOS=$env:ImageOS"
+          Write-Host "ImageVersion=$env:ImageVersion"
+          Write-Host "OS=$([Environment]::OSVersion.VersionString)"
+      - name: Run desktop end-to-end
+        env:
+          CLASSROOM_E2E_DIR: ${{ runner.temp }}
+        run: node tests/e2e/desktop.mjs
+      - name: Upload end-to-end artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-failure
+          path: ${{ runner.temp }}/classroom-smoke-*
+          if-no-files-found: ignore

@@ -178,6 +178,9 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 "stage":stage.operation, "route":initial["llm_route"], "asset":asset, "run_id":workflow.id(),
                 "lesson":lesson, "root":state.root,
             }))?;
+            // The worker can be replaced on its own, so the record names the
+            // build it reported rather than the one that shipped the desktop.
+            let worker_version = worker.worker_version().to_owned();
             let db = state.db.lock().map_err(err)?;
             control.check()?;
             let mut latest = load(&db, &id)?;
@@ -192,12 +195,13 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 }
                 let artifact = portable_artifact(&state.root, &stage.operation, &output)?;
                 let hash = classroom_storage::publish_artifact(&state.root, &artifact)?;
-                latest["runs"][&stage.key] = json!({
-                    "duration_ms":started.elapsed().as_millis() as u64,
-                    "source_sha256":asset["sha256"], "worker_version":env!("CARGO_PKG_VERSION"),
-                    "asr":workflow.profile,
-                    "llm":std::env::var("CLASSROOM_LLM").unwrap_or_else(|_|"qwen3.5:4b".into()),
-                });
+                latest["runs"][&stage.key] = run_metadata(
+                    &worker_version,
+                    started.elapsed().as_millis() as u64,
+                    &asset["sha256"],
+                    &workflow.profile,
+                    json!(std::env::var("CLASSROOM_LLM").unwrap_or_else(|_| "qwen3.5:4b".into())),
+                );
                 if cloud && matches!(stage.operation.as_str(), "notes" | "cleanup" | "vision") {
                     latest["runs"][&stage.key]["llm"] = initial["llm_route"].clone();
                 }
@@ -227,6 +231,27 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
     })
     .await
     .map_err(err)?
+}
+
+/// One run record: what produced this artifact, and for how long.
+///
+/// `worker_version` is the build the worker itself reported. The desktop's own
+/// version says nothing about who computed the notes, because the worker can be
+/// replaced without touching the desktop.
+fn run_metadata(
+    worker_version: &str,
+    duration_ms: u64,
+    source_sha256: &Value,
+    profile: &str,
+    llm: Value,
+) -> Value {
+    json!({
+        "duration_ms": duration_ms,
+        "source_sha256": source_sha256,
+        "worker_version": worker_version,
+        "asr": profile,
+        "llm": llm,
+    })
 }
 
 fn retry_workflow(lesson: &Value, profile: &str, local: bool) -> Result<Workflow> {
@@ -459,6 +484,25 @@ mod tests {
     use super::*;
 
     const AID: &str = "asset-1";
+
+    #[test]
+    fn a_run_record_names_the_worker_build_that_produced_it() {
+        let record = run_metadata("2.0.0rc1", 1200, &json!("abc"), "qwen", json!("qwen3.5:4b"));
+        assert_eq!(record["worker_version"], json!("2.0.0rc1"));
+        assert_eq!(record["duration_ms"], json!(1200));
+        assert_eq!(record["source_sha256"], json!("abc"));
+        assert_eq!(record["asr"], json!("qwen"));
+        assert_eq!(record["llm"], json!("qwen3.5:4b"));
+    }
+
+    #[test]
+    fn a_run_never_claims_the_desktop_version_as_the_worker_version() {
+        // A worker that reports nothing is recorded as unknown, not as the
+        // desktop release that happens to be running it.
+        let unknown = run_metadata("unknown", 0, &json!("abc"), "starter", json!("local"));
+        assert_eq!(unknown["worker_version"], json!("unknown"));
+        assert_ne!(unknown["worker_version"], json!(env!("CARGO_PKG_VERSION")));
+    }
 
     /// A lesson whose first note was corrected by the learner before a rerun.
     fn corrected_lesson() -> Value {
