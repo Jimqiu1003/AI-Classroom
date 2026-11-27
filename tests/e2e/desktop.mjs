@@ -152,6 +152,7 @@ const launch = () =>
   });
 let socket;
 let app = launch();
+let failed = false;
 try {
   async function connect() {
     let target,
@@ -706,12 +707,21 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   console.log(
     "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor and cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
   );
+} catch (error) {
+  failed = true;
+  throw error;
 } finally {
   inferenceFixture.close();
   socket?.close();
   app.kill();
   await delay(1000);
-  await fs
-    .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
-    .catch(() => console.warn("Temporary test directory:", dir));
+  // A failed run keeps its working directory so the uploaded artifacts actually
+  // contain the database, logs and previews that explain the failure.
+  if (failed || process.env.CLASSROOM_E2E_KEEP) {
+    console.warn("E2E artifacts kept at", dir);
+  } else {
+    await fs
+      .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
+      .catch(() => console.warn("Temporary test directory:", dir));
+  }
 }
