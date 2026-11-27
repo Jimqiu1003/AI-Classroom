@@ -76,10 +76,18 @@ jobs:
         env:
           CLASSROOM_E2E_DIR: ${{ runner.temp }}
         run: node tests/e2e/desktop.mjs
-      - name: Upload end-to-end artifacts
+      # The slot contract needs the release build and a real desktop session: it starts
+      # the managed launcher twice. It writes only under %TEMP% and touches no registry
+      # key, so it runs here rather than needing an installer or elevation.
+      - name: Test program slots and update launcher
+        run: ./tests/integration/update-slots.ps1 -BuildDirectory ./apps/desktop/src-tauri/target/release
+        timeout-minutes: 20
+      - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-failure
-          path: ${{ runner.temp }}/classroom-smoke-*
+          name: desktop-failure
+          path: |
+            ${{ runner.temp }}/classroom-smoke-*
+            ${{ runner.temp }}/classroom-update-qa-*
           if-no-files-found: ignore
