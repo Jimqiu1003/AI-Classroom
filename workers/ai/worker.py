@@ -2,6 +2,9 @@
 import base64
 import shutil
 import contextlib
+import hashlib
+import math
+import uuid
 import io
 import json
 import os
@@ -17,6 +20,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import cloud_api
 
 route = ContextVar("llm_route",default=None)
+ipc_request_id = ContextVar("ipc_request_id", default=None)
 
 
 def language_model(prompt,image=None,structured=False):
@@ -48,11 +52,30 @@ MODEL_FILES = {
     "speaker-diarization-community-1": ("config.yaml", "segmentation/pytorch_model.bin",
         "embedding/pytorch_model.bin", "plda/plda.npz", "plda/xvec_transform.npz"),
     "faster-whisper-large-v3": ("config.json", "model.bin", "tokenizer.json"),
+    "faster-whisper-small.en": ("config.json", "model.bin", "tokenizer.json"),
 }
 
 
+def model_folder(root, name):
+    models = root / "models"
+    active = models / ".active" / (name + ".json")
+    if not active.is_file():
+        return models / name
+    version = json.loads(active.read_text(encoding="utf-8"))["version"]
+    if (
+        not isinstance(version, str) or not 0 < len(version) <= 80
+        or not version[0].isalnum() or not version.isascii()
+        or not all(c.isalnum() or c in "._-" for c in version) or version.endswith(".")
+    ):
+        raise ValueError("已启用的模型版本记录无效")
+    return models / ".versions" / name / version
+
+
 def model_status(root, name):
-    folder = root / "models" / name
+    try:
+        folder = model_folder(root, name)
+    except (OSError, ValueError, KeyError, TypeError):
+        return "config_error", "已启用的模型版本记录无效"
     files = list(MODEL_FILES[name])
     if name == "Qwen3-ASR-1.7B":
         index = folder / "model.safetensors.index.json"
@@ -75,7 +98,7 @@ def local_model(root, name):
     status, detail = model_status(root,name)
     if status != "found":
         raise ValueError(f"{root / 'models' / name} · {detail}")
-    return str(root / "models" / name)
+    return str(model_folder(root, name))
 
 
 def decoder():
@@ -112,20 +135,94 @@ def audio_windows(path, decoded_duration=None):
                 begin=end
 
 
-def transcribe(path, root):
-    if os.getenv("CLASSROOM_ASR", "qwen") == "whisper":
+ASR_CHECKPOINT_VERSION = 1
+
+
+def model_digest(directory):
+    hasher = hashlib.sha256()
+    root = Path(directory)
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.suffix.lower() in {".bin", ".safetensors", ".json"}:
+            hasher.update(path.relative_to(root).as_posix().encode())
+            with path.open("rb") as source:
+                hasher.update(hashlib.file_digest(source, "sha256").digest())
+    return hasher.hexdigest()
+
+
+def checkpoint_directory(root, run, asset):
+    try:
+        run = str(uuid.UUID(run))
+        asset = str(uuid.UUID(asset))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    root = root.resolve()
+    checkpoint = root / "cache" / "asr-checkpoints" / run / asset
+    if checkpoint.resolve() != checkpoint:
+        raise ValueError("ASR checkpoint directory contains a link")
+    checkpoint.mkdir(parents=True, exist_ok=True)
+    return checkpoint
+
+
+def read_chunk(checkpoint, key):
+    try:
+        path = checkpoint / (key + ".json")
+        if path.is_symlink():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                return None
+            data = json.loads(raw)
+        payload = data["payload"]
+        seal = hashlib.sha256(json.dumps(payload, ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+        if data["key"] != key or data["sha256"] != seal or not isinstance(payload["text"], str):
+            return None
+        if not isinstance(payload["words"], list):
+            return None
+        for item in payload["words"]:
+            if (not isinstance(item, list) or len(item) != 3 or not isinstance(item[2], str)
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                           for x in item[:2]) or not 0 <= item[0] <= item[1]):
+                return None
+        return payload
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def write_chunk(checkpoint, key, payload):
+    seal = hashlib.sha256(json.dumps(payload, ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=checkpoint,
+                                         suffix=".partial", delete=False) as output:
+            temporary = Path(output.name)
+            json.dump({"key": key, "sha256": seal, "payload": payload}, output,
+                      ensure_ascii=True, allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, checkpoint / (key + ".json"))
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+def transcribe(path, root, checkpoint=None):
+    engine = os.getenv("CLASSROOM_ASR", "qwen")
+    if engine in {"whisper", "starter"}:
         from faster_whisper import WhisperModel
-        model = WhisperModel(local_model(root, "faster-whisper-large-v3"), device="cuda",
-                             compute_type="float16", local_files_only=True)
+        starter = engine == "starter"
+        model_name = "faster-whisper-small.en" if starter else "faster-whisper-large-v3"
+        model = WhisperModel(local_model(root, model_name),
+                             device="cpu" if starter else "cuda",
+                             compute_type="int8" if starter else "float16",
+                             local_files_only=True)
         parts, _ = model.transcribe(str(path), language="en", word_timestamps=True)
         return [{"start": s.start, "end": s.end, "text": s.text,
                  "words": [[w.start, w.end, w.word] for w in s.words or []]} for s in parts]
-    import torch
-    from qwen_asr import Qwen3ASRModel
-    model = Qwen3ASRModel.from_pretrained(local_model(root, "Qwen3-ASR-1.7B"),
-        dtype=torch.float16, device_map="cuda:0", max_inference_batch_size=1,
-        forced_aligner=local_model(root, "Qwen3-ForcedAligner-0.6B"),
-        forced_aligner_kwargs={"dtype": torch.float16,"device_map":"cuda:0"})
+
+    asr_model = local_model(root, "Qwen3-ASR-1.7B")
+    aligner = local_model(root, "Qwen3-ForcedAligner-0.6B")
+    context = (model_digest(asr_model), model_digest(aligner)) if checkpoint else None
+    model = None
     segments = []
     duration = 0.0
 
@@ -133,23 +230,46 @@ def transcribe(path, root):
         nonlocal duration
         duration = seconds
 
-    for samples,offset,begin,end in audio_windows(path, decoded):
-        result = model.transcribe(audio=(samples,16000), language="English", return_time_stamps=True)[0]
-        for word in result.time_stamps or []:
-            start,finish=offset+word.start_time,offset+word.end_time
-            if not begin <= (start+finish)/2 < end:
+    for samples, offset, begin, end in audio_windows(path, decoded):
+        key = None
+        payload = None
+        if checkpoint:
+            key_data = (ASR_CHECKPOINT_VERSION, context, offset, begin, end,
+                        hashlib.sha256(samples.tobytes()).hexdigest())
+            key = hashlib.sha256(json.dumps(key_data).encode()).hexdigest()
+            payload = read_chunk(checkpoint, key)
+        if payload is None:
+            if model is None:
+                import torch
+                from qwen_asr import Qwen3ASRModel
+                model = Qwen3ASRModel.from_pretrained(
+                    asr_model, dtype=torch.float16, device_map="cuda:0",
+                    max_inference_batch_size=1, forced_aligner=aligner,
+                    forced_aligner_kwargs={"dtype": torch.float16, "device_map": "cuda:0"},
+                )
+            output = model.transcribe(audio=(samples, 16000), language="English", return_time_stamps=True)[0]
+            payload = {"text": output.text, "words": [
+                [word.start_time, word.end_time, word.text] for word in output.time_stamps or []
+            ]}
+            if checkpoint:
+                write_chunk(checkpoint, key, payload)
+
+        for start, finish, text in payload["words"]:
+            start, finish = offset + start, offset + finish
+            if not begin <= (start + finish) / 2 < end:
                 continue
-            if not segments or start-segments[-1]["start"]>12:
-                segments.append({"start":start,"end":finish,"text":"","words":[]})
-            row=segments[-1]
-            row["end"]=max(row["end"],finish)
-            row["words"].append([start,finish,word.text])
-            row["text"]=" ".join(w[2] for w in row["words"])
-        if result.text.strip() and not result.time_stamps:
-            segments.append({"start":begin,"end":end,"text":result.text,"words":[],"uncertain":True})
+            if not segments or start - segments[-1]["start"] > 12:
+                segments.append({"start": start, "end": finish, "text": "", "words": []})
+            row = segments[-1]
+            row["end"] = max(row["end"], finish)
+            row["words"].append([start, finish, text])
+            row["text"] = " ".join(word[2] for word in row["words"])
+        if payload["text"].strip() and not payload["words"]:
+            segments.append({"start": begin, "end": end, "text": payload["text"], "words": [], "uncertain": True})
         if duration > 0:
-            print("\nCLASSROOM_PROGRESS " + json.dumps({"covered":end,"duration":duration}),
-                  file=sys.stderr, flush=True)
+            print("\nCLASSROOM_PROGRESS " + json.dumps({
+                "covered": end, "duration": duration, "id": ipc_request_id.get()
+            }), file=sys.stderr, flush=True)
     return segments
 
 
@@ -319,12 +439,18 @@ def dispatch(req):
         from importlib.util import find_spec
         root=Path(req["root"])
         models = []
-        for name in MODEL_FILES:
+        starter = os.getenv("CLASSROOM_ASR") == "starter"
+        names = ["faster-whisper-small.en"] if starter else [
+            name for name in MODEL_FILES if name != "faster-whisper-small.en"
+        ]
+        for name in names:
             status, detail = model_status(root,name)
             models.append({"name":name,"status":status,"detail":detail})
         packages = {p:bool(find_spec(p)) for p in ["torch","qwen_asr","pyannote","faster_whisper","PIL","pymupdf","pillow_heif"]}
+        if starter:
+            packages = {"faster_whisper": packages["faster_whisper"]}
         ollama_status = None
-        if not req.get("cloud"):
+        if not starter and not req.get("cloud"):
             llm = os.getenv("CLASSROOM_LLM","qwen3.5:4b")
             port = int(os.getenv("CLASSROOM_OLLAMA_PORT","11434"))
             try:
@@ -348,7 +474,7 @@ def dispatch(req):
     if stage == "verify":
         rows=req["lesson"]["results"][asset["id"]+"/asr"]
         mode=os.getenv("CLASSROOM_REVIEW","enhanced")
-        if mode=="off" or not (root/"models/faster-whisper-large-v3/model.bin").is_file():
+        if mode=="off" or not (model_folder(root, "faster-whisper-large-v3") / "model.bin").is_file():
             return {"status":"未运行复核","alternatives":{}}
         selected=[]
         for i,row in enumerate(rows):
@@ -379,7 +505,10 @@ def dispatch(req):
             output,_ = model.transcribe(sample,language="en")
             return " ".join(s.text.strip() for s in output)
     if stage == "asr":
-        return transcribe(path,root)
+        checkpoint = checkpoint_directory(root, req.get("run_id"), asset["id"]) if (
+            req.get("run_id") and os.getenv("CLASSROOM_ASR", "qwen") == "qwen"
+        ) else None
+        return transcribe(path, root, checkpoint)
     if stage == "speakers":
         return diarize(path,root)
     if stage == "vision":
@@ -445,9 +574,64 @@ def watch_desktop():
     threading.Thread(target=monitor,daemon=True).start()
 
 
+IPC_VERSION = 1
+MAX_IPC_FRAME = 32 * 1024 * 1024
+
+
+def read_frame(stream):
+    line = stream.readline(MAX_IPC_FRAME + 1)
+    if not line:
+        return None
+    if len(line) > MAX_IPC_FRAME or not line.endswith(b"\n"):
+        raise ValueError("IPC frame is incomplete or exceeds its limit")
+    frame = json.loads(line)
+    if not isinstance(frame, dict):
+        raise ValueError("IPC frame must be an object")
+    return frame
+
+
+def write_frame(frame):
+    line = json.dumps(frame, ensure_ascii=True, allow_nan=False)
+    if len(line) + 1 > MAX_IPC_FRAME:
+        raise ValueError("IPC response exceeds its limit")
+    print(line, flush=True)
+
+
+def serve_jsonl(stream):
+    hello = read_frame(stream)
+    if hello != {"type": "hello", "version": IPC_VERSION}:
+        raise ValueError("Unsupported worker IPC handshake")
+    write_frame({"type": "hello", "version": IPC_VERSION})
+
+    while True:
+        frame = read_frame(stream)
+        if frame is None:
+            return
+        request = frame.get("request")
+        request_id = frame.get("id")
+        if (
+            frame.get("type") != "request" or frame.get("version") != IPC_VERSION
+            or not isinstance(request_id, str) or not 0 < len(request_id) <= 64
+            or not isinstance(request, dict)
+        ):
+            raise ValueError("Invalid worker request envelope")
+        reply = {"version": IPC_VERSION, "id": request_id}
+        token = ipc_request_id.set(request_id)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                result = run(request)
+            write_frame({**reply, "type": "result", "data": result})
+        except Exception as exc:
+            write_frame({**reply, "type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]})
+        finally:
+            ipc_request_id.reset(token)
+
 if __name__ == "__main__":
     try:
         watch_desktop()
+        if "--jsonl" in sys.argv[1:]:
+            serve_jsonl(sys.stdin.buffer)
+            sys.exit(0)
         with contextlib.redirect_stdout(sys.stderr):
             result = run(json.load(sys.stdin))
         print(json.dumps(result,ensure_ascii=True,allow_nan=False))

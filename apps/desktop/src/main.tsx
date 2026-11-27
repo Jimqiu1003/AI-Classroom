@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Evidence } from "./Evidence";
+import { ModelCenter } from "./ModelCenter";
+import { ManualNotes, ManualTranscript, type ManualSegment } from "./ManualLessonTools";
 import {
   formatTime as stamp,
   StatusDetails,
@@ -9,7 +11,9 @@ import {
 } from "./WorkspaceTools";
 import "./style.css";
 
+type RemovedLesson = { id: string; title?: string | null; removed_at: string };
 type Asset = {
+  storage?: "owned" | "external";
   id: string;
   name: string;
   path: string;
@@ -36,19 +40,27 @@ type Speaker = { start: number; end: number; speaker: string };
 type Lesson = {
   summary?: StudyNote[];
   summary_version?: number;
+  manual_notes?: string;
+  manual_transcripts?: Record<string, ManualSegment[]>;
+  summary_dirty?: boolean;
+  summary_sources?: Record<string, Note[]>;
+  note_versions?: { summary: StudyNote[]; created_at?: string | null; sources?: Record<string, Note[]> }[];
   id: string;
   title: string;
   course: string;
   date: string;
   status: string;
   queued?: boolean;
+  job_priority?: number;
   archived_at?: string | null;
   active_step?: string;
   assets: Asset[];
   results: Record<string, unknown>;
   edits: Record<string, string>;
 };
+type StorageCandidate = { path: string; kind: "existing" | "empty" };
 type Catalog = {
+  storage?: { pending?: string; message?: string; overridden?: boolean };
   courses: string[];
   root: string;
   lessons: Lesson[];
@@ -116,7 +128,7 @@ function summarySources(lesson: Lesson, refs: string[]) {
       (item) => item.id === ref.slice(0, separator),
     );
     const source =
-      asset && notes(lesson, asset)[Number(ref.slice(separator + 1))];
+      asset && (lesson.summary_sources?.[asset.id] ?? notes(lesson, asset))[Number(ref.slice(separator + 1))];
     return asset && source ? [{ ref, asset, source }] : [];
   });
 }
@@ -310,7 +322,28 @@ function App() {
   }, [theme]);
 
   const lastRevision = React.useRef(-1);
-  const [selectedRoot, setSelectedRoot] = useState("");
+  const [storageCandidate, setStorageCandidate] = useState<StorageCandidate | null>(null);
+  const [storageStatus, setStorageStatus] = useState("");
+  const [queueStatus, setQueueStatus] = useState("");
+  const [processingProfile, setProcessingProfile] = useState(() => localStorage.getItem("classroom.processingProfile") ?? "");
+  const [referenceOriginals, setReferenceOriginals] = useState(false);
+  const [removed, setRemoved] = useState<RemovedLesson[]>([]);
+  const removedSummary = React.useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (view !== "设置") return;
+    let active = true;
+    invoke<RemovedLesson[]>("removed_lessons").then(
+      (entries) => { if (active) setRemoved(entries); },
+      (error) => { if (active) setError(String(error)); },
+    );
+    return () => { active = false; };
+  }, [view, data.lessons.length]);
+  const storageOperation = React.useRef(false);
+  const storagePicker = React.useRef<HTMLButtonElement>(null);
+  const storagePrompt = React.useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (storageCandidate) storagePrompt.current?.focus();
+  }, [storageCandidate]);
   const [checkVersion, setCheckVersion] = useState(0);
   const [checkError, setCheckError] = useState("");
   useEffect(() => {
@@ -336,6 +369,35 @@ function App() {
   );
   const lesson =
     data.lessons.find((l) => l.id === selected) ?? activeLessons[0];
+  const externalIds = lesson?.assets.filter((asset) => asset.storage === "external").map((asset) => asset.id) ?? [];
+  const externalLessonId = externalIds.length ? lesson?.id : undefined;
+  const externalKey = externalIds.join("/");
+  const [externalSources, setExternalSources] = useState<{
+    lesson?: string;
+    key: string;
+    outcomes: Record<string, string | null>;
+    error?: string;
+  }>({ key: "", outcomes: {} });
+  useEffect(() => {
+    if (!externalLessonId) return;
+    let active = true;
+    invoke<Record<string, string | null>>("prepare_external_sources", { id: externalLessonId }).then(
+      (outcomes) => {
+        if (active) setExternalSources({ lesson: externalLessonId, key: externalKey, outcomes });
+      },
+      (error) => {
+        if (active) setExternalSources({ lesson: externalLessonId, key: externalKey, outcomes: {}, error: String(error) });
+      },
+    );
+    return () => { active = false; };
+  }, [externalLessonId, externalKey]);
+  function sourceIssue(asset: Asset) {
+    if (asset.storage !== "external") return null;
+    if (externalSources.lesson !== externalLessonId || externalSources.key !== externalKey) {
+      return "正在核验外部原件…";
+    }
+    return externalSources.error || (externalSources.outcomes[asset.id] ?? null);
+  }
   const audios = lesson?.assets.filter((a) => a.kind === "audio") ?? [];
   const audio = audios.find((a) => a.id === audioId) ?? audios[0];
   const returnView = React.useRef("课程库");
@@ -411,7 +473,7 @@ function App() {
     }
     let active = true;
     const poll = () =>
-      invoke<typeof signal>("processing_audio")
+      invoke<typeof signal>("processing_audio", { id: view === "课堂" ? lesson?.id ?? null : null })
         .then((s) => {
           if (active) setSignal(s);
         })
@@ -422,7 +484,7 @@ function App() {
       active = false;
       clearInterval(timer);
     };
-  }, [running.length]);
+  }, [running.length, view, lesson?.id]);
 
   function navigate(next: string) {
     if (next !== "课堂") {
@@ -487,7 +549,7 @@ function App() {
   }
 
   async function queueLesson(l: Pick<Lesson, "id" | "assets">, local = false) {
-    const useCloud = cloudLessons && !local;
+    const useCloud = cloudLessons && !local && processingProfile !== "starter";
     if (
       useCloud &&
       !confirm(
@@ -506,11 +568,13 @@ function App() {
       id: l.id,
       route: useCloud ? route : null,
       assets: l.assets.map((a) => a.id),
+      profile: processingProfile || null,
     });
     setLocalOffer("");
   }
 
   async function refresh() {
+    if (storageOperation.current) return;
     setPending(await invoke<string[]>("dropped_files"));
     const v = await invoke<number>("revision");
     if (v !== lastRevision.current) {
@@ -527,6 +591,7 @@ function App() {
     return () => clearInterval(timer);
   }, []);
   async function action(fn: () => Promise<unknown>) {
+    if (storageOperation.current) return;
     setBusy(true);
     setError("");
     try {
@@ -536,6 +601,26 @@ function App() {
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+  async function storageAction(operation: () => Promise<void>, refocus = false) {
+    if (storageOperation.current) return;
+    storageOperation.current = true;
+    const trigger = document.activeElement;
+    setBusy(true);
+    setError("");
+    try {
+      await operation();
+      setData(await invoke<Catalog>("catalog"));
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(false);
+      storageOperation.current = false;
+      requestAnimationFrame(() => {
+        if (refocus) storagePicker.current?.focus();
+        else if (document.activeElement === document.body && trigger instanceof HTMLElement) trigger.focus();
+      });
     }
   }
   function edit(l: Lesson, key: string, value: string) {
@@ -949,11 +1034,11 @@ function App() {
             className="danger"
             disabled={busy || l.queued}
             onClick={() => {
-              if (confirm("删除本节课堂的导入副本、修订、笔记与任务？"))
+              if (confirm("从课堂库移除本节课？可在设置中恢复，资料和笔记会保留。"))
                 action(() => invoke("delete_lesson", { id: l.id }));
             }}
           >
-            删除课堂
+            移除课堂
           </button>
         </div>
       </details>
@@ -1374,6 +1459,7 @@ function App() {
         {view === "处理中心" && (
           <>
             <h2>处理中心</h2>
+            <p role="status">{queueStatus}</p>
             {[
               ["排队与运行", running],
               ["需处理", waiting],
@@ -1386,12 +1472,38 @@ function App() {
                   <div key={l.id}>
                     {lessonItem(l)}
                     <StatusDetails lesson={l} signal={signal} />
+                    {l.queued && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (!confirm("终止「" + l.title + "」的处理？原始资料、笔记和已保存的进度会保留。")) return;
+                          void action(async () => {
+                            await invoke("stop_job", { id: l.id });
+                            setQueueStatus(l.title + " 已请求终止。");
+                          });
+                        }}
+                      >终止「{l.title}」</button>
+                    )}
+                    {l.queued && !l.active_step && (
+                      <button
+                        type="button"
+                        aria-disabled={busy || (l.job_priority ?? 1) === 3}
+                        onClick={() => action(async () => {
+                          if ((l.job_priority ?? 1) === 3) return;
+                          await invoke("set_job_priority", { id: l.id, priority: 3 });
+                          setQueueStatus(l.title + " 已提高优先级。");
+                        })}
+                      >
+                        提高「{l.title}」的优先级
+                      </button>
+                    )}
                     {!l.queued && l.status !== "完成" && (
                       <button
                         disabled={busy}
                         onClick={() => action(() => queueLesson(l))}
                       >
-                        {l.status?.startsWith("处理暂停")
+                        {l.status?.startsWith("处理暂停") || l.status === "已终止"
                           ? "重试处理"
                           : "处理课堂"}
                       </button>
@@ -1424,6 +1536,7 @@ function App() {
                   course,
                   title,
                   date,
+                  reference: referenceOriginals,
                 });
                 if (imported) {
                   const snapshot = await invoke<Catalog>("catalog");
@@ -1431,12 +1544,25 @@ function App() {
                   setData(snapshot);
                   if (saved) pick(saved);
                   setTitle("");
+                  setReferenceOriginals(false);
                   if (process && saved) await queueLesson(saved);
                 }
               });
             }}
           >
             <h2>导入一节课</h2>
+            <label>
+              <input
+                type="checkbox"
+                checked={referenceOriginals}
+                onChange={(event) => setReferenceOriginals(event.target.checked)}
+                aria-describedby="external-source-help"
+              />
+              引用外部原件
+            </label>
+            <p id="external-source-help">
+              默认将资料复制到课堂库。引用的原件保留在原位置，移动或修改后需重新导入，也不会随课堂库一起备份。
+            </p>
             <p>
               {pending.length
                 ? "已拖入：" + pending.join("、")
@@ -1617,17 +1743,52 @@ function App() {
                         aria-label={audio.name}
                         controls
                         preload="metadata"
-                        src={convertFileSrc(audio.path)}
+                        src={sourceIssue(audio) ? undefined : convertFileSrc(audio.path)}
                         onLoadedMetadata={() => seekReady(audio.id)}
                         onTimeUpdate={(e) =>
                           setPlayhead(e.currentTarget.currentTime)
                         }
                       />
+                      {sourceIssue(audio) && <p role="status">{sourceIssue(audio)}</p>}
                     </div>
                   )}
                 </div>
                 {tab === "笔记" && (
                   <div className="reading-column" style={{ fontSize: font }}>
+                    <ManualNotes
+                      key={lesson.id}
+                      initial={lesson.manual_notes ?? ""}
+                      busy={busy}
+                      save={(text, done) =>
+                        action(async () => {
+                          await invoke("save_manual_notes", { id: lesson.id, text });
+                          done();
+                        })
+                      }
+                    />
+                    {lesson.summary_dirty && lesson.summary && (
+                      <p>保留上次生成的笔记。重新处理成功后会发布新版。</p>
+                    )}
+                    {!!lesson.note_versions?.length && (
+                      <details>
+                        <summary>历史笔记</summary>
+                        {lesson.note_versions.slice().reverse().map((version, index) => (
+                          <details key={index}>
+                            <summary>{version.created_at || "较早版本 " + (index + 1)}</summary>
+                            <ul>
+                              {version.summary.map((item, noteIndex) => (
+                                <li key={noteIndex}>
+                                  <p>{item.text}</p>
+                                  {summarySources({ ...lesson, summary_sources: version.sources ?? {} }, item.sources).map(({ ref, asset, source }) => (
+                                    <p key={ref}>{asset.name} · {source.text}</p>
+                                  ))}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ))}
+                      </details>
+                    )}
                     {(() => {
                       const curated =
                         lesson.summary_version === 2
@@ -1726,8 +1887,25 @@ function App() {
                     })()}
                   </div>
                 )}
-                {tab === "转录" &&
-                  (audio ? transcript(lesson, audio) : <p>课堂暂无录音。</p>)}
+                {tab === "转录" && (
+                  audio ? (
+                    <>
+                      {transcript(lesson, audio)}
+                      <ManualTranscript
+                        key={audio.id}
+                        segments={lesson.manual_transcripts?.[audio.id] ?? []}
+                        playhead={playhead}
+                        busy={busy}
+                        save={(segment, start, text, done) =>
+                          action(async () => {
+                            await invoke("save_manual_segment", { id: lesson.id, asset: audio.id, segment, start, text });
+                            done();
+                          })
+                        }
+                      />
+                    </>
+                  ) : <p>课堂暂无录音。</p>
+                )}
                 {tab === "资料" && (
                   <div className="reading-column">
                     <h3>导入资料</h3>
@@ -1746,7 +1924,8 @@ function App() {
                           </button>
                         ) : (
                           <>
-                            {a.kind === "images" && (
+                            {sourceIssue(a) && <p>{sourceIssue(a)}</p>}
+                            {a.kind === "images" && !sourceIssue(a) && (
                               <img
                                 className="asset-preview"
                                 alt={a.name}
@@ -1973,22 +2152,149 @@ function App() {
               <p>应用版本 {data.version ?? "读取中"}</p>
               <p>数据目录 · {data.root}</p>
               <button
+                ref={storagePicker}
+                disabled={busy || data.storage?.overridden}
                 onClick={() =>
-                  action(async () => {
+                  storageAction(async () => {
                     const folder = await invoke<string | null>("choose_data");
-                    if (folder) setSelectedRoot(folder);
+                    if (!folder) return;
+                    const candidate = await invoke<StorageCandidate>("inspect_data", { path: folder });
+                    setStorageCandidate(candidate);
+                    setStorageStatus("已检查所选目录，请确认切换。");
                   })
                 }
               >
                 选择数据根目录
               </button>
-              {selectedRoot && <p role="status">重启后使用 {selectedRoot}</p>}
+              {storageCandidate && (
+                <fieldset>
+                  <legend>确认切换课堂库</legend>
+                  <p ref={storagePrompt} tabIndex={-1}>
+                    {storageCandidate.kind === "existing" ? "使用已有课堂库" : "在空目录创建课堂库"} · {storageCandidate.path}
+                  </p>
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      storageAction(async () => {
+                        await invoke("stage_data", {
+                          path: storageCandidate.path,
+                          initialize: storageCandidate.kind === "empty",
+                        });
+                        setStorageCandidate(null);
+                        setStorageStatus("切换已安排，下次启动时生效。");
+                      }, true)
+                    }
+                  >
+                    确认，下次启动时切换
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => {
+                      setStorageCandidate(null);
+                      setStorageStatus("已取消本次选择。");
+                      requestAnimationFrame(() => storagePicker.current?.focus());
+                    }}
+                  >
+                    取消
+                  </button>
+                </fieldset>
+              )}
+              {data.storage?.overridden && <p>当前数据目录由启动参数指定。</p>}
+              {data.storage?.message && <p>{data.storage.message}</p>}
+              {data.storage?.pending && (
+                <>
+                  <p>等待重启 · {data.storage.pending}</p>
+                  <button
+                    disabled={busy || data.storage.overridden}
+                    onClick={() =>
+                      storageAction(async () => {
+                        await invoke("cancel_data_switch");
+                        setStorageStatus("已撤销待切换的课堂库。");
+                      }, true)
+                    }
+                  >
+                    撤销待切换
+                  </button>
+                </>
+              )}
+              <button
+                disabled={busy}
+                onClick={() =>
+                  storageAction(async () => {
+                    const folder = await invoke<string | null>("backup_data");
+                    if (folder) setStorageStatus("已备份课堂库到 " + folder);
+                  })
+                }
+              >
+                备份课堂库
+              </button>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  storageAction(async () => {
+                    const folder = await invoke<string | null>("restore_data");
+                    if (!folder) return;
+                    setStorageStatus("已恢复到新目录 · " + folder);
+                    if (!data.storage?.overridden) {
+                      const candidate = await invoke<StorageCandidate>("inspect_data", { path: folder });
+                      setStorageCandidate(candidate);
+                    }
+                  })
+                }
+              >
+                恢复到新目录
+              </button>
+              <details>
+                <summary ref={removedSummary}>已移除的课堂</summary>
+                {removed.length === 0 && <p>没有可恢复的课堂。</p>}
+                <ul>
+                  {removed.map((entry) => (
+                    <li key={entry.id}>
+                      <span>{entry.title || "未命名课堂"} · {entry.removed_at}</span>{" "}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          storageAction(async () => {
+                            await invoke("restore_lesson", { id: entry.id });
+                            setRemoved((entries) => entries.filter((item) => item.id !== entry.id));
+                            setStorageStatus("课堂已恢复。");
+                            requestAnimationFrame(() => {
+                              if (document.activeElement === document.body) removedSummary.current?.focus();
+                            });
+                          })
+                        }
+                      >
+                        恢复 {entry.title || "未命名课堂"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+              <p role="status">{storageStatus}</p>
               <p>
                 切换数据目录需要重启，文件保留在当前所在位置。课堂详情的更多操作可导出笔记和转录。
               </p>
             </div>
             <div className="settings-group">
               <h3>本地模型与运行环境</h3>
+              <ModelCenter />
+              <label>
+                新任务的处理配置
+                <select
+                  value={processingProfile}
+                  onChange={(event) => {
+                    setProcessingProfile(event.target.value);
+                    localStorage.setItem("classroom.processingProfile", event.target.value);
+                  }}
+                >
+                  <option value="">跟随本机运行配置</option>
+                  <option value="starter">Starter · CPU 英语转录</option>
+                  <option value="qwen">Full · Qwen 完整流程</option>
+                  <option value="whisper">Full · Whisper 完整流程</option>
+                </select>
+              </label>
+              <p>下次排队时使用此配置。Starter 只转录音频。</p>
               <button onClick={() => setCheckVersion((v) => v + 1)}>
                 重新检查模型与运行环境
               </button>

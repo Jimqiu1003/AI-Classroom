@@ -1,0 +1,161 @@
+use super::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+const WORKFLOW_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Workflow {
+    id: String,
+    version: u32,
+    pub profile: String,
+    inputs: Vec<(String, Value)>,
+    pub nodes: Vec<Stage>,
+    pub active: Option<String>,
+    pub completed: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Stage {
+    pub key: String,
+    pub asset: Option<String>,
+    pub operation: String,
+    pub requires: Vec<String>,
+}
+
+impl Workflow {
+    pub fn for_lesson(lesson: &Value, profile: &str) -> Result<Self> {
+        let mut workflow = Self {
+            id: Uuid::new_v4().to_string(),
+            version: WORKFLOW_VERSION,
+            profile: profile.into(),
+            inputs: inputs(lesson)?,
+            nodes: Vec::new(),
+            active: None,
+            completed: BTreeMap::new(),
+        };
+        let mut note_keys = Vec::new();
+        for asset in lesson["assets"].as_array().ok_or("课堂资料无效")? {
+            let id = asset["id"].as_str().ok_or("课堂资料缺少 ID")?;
+            if asset["kind"] == "audio" {
+                workflow.push(Some(id), "asr", &[]);
+                if profile == "starter" {
+                    continue;
+                }
+                workflow.push(Some(id), "speakers", &[]);
+                workflow.push(Some(id), "verify", &["asr"]);
+                workflow.push(Some(id), "cleanup", &["asr", "verify"]);
+                workflow.push(Some(id), "notes", &["cleanup", "speakers"]);
+            } else if profile != "starter" {
+                workflow.push(Some(id), "vision", &[]);
+                workflow.push(Some(id), "notes", &["vision"]);
+            } else {
+                continue;
+            }
+            note_keys.push(format!("{id}/notes"));
+        }
+        if profile != "starter" {
+            workflow.nodes.push(Stage {
+                key: "summary".into(),
+                asset: None,
+                operation: "summary".into(),
+                requires: note_keys,
+            });
+        }
+        Ok(workflow)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn check_input(&self, lesson: &Value) -> Result<()> {
+        if self.version != WORKFLOW_VERSION || self.inputs != inputs(lesson)? {
+            return Err("课堂资料或处理配置已变化，请重新安排任务".into());
+        }
+        Ok(())
+    }
+
+    pub fn next_ready(&self) -> Result<Option<&Stage>> {
+        if self.active.is_some() {
+            return Err("上一个阶段的状态尚未解决".into());
+        }
+        let mut pending = self
+            .nodes
+            .iter()
+            .filter(|node| !self.completed.contains_key(&node.key));
+        let ready = pending.find(|node| {
+            node.requires
+                .iter()
+                .all(|key| self.completed.contains_key(key))
+        });
+        if ready.is_none()
+            && self
+                .nodes
+                .iter()
+                .any(|node| !self.completed.contains_key(&node.key))
+        {
+            return Err("处理流程的阶段依赖无法满足".into());
+        }
+        Ok(ready)
+    }
+
+    pub fn start(&mut self, key: &str) -> Result<()> {
+        if !self.next_ready()?.is_some_and(|stage| stage.key == key) {
+            return Err("处理阶段尚未就绪".into());
+        }
+        self.active = Some(key.into());
+        Ok(())
+    }
+
+    pub fn finish(&mut self, key: &str, artifact: Option<String>) -> Result<()> {
+        if self.active.as_deref() != Some(key) {
+            return Err("处理阶段与正在执行的任务不一致".into());
+        }
+        self.completed.insert(key.into(), artifact);
+        self.active = None;
+        Ok(())
+    }
+
+    pub fn recover(&mut self, cloud: bool) -> Result<()> {
+        if let Some(key) = self.active.as_deref() {
+            let operation = self
+                .nodes
+                .iter()
+                .find(|node| node.key == key)
+                .ok_or("找不到上次执行的阶段")?
+                .operation
+                .as_str();
+            if cloud && matches!(operation, "cleanup" | "notes" | "vision" | "summary") {
+                return Err("上次云端请求的结果未经确认，请核对后重新授权".into());
+            }
+        }
+        self.active = None;
+        Ok(())
+    }
+
+    fn push(&mut self, asset: Option<&str>, operation: &str, requires: &[&str]) {
+        let local_key =
+            |stage: &str| asset.map_or_else(|| stage.into(), |id| format!("{id}/{stage}"));
+        self.nodes.push(Stage {
+            key: local_key(operation),
+            asset: asset.map(str::to_owned),
+            operation: operation.into(),
+            requires: requires.iter().map(|stage| local_key(stage)).collect(),
+        });
+    }
+}
+
+fn inputs(lesson: &Value) -> Result<Vec<(String, Value)>> {
+    lesson["assets"]
+        .as_array()
+        .ok_or("课堂资料无效")?
+        .iter()
+        .map(|asset| {
+            let id = asset["id"].as_str().ok_or("课堂资料缺少 ID")?;
+            Ok((id.to_owned(), asset["sha256"].clone()))
+        })
+        .collect()
+}

@@ -1,10 +1,28 @@
+mod artifact;
+mod backup;
+mod cache;
+mod library_backup;
+mod manual;
+mod queue;
+mod schema;
+mod source;
+mod workflow;
+
+pub use artifact::{mark_notes_dirty, publish_artifact, publish_notes, read_artifact};
+pub use cache::{prune_stage_cache, read_stage_cache, stage_cache_key, write_stage_cache};
+pub use backup::{create_database_snapshot, restore_database_snapshot};
+
+pub use library_backup::{backup_library, restore_library_backup};
+pub use manual::{save_manual_notes, save_manual_segment};
+pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
+pub use schema::migrate_library_schema;
+pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
+
+pub use workflow::{Stage, Workflow};
+
 use rusqlite::{params, Connection};
-use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
-use uuid::Uuid;
+use serde_json::Value;
+use std::path::Path;
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -26,85 +44,4 @@ pub fn kind(path: &Path) -> Option<&'static str> {
         "jpg" | "jpeg" | "png" | "heic" => Some("images"),
         _ => None,
     }
-}
-pub fn import_files(
-    root: &Path,
-    db: &Connection,
-    id: Option<String>,
-    course: String,
-    title: String,
-    date: String,
-    paths: Vec<PathBuf>,
-) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut lesson = match id {
-        Some(id) => {
-            let queued: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE lesson=?1)",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if queued {
-                return Err("课堂正在处理或排队，稍后再补充资料".into());
-            }
-            load(db, &id)?
-        }
-        None => {
-            json!({"id":Uuid::new_v4().to_string(),"course":course,"title":title,"date":date,"assets":[],"results":{},"edits":{},"history":[]})
-        }
-    };
-    let sid = lesson["id"].as_str().unwrap().to_owned();
-    if lesson["assets"].as_array().unwrap().is_empty()
-        && !paths.iter().any(|p| kind(p) == Some("audio"))
-    {
-        return Err("新课堂需要至少一份音频".into());
-    }
-    let mut copied = vec![];
-    let result = (|| {
-        for picked in paths {
-            let path = picked.as_path();
-            let category = kind(path).ok_or("不支持的格式")?;
-            let name = path.file_name().ok_or("无文件名")?.to_string_lossy();
-            let size = fs::metadata(path).map_err(err)?.len();
-            if size == 0 {
-                return Err("文件为空".into());
-            }
-            let aid = Uuid::new_v4().to_string();
-            let dir = root.join("assets").join(category).join(&sid);
-            fs::create_dir_all(&dir).map_err(err)?;
-            let dest = dir.join(format!(
-                "{aid}.{}",
-                path.extension().unwrap().to_string_lossy()
-            ));
-            copied.push(dest.clone());
-            let size = fs::copy(path, &dest).map_err(err)?;
-            let mut digest = Sha256::new();
-            std::io::copy(&mut fs::File::open(&dest).map_err(err)?, &mut digest).map_err(err)?;
-            let hash = format!("{:x}", digest.finalize());
-            if lesson["assets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a["sha256"] == hash)
-            {
-                return Err(format!("疑似重复文件：{name}"));
-            }
-
-            lesson["assets"].as_array_mut().unwrap().push(
-                json!({"id":aid,"name":name,"kind":category,"path":dest,"size":size,"sha256":hash}),
-            );
-        }
-        lesson["summary"] = Value::Null;
-        lesson["status"] = json!("待处理");
-        save(db, &lesson)?;
-        Ok(sid)
-    })();
-    if result.is_err() {
-        for file in copied {
-            let _ = fs::remove_file(file);
-        }
-    }
-    result
 }

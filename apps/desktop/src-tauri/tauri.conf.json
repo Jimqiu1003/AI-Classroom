@@ -1,6 +1,6 @@
 {
   "productName": "AI Classroom Companion",
-  "version": "1.0.0-rc.2",
+  "version": "2.0.0-rc.1",
   "identifier": "local.jim.aiclassroom",
   "build": {
     "frontendDist": "../dist",
@@ -32,6 +32,9 @@
     "resources": {
       "../../../workers/ai/cloud_api.py": "cloud_api.py",
       "../../../workers/ai/worker.py": "worker.py",
+      "../../../scripts/release/launch-classroom.ps1": "updater/launch-classroom.ps1",
+      "../../../scripts/release/stage-candidate.ps1": "updater/stage-candidate.ps1",
+      "../../../scripts/release/verify-candidate.ps1": "updater/verify-candidate.ps1",
       "runtime/": "runtime/"
     }
   }

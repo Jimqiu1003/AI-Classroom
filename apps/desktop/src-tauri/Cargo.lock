@@ -548,16 +548,20 @@ dependencies = [
 
 [[package]]
 name = "classroom-companion"
-version = "1.0.0-rc.2"
+version = "2.0.0-rc.1"
 dependencies = [
  "classroom-storage",
  "rfd",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -565,6 +569,7 @@ name = "classroom-storage"
 version = "0.9.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "uuid",

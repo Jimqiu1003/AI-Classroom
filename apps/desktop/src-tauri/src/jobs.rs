@@ -1,7 +1,8 @@
-use super::worker::call_worker;
-use super::{err, validate_route, Result, Store};
-use classroom_storage::{load, save};
+use super::worker::Worker;
+use super::{err, job_control::JobControl, validate_route, Result, Store};
+use classroom_storage::{load, save, Stage, Workflow};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -10,6 +11,8 @@ pub(super) fn enqueue(
     id: String,
     route: Option<Value>,
     assets: Option<Vec<String>>,
+    priority: Option<u8>,
+    profile: Option<String>,
 ) -> Result<()> {
     let mut db = state.db.lock().map_err(err)?;
     let tx = db.transaction().map_err(err)?;
@@ -35,131 +38,394 @@ pub(super) fn enqueue(
         .map_err(err)?
         == 1
     {
+        classroom_storage::rank_job(&tx, &id, priority.unwrap_or(1))?;
+        let profile = profile.unwrap_or_else(selected_profile);
+        if !matches!(profile.as_str(), "starter" | "whisper" | "qwen") {
+            return Err("未知处理配置".into());
+        }
+        if profile == "starter" && route.is_some() {
+            return Err("Starter 只运行本地音频转录，请关闭云端处理或选择 Full".into());
+        }
+        let workflow = retry_workflow(&current, &profile, route.is_none())?;
         current["approved_assets"] = json!(assets);
         current["llm_route"] = json!(route);
         current["status"] = json!("已排队");
         current["active_step"] = Value::Null;
+
+        write_workflow(&mut current, &workflow)?;
         save(&tx, &current)?;
         tx.commit().map_err(err)?;
         state.queue.send(id).map_err(err)?;
     }
     Ok(())
 }
-pub(super) async fn process_lesson(app: tauri::AppHandle, id: String) -> Result<()> {
+#[tauri::command]
+pub(super) fn set_job_priority(state: State<Store>, id: String, priority: u8) -> Result<()> {
+    let db = state.db.lock().map_err(err)?;
+    let lesson = load(&db, &id)?;
+    if lesson["active_step"].is_string() {
+        return Err("只能调整等待中的任务".into());
+    }
+    classroom_storage::rank_job(&db, &id, priority)
+}
+
+#[tauri::command]
+pub(super) fn stop_job(state: State<Store>, id: String) -> Result<()> {
+    let mut db = state.db.lock().map_err(err)?;
+    if let Some(control) = state.running_jobs.lock().map_err(err)?.get(&id) {
+        let mut lesson = load(&db, &id)?;
+        if lesson["status"] != "完成" {
+            control.stop()?;
+            mark_stopped(&mut lesson);
+            save(&db, &lesson)?;
+        }
+        return Ok(());
+    }
+    let tx = db.transaction().map_err(err)?;
+    if tx
+        .execute("DELETE FROM jobs WHERE lesson=?1", [&id])
+        .map_err(err)?
+        != 0
+    {
+        let mut lesson = load(&tx, &id)?;
+        mark_stopped(&mut lesson);
+        save(&tx, &lesson)?;
+    }
+    tx.commit().map_err(err)
+}
+
+fn mark_stopped(lesson: &mut Value) {
+    lesson["status"] = json!("处理暂停 · 已终止");
+    lesson["active_step"] = Value::Null;
+}
+
+pub(super) fn was_stopped(lesson: &Value) -> bool {
+    matches!(
+        lesson["status"].as_str(),
+        Some("处理暂停 · 已终止" | "已终止")
+    )
+}
+
+async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobControl>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        let _guard = state.gpu.lock().map_err(err)?;
-        let initial = {
-            let db = state.db.lock().map_err(err)?;
-            load(&db, &id)?
-        };
-        if !initial["llm_route"].is_null() {
-            let actual:Vec<_>=initial["assets"].as_array().ok_or("资料无效")?.iter().map(|a|&a["id"]).collect();
-            if json!(actual)!=initial["approved_assets"]{return Err("资料已变更，请重新授权云端处理".into())}
-        }
-        let assets = initial["assets"].as_array().ok_or("缺少资料")?;
-        let total = assets.iter().map(|a| if a["kind"] == "audio" {5} else {2}).sum::<usize>() + 1;
-        let mut step = 0;
-        for asset in assets {
-            let aid = asset["id"].as_str().unwrap();
-            for stage in if asset["kind"] == "audio" {
-                vec!["asr", "speakers", "verify", "cleanup", "notes"]
-            } else {
-                vec!["vision", "notes"]
-            } {
-                step += 1;
-                let key = format!("{aid}/{stage}");
-                let lesson = {
-                    let db = state.db.lock().map_err(err)?;
-                    let mut current = load(&db, &id)?;
-                    if !current["results"][&key].is_null() {
-                        continue;
-                    }
-                    let label = match stage {
-                        "asr" => "转写与对齐",
-                        "speakers" => "区分说话人",
-                        "verify" => "复核转写",
-                        "cleanup" => "整理转录",
-                        "notes" => "生成笔记",
-                        _ => "分析课件",
-                    };
-                    current["active_step"] = json!(key);
-                    current["status"] = json!(format!("处理中 {step}/{total} · {label} · {}", asset["name"].as_str().unwrap_or("资料")));
-                    save(&db, &current)?;
-                    current
-                };
-                let started=std::time::Instant::now();
-                let result = call_worker(
-                    &app,
-                    json!({"stage":stage,"route":initial["llm_route"],"asset":asset,"lesson":lesson,"root":state.root}),
-                );
-                let db = state.db.lock().map_err(err)?;
-                let mut current = load(&db, &id)?;
-                match result {
-                    Ok(mut data) => {
-                        if stage=="notes" {
-                           // Keep user-reviewed items visible even if a later model run phrases them differently.
-                           if let Some(new)=data.as_array_mut(){
-                              for rev in current["history"].as_array().into_iter().flatten().rev(){
-                                 if rev["key"]!=key {continue}
-                                 for n in rev["old"].as_array().into_iter().flatten(){
-                                    let k=format!("{aid}/note/{}",json!([n["kind"],n["source"],n["text"]]));
-                                    if (!current["edits"][&k].is_null() || !current["edits"][format!("{k}/status")].is_null()) && !new.contains(n){new.push(n.clone());}
-                                 }
-                                 break
-                              }
-                           }
-                        }
-                        current["runs"][&key]=json!({"duration_ms":started.elapsed().as_millis() as u64,"source_sha256":asset["sha256"],"worker_version":env!("CARGO_PKG_VERSION"),"asr":std::env::var("CLASSROOM_ASR").unwrap_or_else(|_|"qwen".into()),"llm":std::env::var("CLASSROOM_LLM").unwrap_or_else(|_|"qwen3.5:4b".into())});
-                        if !initial["llm_route"].is_null() && matches!(stage,"notes"|"cleanup"|"vision"){current["runs"][&key]["llm"]=initial["llm_route"].clone();}
-                        current["results"][&key] = data;
-                        save(&db, &current)?
-                    }
-                    Err(e) => {
-                        current["status"] = json!(format!("处理暂停 · {e}"));
-                        save(&db, &current)?;
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        let db = state.db.lock().map_err(err)?;
-        let mut current = load(&db, &id)?;
-        if current["summary"].is_null() && current["assets"] == initial["assets"] {
-            current["active_step"] = json!("summary");
-            current["status"] = json!(format!("处理中 {total}/{total} · 整理整课笔记"));
-            save(&db, &current)?;
-            drop(db);
-            let output = call_worker(&app, json!({"stage":"summary","route":initial["llm_route"],"lesson":current}));
-            let db = state.db.lock().map_err(err)?;
-            let mut latest = load(&db, &id)?;
-            match output {
-                Ok(summary) if latest["assets"] == current["assets"] && latest["edits"] == current["edits"] => {
-                    latest["summary"] = summary;
-                    latest["summary_version"] = json!(2);
-                    latest["active_step"] = Value::Null;
-                    latest["status"] = json!("完成")
-                }
-                Ok(_) => {
-                    latest["active_step"] = Value::Null;
-                    latest["status"] = json!("待处理");
-                }
-                Err(e) => {
-                    latest["status"] = json!(format!("处理暂停 · {e}"));
-                    save(&db, &latest)?;
-                    return Err(e);
-                }
-            }
-            return save(&db, &latest);
-        }
-        current["active_step"] = Value::Null;
-        current["status"] = if current["assets"] == initial["assets"] {
-            json!("完成")
+
+        let initial = load(&*state.db.lock().map_err(err)?, &id)?;
+        let mut workflow = if initial["workflow_run"].is_null() {
+            Workflow::for_lesson(&initial, &selected_profile())?
         } else {
-            json!("待处理")
+            serde_json::from_value(initial["workflow_run"].clone()).map_err(err)?
         };
+        workflow.check_input(&initial)?;
+        let resource = if workflow.profile == "starter" { &state.cpu } else { &state.gpu };
+        let _guard = resource.lock().map_err(err)?;
+        let cloud = !initial["llm_route"].is_null();
+        if cloud {
+            let ids: Vec<_> = initial["assets"]
+                .as_array()
+                .ok_or("课堂资料无效")?
+                .iter()
+                .map(|asset| &asset["id"])
+                .collect();
+            if json!(ids) != initial["approved_assets"] {
+                return Err("资料已变更，请重新授权云端处理".into());
+            }
+        }
+        workflow.recover(cloud)?;
+        for asset in initial["assets"].as_array().into_iter().flatten() {
+            classroom_storage::verify_external_source(asset)?;
+        }
+
+        let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
+        while let Some(stage) = workflow.next_ready()?.cloned() {
+            control.check()?;
+            let step = workflow.completed.len() + 1;
+            workflow.start(&stage.key)?;
+            let asset = stage.asset.as_deref().and_then(|id| {
+                initial["assets"]
+                    .as_array()?
+                    .iter()
+                    .find(|asset| asset["id"] == id)
+            });
+            if stage.asset.is_some() && asset.is_none() {
+                return Err("找不到处理阶段对应的课堂资料".into());
+            }
+            let lesson = {
+                let db = state.db.lock().map_err(err)?;
+                control.check()?;
+                let mut lesson = load(&db, &id)?;
+                workflow.check_input(&lesson)?;
+                if let Some(artifact) = reusable_checkpoint(&state.root, &lesson, &stage) {
+                    workflow.finish(&stage.key, artifact)?;
+                    write_workflow(&mut lesson, &workflow)?;
+                    save(&db, &lesson)?;
+                    continue;
+                }
+                lesson["active_step"] = json!(stage.key);
+                lesson["status"] = json!(format!(
+                    "处理中 {step}/{} · {}",
+                    workflow.nodes.len(),
+                    stage_label(&stage.operation)
+                ));
+                // Commit the marker before asking the worker to do anything.
+                write_workflow(&mut lesson, &workflow)?;
+                save(&db, &lesson)?;
+                lesson
+            };
+
+            let started = std::time::Instant::now();
+            let mut output = worker.call(json!({
+                "stage":stage.operation, "route":initial["llm_route"], "asset":asset, "run_id":workflow.id(),
+                "lesson":lesson, "root":state.root,
+            }))?;
+            let db = state.db.lock().map_err(err)?;
+            control.check()?;
+            let mut latest = load(&db, &id)?;
+            workflow.check_input(&latest)?;
+            if latest["edits"] != lesson["edits"] {
+                return Err("课堂修订已变化，请重新处理".into());
+            }
+            let hash = if let Some(asset) = asset {
+                let aid = stage.asset.as_deref().ok_or("课堂资料缺少 ID")?;
+                if stage.operation == "notes" {
+                    keep_reviewed_notes(&latest, &stage.key, aid, &mut output);
+                }
+                let artifact = portable_artifact(&state.root, &stage.operation, &output)?;
+                let hash = classroom_storage::publish_artifact(&state.root, &artifact)?;
+                latest["runs"][&stage.key] = json!({
+                    "duration_ms":started.elapsed().as_millis() as u64,
+                    "source_sha256":asset["sha256"], "worker_version":env!("CARGO_PKG_VERSION"),
+                    "asr":workflow.profile,
+                    "llm":std::env::var("CLASSROOM_LLM").unwrap_or_else(|_|"qwen3.5:4b".into()),
+                });
+                if cloud && matches!(stage.operation.as_str(), "notes" | "cleanup" | "vision") {
+                    latest["runs"][&stage.key]["llm"] = initial["llm_route"].clone();
+                }
+                latest["artifacts"][&stage.key] = json!(hash);
+                latest["results"][&stage.key] = output;
+                Some(hash)
+            } else {
+                let timestamp = db
+                    .query_row("SELECT CURRENT_TIMESTAMP", [], |row| row.get(0))
+                    .map_err(err)?;
+                classroom_storage::publish_notes(&state.root, &mut latest, output, timestamp)?;
+                latest["summary_artifact"].as_str().map(str::to_owned)
+            };
+            workflow.finish(&stage.key, hash)?;
+            write_workflow(&mut latest, &workflow)?;
+            save(&db, &latest)?;
+        }
+
+        let db = state.db.lock().map_err(err)?;
+        control.check()?;
+        let mut current = load(&db, &id)?;
+        workflow.check_input(&current)?;
+        current["active_step"] = Value::Null;
+        current["status"] = json!("完成");
+        write_workflow(&mut current, &workflow)?;
         save(&db, &current)
     })
     .await
     .map_err(err)?
+}
+
+fn retry_workflow(lesson: &Value, profile: &str, local: bool) -> Result<Workflow> {
+    if local
+        && lesson["llm_route"].is_null()
+        && lesson["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("处理暂停"))
+    {
+        if let Ok(mut previous) = serde_json::from_value::<Workflow>(lesson["workflow_run"].clone())
+        {
+            if previous.profile == profile && previous.check_input(lesson).is_ok() {
+                previous.recover(false)?;
+                return Ok(previous);
+            }
+        }
+    }
+    Workflow::for_lesson(lesson, profile)
+}
+
+fn selected_profile() -> String {
+    match std::env::var("CLASSROOM_ASR").as_deref() {
+        Ok("starter") => "starter",
+        Ok("whisper") => "whisper",
+        _ => "qwen",
+    }
+    .into()
+}
+
+fn write_workflow(lesson: &mut Value, workflow: &Workflow) -> Result<()> {
+    lesson["workflow_run"] = serde_json::to_value(workflow).map_err(err)?;
+    Ok(())
+}
+
+fn reusable_checkpoint(
+    root: &std::path::Path,
+    lesson: &Value,
+    stage: &Stage,
+) -> Option<Option<String>> {
+    let hash = if stage.operation == "summary" {
+        if lesson["summary"].is_null() || lesson["summary_dirty"] == true {
+            return None;
+        }
+        lesson["summary_artifact"].as_str()
+    } else {
+        if lesson["results"][&stage.key].is_null() {
+            return None;
+        }
+        lesson["artifacts"][&stage.key].as_str()
+    };
+    if let Some(hash) = hash {
+        classroom_storage::read_artifact(root, hash).ok()?;
+    }
+    Some(hash.map(str::to_owned))
+}
+
+fn portable_artifact(root: &std::path::Path, operation: &str, output: &Value) -> Result<Value> {
+    let mut artifact = output.clone();
+    if operation == "vision" {
+        for page in artifact.as_array_mut().into_iter().flatten() {
+            if let Some(preview) = page["preview"].as_str() {
+                let relative = std::path::Path::new(preview)
+                    .strip_prefix(root)
+                    .map_err(err)?;
+                page["preview"] = json!(relative);
+            }
+        }
+    }
+    Ok(artifact)
+}
+
+fn keep_reviewed_notes(lesson: &Value, key: &str, aid: &str, output: &mut Value) {
+    let Some(notes) = output.as_array_mut() else {
+        return;
+    };
+    let previous = lesson["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|event| event["key"] == key);
+    for item in previous
+        .into_iter()
+        .flat_map(|event| event["old"].as_array())
+        .flatten()
+    {
+        let legacy_key = format!(
+            "{aid}/note/{}",
+            json!([item["kind"], item["source"], item["text"]])
+        );
+        let edited = ["", "/status", "/category", "/assignment/status"]
+            .iter()
+            .any(|suffix| !lesson["edits"][format!("{legacy_key}{suffix}")].is_null());
+        let already_present = notes.iter().any(|note| {
+            note["kind"] == item["kind"]
+                && note["source"] == item["source"]
+                && note["text"] == item["text"]
+        });
+        if edited && !already_present {
+            notes.push(item.clone());
+        }
+    }
+    for note in notes {
+        if let Some(row) = note["source"].as_u64() {
+            note["evidence_id"] = json!(format!("{aid}/row/{row}"));
+        }
+    }
+}
+
+fn stage_label(operation: &str) -> &'static str {
+    match operation {
+        "asr" => "转写与对齐",
+        "speakers" => "区分说话人",
+        "verify" => "复核转写",
+        "cleanup" => "整理转录",
+        "notes" => "生成笔记",
+        "summary" => "整课笔记",
+        _ => "分析课件",
+    }
+}
+
+pub(super) fn start_dispatcher(app: tauri::AppHandle, pending: std::sync::mpsc::Receiver<String>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    std::thread::spawn(move || {
+        let full = Arc::new(AtomicBool::new(false));
+        let starter = Arc::new(AtomicBool::new(false));
+        while matches!(
+            pending.recv_timeout(Duration::from_secs(5)),
+            Ok(_) | Err(RecvTimeoutError::Timeout)
+        ) {
+            let state = app.state::<Store>();
+            if !state
+                .resources
+                .lock()
+                .map(|mut manager| manager.admits_work(&state.root))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            for (cpu_only, slot) in [(false, &full), (true, &starter)] {
+                if slot.load(Ordering::Acquire) {
+                    continue;
+                }
+                let state = app.state::<Store>();
+                let next = state.db.lock().ok().and_then(|db| {
+                    let now = db
+                        .query_row("SELECT unixepoch()", [], |row| row.get(0))
+                        .ok()?;
+                    let id = classroom_storage::next_queued_for_lane(&db, now, Some(cpu_only))
+                        .ok()
+                        .flatten()?;
+                    let control = match JobControl::new() {
+                        Ok(control) => Arc::new(control),
+                        Err(error) => {
+                            eprintln!("Could not prepare worker job: {error}");
+                            return None;
+                        }
+                    };
+                    state
+                        .running_jobs
+                        .lock()
+                        .ok()?
+                        .insert(id.clone(), Arc::clone(&control));
+                    Some((id, control))
+                });
+                let Some((id, control)) = next else { continue };
+                slot.store(true, Ordering::Release);
+                let slot = Arc::clone(slot);
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let result = tauri::async_runtime::block_on(process_lesson(
+                        app.clone(),
+                        id.clone(),
+                        Arc::clone(&control),
+                    ));
+                    let state = app.state::<Store>();
+                    if let Ok(db) = state.db.lock() {
+                        if let Ok(mut lesson) = load(&db, &id) {
+                            if control.is_stopped() && lesson["status"] != "完成" {
+                                mark_stopped(&mut lesson);
+                                let _ = save(&db, &lesson);
+                            } else if let Err(error) = result {
+                                lesson["status"] = json!(format!("处理暂停 · {error}"));
+                                lesson["active_step"] = Value::Null;
+                                let _ = save(&db, &lesson);
+                            }
+                        }
+                        let _ = db.execute("DELETE FROM jobs WHERE lesson=?1", [&id]);
+                        if let Ok(mut running) = state.running_jobs.lock() {
+                            running.remove(&id);
+                        }
+                    }
+                    slot.store(false, Ordering::Release);
+                    let _ = state.queue.send(String::new());
+                });
+            }
+        }
+    });
 }
