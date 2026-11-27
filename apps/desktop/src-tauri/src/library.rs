@@ -133,6 +133,17 @@ fn open_existing(root: PathBuf) -> Result<Library> {
     open(root, false)
 }
 
+/// A schema-migrated library with no lessons is not an error, but it is also not the
+/// user's classroom. Reporting it lets the UI explain where the data went instead of
+/// silently presenting an empty catalogue that looks like lost work.
+fn library_is_empty(db: &Connection) -> bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM lessons)", [], |row| {
+        row.get::<_, bool>(0)
+    })
+    .map(|exists| !exists)
+    .unwrap_or(false)
+}
+
 fn activate(
     config: &Path,
     target: PathBuf,
@@ -239,7 +250,19 @@ fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
     };
     match current {
         Ok(mut library) => {
-            library.message = issue.map(|e| format!("{e}。仍在使用原课堂库。"));
+            let mut notes: Vec<String> = Vec::new();
+            if let Some(issue) = issue {
+                notes.push(format!("{issue}。仍在使用原课堂库。"));
+            }
+            if library_is_empty(&library.db) {
+                notes.push(format!(
+                    "当前课堂库 {} 没有任何课堂记录。如果原有课堂数据在其他文件夹，请在设置里选择数据目录，不要在这里重新导入。",
+                    library.root.display()
+                ));
+            }
+            if !notes.is_empty() {
+                library.message = Some(notes.join(" "));
+            }
             Ok(library)
         }
         Err(error) => {
@@ -548,5 +571,52 @@ mod tests {
             read_path(&config.join("previous-location.json")).unwrap(),
             Some(active)
         );
+    }
+
+    #[test]
+    fn an_empty_default_library_is_explained_instead_of_looking_like_lost_work() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("config");
+        let default = fixture.0.join("default");
+        // A previous run left an initialised but empty library behind while the real
+        // classroom lives elsewhere; location.json is gone.
+        drop(open(default.clone(), true).unwrap());
+
+        let library = start_configured(&config, default.clone()).unwrap();
+
+        assert_eq!(library.root, default);
+        let message = library
+            .message
+            .expect("empty default library must be explained");
+        assert!(message.contains("没有任何课堂记录"), "{message}");
+        assert!(message.contains("选择数据目录"), "{message}");
+    }
+
+    #[test]
+    fn a_populated_library_is_not_reported_as_empty() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("config");
+        let active = fixture.0.join("active");
+        let library = open(active.clone(), true).unwrap();
+        library
+            .db
+            .execute(
+                "INSERT INTO lessons(id, data) VALUES (?1, ?2)",
+                rusqlite::params![
+                    "lesson-1",
+                    "{\"id\":\"lesson-1\",\"course\":\"English 11\"}"
+                ],
+            )
+            .unwrap();
+        drop(library);
+        write_path(&config.join("location.json"), &active).unwrap();
+
+        let reopened = start_configured(&config, fixture.0.join("default")).unwrap();
+
+        assert_eq!(reopened.root, active);
+        assert!(reopened
+            .message
+            .as_deref()
+            .is_none_or(|message| !message.contains("没有任何课堂记录")));
     }
 }

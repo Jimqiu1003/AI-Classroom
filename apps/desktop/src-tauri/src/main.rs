@@ -21,6 +21,16 @@ type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+/// Append a revision event even when a legacy or damaged lesson carries no history array.
+/// Rebuilding the array is safer than panicking on a value the user cannot repair from the UI.
+fn push_history(item: &mut Value, event: Value) {
+    if item["history"].as_array_mut().is_none() {
+        item["history"] = json!([]);
+    }
+    if let Some(history) = item["history"].as_array_mut() {
+        history.push(event);
+    }
+}
 struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
@@ -201,10 +211,7 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
     }
     let mut item = load(&db, &id)?;
     let previous = item["edits"][&key].clone();
-    item["history"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"key":key,"old":previous,"new":value}));
+    push_history(&mut item, json!({"key":key,"old":previous,"new":value}));
     if let Some((aid, _)) = key
         .split_once("/row/")
         .filter(|(_, index)| index.parse::<usize>().is_ok())
@@ -214,10 +221,7 @@ fn revise(state: State<Store>, id: String, key: String, value: String) -> Result
         classroom_storage::mark_notes_dirty(&mut item);
         if let Some(results) = item["results"].as_object_mut() {
             if let Some(old) = results.remove(&format!("{aid}/notes")) {
-                item["history"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"key":format!("{aid}/notes"),"old":old}));
+                push_history(&mut item, json!({"key":format!("{aid}/notes"),"old":old}));
             }
         }
         item["status"] = json!("阅读版已修订 · 可继续处理以更新相关笔记");
@@ -264,7 +268,7 @@ async fn tutor(
 ) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        if cloud {if let Some(cfg)=&route{validate_route(cfg)?;}}
+        check_cloud_route(cloud, &route)?;
         let _guard = if cloud {
             None
         } else {
@@ -462,6 +466,15 @@ fn validate_route(cfg: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// A cloud request must name its provider and model. Falling back to a default
+/// provider would send classroom material somewhere the user never approved.
+fn check_cloud_route(cloud: bool, route: &Option<Value>) -> Result<()> {
+    if cloud {
+        let cfg = route.as_ref().ok_or("云端处理需要先选择服务与模型")?;
+        validate_route(cfg)?;
+    }
+    Ok(())
+}
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
     let candidate_mode = arguments.next();
@@ -534,4 +547,59 @@ fn main() {
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
  }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_is_rebuilt_when_a_lesson_carries_no_array() {
+        for damaged in [json!(null), json!("text"), json!({"0": "object"})] {
+            let mut lesson = json!({"id": "l", "history": damaged});
+            push_history(
+                &mut lesson,
+                json!({"key": "audio/row/1", "old": null, "new": "fix"}),
+            );
+            let history = lesson["history"]
+                .as_array()
+                .expect("history must become an array");
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0]["key"], "audio/row/1");
+        }
+    }
+
+    #[test]
+    fn history_keeps_earlier_events_in_order() {
+        let mut lesson = json!({"history": [{"key": "first"}]});
+        push_history(&mut lesson, json!({"key": "second"}));
+        let history = lesson["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["key"], "first");
+        assert_eq!(history[1]["key"], "second");
+    }
+
+    #[test]
+    fn cloud_requests_must_name_a_provider_and_model() {
+        assert!(check_cloud_route(true, &None).is_err());
+        assert!(
+            check_cloud_route(true, &Some(json!({"provider": "OpenAI", "model": "  "}))).is_err()
+        );
+        assert!(check_cloud_route(
+            true,
+            &Some(json!({"provider": "Somewhere Else", "model": "gpt-4.1-mini"}))
+        )
+        .is_err());
+        assert!(check_cloud_route(
+            true,
+            &Some(json!({"provider": "OpenAI", "model": "gpt-4.1-mini"}))
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn local_tutoring_does_not_require_a_cloud_route() {
+        assert!(check_cloud_route(false, &None).is_ok());
+    }
 }
