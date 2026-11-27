@@ -604,6 +604,10 @@ def watch_desktop():
     threading.Thread(target=monitor,daemon=True).start()
 
 
+# Kept in step with the version in workers/ai/pyproject.toml: a run record names
+# the worker build that produced an artifact, so both must move together.
+WORKER_VERSION = "2.0.0rc1"
+
 IPC_VERSION = 1
 MAX_IPC_FRAME = 32 * 1024 * 1024
 
@@ -629,9 +633,13 @@ def write_frame(frame):
 
 def serve_jsonl(stream):
     hello = read_frame(stream)
-    if hello != {"type": "hello", "version": IPC_VERSION}:
+    # Only the envelope matters: a newer desktop may ask for extra capabilities.
+    if hello is None or hello.get("type") != "hello" or hello.get("version") != IPC_VERSION:
         raise ValueError("Unsupported worker IPC handshake")
-    write_frame({"type": "hello", "version": IPC_VERSION})
+    # This worker can be swapped out on its own, so every reply names the build
+    # and note schema that produced the results the desktop is about to store.
+    write_frame({"type": "hello", "version": IPC_VERSION,
+                 "worker_version": WORKER_VERSION, "note_schema": STUDY_NOTE_VERSION})
 
     while True:
         frame = read_frame(stream)
