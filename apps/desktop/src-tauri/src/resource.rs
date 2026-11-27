@@ -163,8 +163,12 @@ pub(super) async fn resource_status(app: tauri::AppHandle) -> Result<Value> {
                 "total_mib":total / MIB, "available_mib":available / MIB
             })
         });
-        let full_active = state.gpu.try_lock().is_err();
-        let starter_active = state.cpu.try_lock().is_err();
+        // A provider-answered stage releases its lane, so the lock alone no longer
+        // says whether a lesson is running. The live job registry does; the lock
+        // still covers the window where a command holds a lane directly.
+        let running = !state.running_jobs.lock().map_err(err)?.is_empty();
+        let full_active = running || state.gpu.try_lock().is_err();
+        let starter_active = running || state.cpu.try_lock().is_err();
         Ok(json!({
             "ram":ram, "cpu_percent":cpu_percent, "gpu":gpu_sample(),
             "automatic":true, "pressure":pressured,
