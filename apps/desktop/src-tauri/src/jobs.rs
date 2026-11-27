@@ -1,7 +1,11 @@
 use super::worker::Worker;
 use super::{err, job_control::JobControl, validate_route, Result, Store};
-use classroom_storage::{load, save, Stage, Workflow};
+use classroom_storage::{
+    fingerprint_reuses, load, read_fingerprint, save, write_fingerprint, FingerprintInputs,
+    FingerprintModel, FingerprintPrompt, FingerprintWorker, Stage, StageFingerprint, Workflow,
+};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tauri::{Manager, State};
 
@@ -136,6 +140,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             classroom_storage::verify_external_source(asset)?;
         }
 
+        let meta = RunMeta::new(&workflow.profile, &initial, prompt_digest(&app));
         let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
         while let Some(stage) = workflow.next_ready()?.cloned() {
             control.check()?;
@@ -155,7 +160,9 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 control.check()?;
                 let mut lesson = load(&db, &id)?;
                 workflow.check_input(&lesson)?;
-                if let Some(artifact) = reusable_checkpoint(&state.root, &lesson, &stage) {
+                if let Some(artifact) =
+                    reusable_checkpoint(&state.root, &lesson, &stage, &meta.fingerprint(&lesson, &stage))
+                {
                     workflow.finish(&stage.key, artifact)?;
                     write_workflow(&mut lesson, &workflow)?;
                     save(&db, &lesson)?;
@@ -215,6 +222,10 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 classroom_storage::publish_notes(&state.root, &mut latest, output, timestamp)?;
                 latest["summary_artifact"].as_str().map(str::to_owned)
             };
+            // Recorded only once the stage actually produced a result, so an
+            // interrupted stage never looks verified.
+            let fingerprint = meta.fingerprint(&latest, &stage);
+            write_fingerprint(&mut latest, &stage.key, &fingerprint)?;
             workflow.finish(&stage.key, hash)?;
             write_workflow(&mut latest, &workflow)?;
             save(&db, &latest)?;
@@ -286,11 +297,136 @@ fn write_workflow(lesson: &mut Value, workflow: &Workflow) -> Result<()> {
     Ok(())
 }
 
+/// Mirrors `STUDY_NOTE_VERSION` in `workers/ai/worker.py`; bump both together.
+/// `the_note_schema_matches_the_worker` fails when they drift apart.
+const STUDY_NOTE_SCHEMA: u32 = 2;
+
+/// The parts of a run a fingerprint records, read from the same sources the
+/// worker itself reads, so a mismatch means the two runs really would differ.
+struct RunMeta {
+    profile: String,
+    local_llm: String,
+    cloud: Option<Value>,
+    prompt_digest: Option<String>,
+}
+
+impl RunMeta {
+    fn new(profile: &str, lesson: &Value, prompt_digest: Option<String>) -> Self {
+        Self {
+            profile: profile.into(),
+            local_llm: local_llm(),
+            cloud: (!lesson["llm_route"].is_null()).then(|| lesson["llm_route"].clone()),
+            prompt_digest,
+        }
+    }
+
+    fn fingerprint(&self, lesson: &Value, stage: &Stage) -> StageFingerprint {
+        let notes = matches!(stage.operation.as_str(), "notes" | "summary");
+        StageFingerprint {
+            stage: stage.operation.clone(),
+            schema_version: notes.then_some(STUDY_NOTE_SCHEMA),
+            inputs: Some(stage_inputs(lesson, stage)),
+            model: Some(self.model(&stage.operation)),
+            // Only the stages that send a prompt carry prompt identity, so a
+            // prompt edit never invalidates transcription it cannot affect.
+            prompt: matches!(
+                stage.operation.as_str(),
+                "cleanup" | "notes" | "vision" | "summary"
+            )
+            .then(|| FingerprintPrompt {
+                bundle_version: notes.then_some(STUDY_NOTE_SCHEMA),
+                digest: self.prompt_digest.clone(),
+            }),
+            // The worker does not report its own version in this build, and the
+            // prompt digest already covers the script that runs the stage.
+            worker: notes.then(|| FingerprintWorker {
+                version: None,
+                note_schema: Some(STUDY_NOTE_SCHEMA),
+            }),
+            options: stage_options(&stage.operation),
+        }
+    }
+
+    fn model(&self, operation: &str) -> FingerprintModel {
+        let id = match operation {
+            // The worker selects its ASR weights from this profile switch.
+            "asr" => Some(self.profile.clone()),
+            "cleanup" | "notes" | "vision" | "summary" => match &self.cloud {
+                Some(route) => route["model"].as_str().map(str::to_owned),
+                None => Some(self.local_llm.clone()),
+            },
+            _ => None,
+        };
+        FingerprintModel {
+            id,
+            revision: None,
+            digest: None,
+        }
+    }
+}
+
+/// Content hashes of what the stage consumed: the immutable sources it reads and
+/// the upstream stage artifacts it derives from.
+fn stage_inputs(lesson: &Value, stage: &Stage) -> FingerprintInputs {
+    FingerprintInputs {
+        artifacts: stage
+            .requires
+            .iter()
+            .filter_map(|key| lesson["artifacts"][key].as_str())
+            .map(str::to_owned)
+            .collect(),
+        sources: stage
+            .asset
+            .as_deref()
+            .and_then(|id| asset_sha(lesson, id))
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn asset_sha(lesson: &Value, id: &str) -> Option<String> {
+    lesson["assets"]
+        .as_array()?
+        .iter()
+        .find(|asset| asset["id"] == id)
+        .and_then(|asset| asset["sha256"].as_str())
+        .map(str::to_owned)
+}
+
+/// Stage parameters the worker hardcodes instead of exposing. Only values that
+/// change a result are recorded.
+fn stage_options(operation: &str) -> Option<Value> {
+    matches!(operation, "asr" | "verify").then(|| json!({"language": "en"}))
+}
+
+fn local_llm() -> String {
+    std::env::var("CLASSROOM_LLM").unwrap_or_else(|_| "qwen3.5:4b".into())
+}
+
+/// Content digest of the worker script. The prompts are inline strings in
+/// `worker.py`, so hashing the script is the only prompt identity available
+/// without editing the worker. It also changes when unrelated worker code
+/// changes: that costs a rerun but never returns a stale result.
+///
+/// ponytail: whole-script digest; switch to a per-prompt digest once the worker
+/// reports prompt versions itself.
+fn prompt_digest(app: &tauri::AppHandle) -> Option<String> {
+    let script = app.path().resource_dir().ok()?.join("worker.py");
+    Some(format!("{:x}", Sha256::digest(std::fs::read(script).ok()?)))
+}
+
 fn reusable_checkpoint(
     root: &std::path::Path,
     lesson: &Value,
     stage: &Stage,
+    fingerprint: &StageFingerprint,
 ) -> Option<Option<String>> {
+    // Results recorded before fingerprints existed have nothing to compare
+    // against, so they stay reusable; only a stage with a recorded fingerprint
+    // is revalidated, and only against an equal one.
+    if !fingerprint_reuses(read_fingerprint(lesson, &stage.key).as_ref(), fingerprint) {
+        return None;
+    }
     let hash = if stage.operation == "summary" {
         if lesson["summary"].is_null() || lesson["summary_dirty"] == true {
             return None;
@@ -478,7 +614,6 @@ pub(super) fn start_dispatcher(app: tauri::AppHandle, pending: std::sync::mpsc::
     });
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,7 +689,237 @@ mod tests {
         keep_reviewed_notes(&mut lesson, &key, AID, &mut output);
 
         let notes = output.as_array().unwrap();
-        assert_eq!(notes.len(), 2, "a dropped note must fall back to the corrected copy");
+        assert_eq!(
+            notes.len(),
+            2,
+            "a dropped note must fall back to the corrected copy"
+        );
         assert!(notes.iter().any(|note| note["text"] == "Do 1-5"));
+    }
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("classroom-fingerprint-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn stage(key: &str, operation: &str, requires: &[String]) -> Stage {
+        Stage {
+            key: key.into(),
+            asset: Some(AID.into()),
+            operation: operation.into(),
+            requires: requires.to_vec(),
+        }
+    }
+
+    fn meta(digest: &str) -> RunMeta {
+        RunMeta {
+            profile: "qwen".into(),
+            local_llm: "qwen3.5:4b".into(),
+            cloud: None,
+            prompt_digest: Some(digest.into()),
+        }
+    }
+
+    /// A lesson whose stage `key` already finished, plus the upstream artifact
+    /// a notes stage derives from.
+    fn lesson_with(root: &std::path::Path, key: &str) -> Value {
+        let hash = classroom_storage::publish_artifact(root, &json!([{"text": key}])).unwrap();
+        let mut lesson = json!({
+            "assets": [{"id": AID, "kind": "audio", "sha256": "source-hash"}],
+            "llm_route": Value::Null,
+        });
+        lesson["results"][key] = json!([{"kind": "task", "text": "Do 1-5"}]);
+        lesson["artifacts"][key] = json!(hash);
+        lesson["artifacts"][format!("{AID}/cleanup")] = json!("cleanup-artifact");
+        lesson
+    }
+
+    fn recorded(mut lesson: Value, stage: &Stage, fingerprint: &StageFingerprint) -> Value {
+        write_fingerprint(&mut lesson, &stage.key, fingerprint).unwrap();
+        lesson
+    }
+
+    /// The shapes the user's library actually has: 1.0 lessons carry no
+    /// `workflow_run` at all, 2.0 lessons carry one, and neither has a
+    /// fingerprint. All three must keep reusing finished stages.
+    #[test]
+    fn a_stage_finished_before_fingerprints_still_reuses() {
+        let root = Scratch::new();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let base = lesson_with(&root.0, &notes.key);
+
+        let mut null_workflow = base.clone();
+        null_workflow["workflow_run"] = Value::Null;
+        let mut staged_workflow = base.clone();
+        staged_workflow["workflow_run"] = json!({
+            "nodes": [{"key": notes.key, "asset": AID, "operation": "notes", "requires": []}],
+            "completed": {}
+        });
+
+        for lesson in [base, null_workflow, staged_workflow] {
+            let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+            assert!(
+                reusable_checkpoint(&root.0, &lesson, &notes, &fingerprint).is_some(),
+                "a result without a recorded fingerprint must stay reusable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_matching_fingerprint_reuses_the_stage() {
+        let root = Scratch::new();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let lesson = lesson_with(&root.0, &notes.key);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+        let lesson = recorded(lesson, &notes, &fingerprint);
+
+        assert!(reusable_checkpoint(&root.0, &lesson, &notes, &fingerprint).is_some());
+    }
+
+    /// The whole point of per-stage input identity: a prompt edit reruns the
+    /// note extraction but leaves transcription, which it cannot affect, alone.
+    #[test]
+    fn a_prompt_change_recomputes_notes_and_keeps_asr() {
+        let root = Scratch::new();
+        let asr = stage(&format!("{AID}/asr"), "asr", &[]);
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let before = meta("prompt-old");
+        let after = meta("prompt-new");
+
+        let lesson = lesson_with(&root.0, &asr.key);
+        let fingerprint = before.fingerprint(&lesson, &asr);
+        let lesson = recorded(lesson, &asr, &fingerprint);
+        assert!(
+            reusable_checkpoint(&root.0, &lesson, &asr, &after.fingerprint(&lesson, &asr))
+                .is_some(),
+            "transcription does not depend on the prompt"
+        );
+
+        let lesson = lesson_with(&root.0, &notes.key);
+        let fingerprint = before.fingerprint(&lesson, &notes);
+        let lesson = recorded(lesson, &notes, &fingerprint);
+        assert!(
+            reusable_checkpoint(
+                &root.0,
+                &lesson,
+                &notes,
+                &after.fingerprint(&lesson, &notes)
+            )
+            .is_none(),
+            "extraction must rerun under a changed prompt"
+        );
+    }
+
+    #[test]
+    fn a_note_schema_bump_recomputes_notes() {
+        let root = Scratch::new();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let lesson = lesson_with(&root.0, &notes.key);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+        let lesson = recorded(lesson, &notes, &fingerprint);
+
+        let mut bumped = fingerprint;
+        bumped.schema_version = Some(STUDY_NOTE_SCHEMA + 1);
+
+        assert!(reusable_checkpoint(&root.0, &lesson, &notes, &bumped).is_none());
+    }
+
+    #[test]
+    fn a_changed_model_recomputes_the_stage() {
+        let root = Scratch::new();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let lesson = lesson_with(&root.0, &notes.key);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+        let lesson = recorded(lesson, &notes, &fingerprint);
+
+        let mut local = meta("prompt-a");
+        local.local_llm = "qwen3.5:9b".into();
+        assert!(reusable_checkpoint(
+            &root.0,
+            &lesson,
+            &notes,
+            &local.fingerprint(&lesson, &notes)
+        )
+        .is_none());
+
+        let mut cloud = meta("prompt-a");
+        cloud.cloud = Some(json!({"provider": "OpenAI", "model": "gpt-4.1-mini"}));
+        assert!(reusable_checkpoint(
+            &root.0,
+            &lesson,
+            &notes,
+            &cloud.fingerprint(&lesson, &notes)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_changed_upstream_artifact_recomputes_the_stage() {
+        let root = Scratch::new();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let fingerprint = meta("prompt-a");
+        let before = lesson_with(&root.0, &notes.key);
+        let fingerprint = fingerprint.fingerprint(&before, &notes);
+        let lesson = recorded(before, &notes, &fingerprint);
+
+        let mut after = lesson.clone();
+        after["artifacts"][format!("{AID}/cleanup")] = json!("rebuilt-cleanup-artifact");
+        let fingerprint = meta("prompt-a").fingerprint(&after, &notes);
+
+        assert!(reusable_checkpoint(&root.0, &after, &notes, &fingerprint).is_none());
+    }
+
+    /// `STUDY_NOTE_SCHEMA` is a mirror of the worker constant; this fails as soon
+    /// as someone bumps only one side. ponytail: silently skips when the worker
+    /// script is not next to the checkout.
+    #[test]
+    fn the_note_schema_matches_the_worker() {
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../workers/ai/worker.py");
+        let Ok(text) = std::fs::read_to_string(script) else {
+            return;
+        };
+        let value: u32 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("STUDY_NOTE_VERSION = "))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("worker.py must declare STUDY_NOTE_VERSION");
+        assert_eq!(value, STUDY_NOTE_SCHEMA, "bump the mirror in jobs.rs too");
     }
 }

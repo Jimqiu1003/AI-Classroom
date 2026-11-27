@@ -1,10 +1,105 @@
-use super::Result;
+use super::{err, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const WORKFLOW_VERSION: u32 = 1;
+
+/// Lesson key that holds one recorded fingerprint per stage key.
+const FINGERPRINTS: &str = "stage_fingerprints";
+
+/// What produced one stage result.
+///
+/// Every part is optional on purpose. A result written before fingerprints
+/// existed reads back as a fingerprint whose parts are absent, and metadata
+/// this build cannot observe stays absent instead of being invented. An absent
+/// part never triggers a rerun by itself — see [`fingerprint_reuses`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StageFingerprint {
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<FingerprintInputs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<FingerprintModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<FingerprintPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<FingerprintWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+}
+
+/// Content hashes of everything the stage consumed: upstream stage artifacts and
+/// the immutable source assets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FingerprintInputs {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FingerprintModel {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FingerprintPrompt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FingerprintWorker {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_schema: Option<u32>,
+}
+
+/// Read the fingerprint recorded with a stage result.
+///
+/// A missing key, an explicit null, or a payload this build cannot parse all
+/// read back as `None`, which the reuse rule treats as legacy.
+pub fn read_fingerprint(lesson: &Value, key: &str) -> Option<StageFingerprint> {
+    serde_json::from_value(lesson[FINGERPRINTS][key].clone())
+        .ok()
+        .flatten()
+}
+
+pub fn write_fingerprint(
+    lesson: &mut Value,
+    key: &str,
+    fingerprint: &StageFingerprint,
+) -> Result<()> {
+    let value = serde_json::to_value(fingerprint).map_err(err)?;
+    lesson[FINGERPRINTS][key] = value;
+    Ok(())
+}
+
+/// Reuse rule that keeps pre-fingerprint lessons working.
+///
+/// A stored result is only revalidated when both sides carry a fingerprint.
+/// When the lesson has none — every 1.0 lesson, and any stage finished before
+/// this existed — the checkpoint stays reusable exactly as before.
+pub fn fingerprint_reuses(recorded: Option<&StageFingerprint>, current: &StageFingerprint) -> bool {
+    recorded.is_none_or(|recorded| recorded == current)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workflow {

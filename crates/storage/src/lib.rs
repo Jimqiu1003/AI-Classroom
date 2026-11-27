@@ -18,7 +18,10 @@ pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
 pub use schema::migrate_library_schema;
 pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
 
-pub use workflow::{Stage, Workflow};
+pub use workflow::{
+    fingerprint_reuses, read_fingerprint, write_fingerprint, FingerprintInputs, FingerprintModel,
+    FingerprintPrompt, FingerprintWorker, Stage, StageFingerprint, Workflow,
+};
 
 use rusqlite::{params, Connection};
 use serde_json::Value;

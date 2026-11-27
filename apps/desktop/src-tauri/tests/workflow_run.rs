@@ -1,4 +1,7 @@
-use classroom_storage::Workflow;
+use classroom_storage::{
+    fingerprint_reuses, read_fingerprint, write_fingerprint, FingerprintInputs, FingerprintPrompt,
+    StageFingerprint, Workflow,
+};
 use serde_json::json;
 
 #[test]
@@ -60,4 +63,63 @@ fn starter_graph_never_requires_gpu_notes_or_cloud_nodes() {
     let flow = Workflow::for_lesson(&lesson, "starter").unwrap();
     assert_eq!(flow.nodes.len(), 1);
     assert_eq!(flow.next_ready().unwrap().unwrap().key, "audio/asr");
+}
+
+fn fingerprint(digest: &str) -> StageFingerprint {
+    StageFingerprint {
+        stage: "notes".into(),
+        schema_version: Some(2),
+        inputs: Some(FingerprintInputs {
+            artifacts: vec!["upstream-artifact".into()],
+            sources: vec!["source-hash".into()],
+        }),
+        model: None,
+        prompt: Some(FingerprintPrompt {
+            bundle_version: Some(2),
+            digest: Some(digest.into()),
+        }),
+        worker: None,
+        options: None,
+    }
+}
+
+#[test]
+fn a_lesson_without_a_usable_fingerprint_reads_as_legacy() {
+    let mut lesson = json!({"results": {}});
+    assert!(read_fingerprint(&lesson, "audio/notes").is_none());
+    lesson["stage_fingerprints"] = json!({"audio/notes": null});
+    assert!(read_fingerprint(&lesson, "audio/notes").is_none());
+    lesson["stage_fingerprints"] = json!({"audio/notes": "not a fingerprint"});
+    assert!(
+        read_fingerprint(&lesson, "audio/notes").is_none(),
+        "a payload this build cannot read must fall back to legacy, not to a rerun"
+    );
+}
+
+#[test]
+fn a_fingerprint_round_trips_without_inventing_absent_parts() {
+    let mut lesson = json!({});
+    write_fingerprint(&mut lesson, "audio/notes", &fingerprint("prompt-a")).unwrap();
+    let stored = &lesson["stage_fingerprints"]["audio/notes"];
+    assert!(stored["model"].is_null(), "absent parts must be omitted");
+    assert!(stored["options"].is_null());
+    assert_eq!(stored["prompt"]["digest"], "prompt-a");
+    assert_eq!(
+        read_fingerprint(&lesson, "audio/notes"),
+        Some(fingerprint("prompt-a"))
+    );
+}
+
+#[test]
+fn fingerprints_revalidate_only_when_both_sides_have_one() {
+    let current = fingerprint("prompt-b");
+    assert!(
+        fingerprint_reuses(None, &current),
+        "a stage finished before fingerprints still reuses its result"
+    );
+    assert!(fingerprint_reuses(Some(&current), &current));
+    assert!(
+        !fingerprint_reuses(Some(&fingerprint("prompt-a")), &current),
+        "a different prompt must rerun the stage"
+    );
 }
