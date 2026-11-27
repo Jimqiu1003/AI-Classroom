@@ -11,8 +11,8 @@ mod worker;
 
 use classroom_storage::{
     begin_attempt, finish_attempt, import_files, latest_attempt_for_fingerprint, load,
-    remove_lesson, request_fingerprint, restore_removed_lesson, save, unsettled_attempts,
-    AttemptOutcome, CloudAttempt, CloudAttemptState, NewAttempt, Sources,
+    record_user_decision, remove_lesson, request_fingerprint, restore_removed_lesson, save,
+    unsettled_attempts, AttemptOutcome, CloudAttempt, CloudAttemptState, NewAttempt, Sources,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -455,6 +455,14 @@ fn cloud_attempts(state: State<Store>) -> Result<Value> {
     let db = state.db.lock().map_err(err)?;
     serde_json::to_value(unsettled_attempts(&db)?).map_err(err)
 }
+/// Settle an `unknown` attempt by user decision. Abandoning is the only decision
+/// this layer accepts: claiming success would invent an answer nobody received,
+/// and a retry is a new attempt that points back here with `retry_of`.
+#[tauri::command]
+fn abandon_attempt(state: State<Store>, attempt_id: String) -> Result<()> {
+    let db = state.db.lock().map_err(err)?;
+    record_user_decision(&db, &attempt_id, CloudAttemptState::Abandoned)
+}
 #[tauri::command]
 async fn export_text(text: String) -> Result<()> {
     if let Some(file) = rfd::AsyncFileDialog::new()
@@ -714,7 +722,7 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
 
 

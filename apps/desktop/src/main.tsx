@@ -283,6 +283,7 @@ function App() {
     [cloud, setCloud] = useState(cloudLessons);
   const [unsettled, setUnsettled] = useState<CloudAttempt | null>(null);
   const [cloudAttempts, setCloudAttempts] = useState<CloudAttempt[]>([]);
+  const [attemptNote, setAttemptNote] = useState("");
   const [copyStatus, setCopyStatus] = useState<{
     lesson: string;
     message: string;
@@ -917,49 +918,83 @@ function App() {
   useEffect(() => {
     if (view === "答疑") refreshCloudAttempts();
   }, [view, refreshCloudAttempts]);
+  const questionBox = React.useRef<HTMLTextAreaElement | null>(null);
+  /** One question send. Shared by the form and the unknown-attempt buttons so the
+   * authorization prompt and the unsettled handling cannot drift apart. */
+  const submitQuestion = async () => {
+    if (
+      cloud &&
+      !confirm(
+        "授权向 " +
+          providerLabel(provider) +
+          " / " +
+          model +
+          " 发送当前显示的材料、附图和问题？\n若结果未知，不会自动重发。",
+      )
+    )
+      return;
+    const reply = await invoke<unknown>("tutor", {
+      context,
+      question,
+      cloud,
+      route: cloud ? { ...route, session: tutorSession.current } : null,
+      attachment: attachment?.ref ?? null,
+    });
+    const settled =
+      reply && typeof reply === "object"
+        ? (reply as { status?: string; answer?: unknown; attempt?: CloudAttempt })
+        : null;
+    // An unsettled earlier attempt is not a failure: nothing was sent.
+    if (settled?.status === "unsettled") {
+      setUnsettled(settled.attempt ?? null);
+      setAnswer("");
+    } else {
+      setUnsettled(null);
+      setAnswer(
+        settled?.answer != null
+          ? String(settled.answer)
+          : typeof reply === "string"
+            ? reply
+            : "",
+      );
+    }
+    refreshCloudAttempts();
+  };
+  /** Abandon one unknown attempt as a user decision. `again` only guides the user
+   * back to the question box: the ledger stores a one-way fingerprint of the
+   * question, never its wording, so the original request cannot be replayed from
+   * the record. Re-asking from the box does chain back through `retry_of`. */
+  async function decideAttempt(entry: CloudAttempt, again: boolean) {
+    const id = entry.attempt_id;
+    if (!id) return;
+    if (
+      !confirm(
+        "确认这次云端请求没有执行？\n" +
+          (entry.provider ?? "未知服务") +
+          " · " +
+          (entry.model ?? "未知模型") +
+          " · " +
+          entry.sent_at +
+          "\n标记后记录不再待处理；账本里的原行保留为「已放弃」，不会被删除或改写。",
+      )
+    )
+      return;
+    setAttemptNote("");
+    await invoke("abandon_attempt", { attemptId: id });
+    refreshCloudAttempts();
+    setUnsettled((current) => (current?.attempt_id === id ? null : current));
+    setAttemptNote(
+      again
+        ? "已确认这条请求未执行。请核对问题框里的内容后再点「提问」：系统会新建一次尝试并把 retry_of 链回原记录，旧记录保留为「已放弃」。"
+        : "已标记为不再重试，这条记录不会再自动发送。",
+    );
+    if (again) questionBox.current?.focus();
+  }
   const tutorForm = (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        action(async () => {
-          if (
-            cloud &&
-            !confirm(
-              "授权向 " +
-                providerLabel(provider) +
-                " / " +
-                model +
-                " 发送当前显示的材料、附图和问题？\n若结果未知，不会自动重发。",
-            )
-          )
-            return;
-          const reply = await invoke<unknown>("tutor", {
-            context,
-            question,
-            cloud,
-            route: cloud ? { ...route, session: tutorSession.current } : null,
-            attachment: attachment?.ref ?? null,
-          });
-          const settled =
-            reply && typeof reply === "object"
-              ? (reply as { status?: string; answer?: unknown; attempt?: CloudAttempt })
-              : null;
-          // An unsettled earlier attempt is not a failure: nothing was sent.
-          if (settled?.status === "unsettled") {
-            setUnsettled(settled.attempt ?? null);
-            setAnswer("");
-          } else {
-            setUnsettled(null);
-            setAnswer(
-              settled?.answer != null
-                ? String(settled.answer)
-                : typeof reply === "string"
-                  ? reply
-                  : "",
-            );
-          }
-          refreshCloudAttempts();
-        });
+        action(submitQuestion);
       }}
     >
       {view === "答疑" && <h2>课堂答疑</h2>}
@@ -988,6 +1023,7 @@ function App() {
       <label>
         问题
         <textarea
+          ref={questionBox}
           required
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
@@ -1039,12 +1075,34 @@ function App() {
                 {entry.error_class
                   ? " · " + (attemptReason[entry.error_class] ?? entry.error_class)
                   : ""}
+                {entry.state === "unknown" && entry.attempt_id && (
+                  <span className="inline-actions">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => action(() => decideAttempt(entry, false))}
+                    >
+                      不再重试
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => action(() => decideAttempt(entry, true))}
+                    >
+                      确认未执行，请重新提问
+                    </button>
+                  </span>
+                )}
               </li>
             ))}
           </ul>
-          <p>这些记录不会自动重发，也不会自动删除。</p>
+          <p>
+            这些记录不会自动重发，也不会自动删除。进行中的请求要等它结算后才能处置；
+            状态未定的请求只能由你决定是否放弃。
+          </p>
         </section>
       )}
+      {attemptNote && <p role="status">{attemptNote}</p>}
       {answer && (
         <button
           type="button"
