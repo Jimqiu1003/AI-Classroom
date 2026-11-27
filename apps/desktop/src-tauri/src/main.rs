@@ -9,9 +9,14 @@ mod models;
 mod resource;
 mod worker;
 
-use classroom_storage::{import_files, load, remove_lesson, restore_removed_lesson, save, Sources};
+use classroom_storage::{
+    begin_attempt, finish_attempt, import_files, latest_attempt_for_fingerprint, load,
+    remove_lesson, request_fingerprint, restore_removed_lesson, save, unsettled_attempts,
+    AttemptOutcome, CloudAttempt, CloudAttemptState, NewAttempt, Sources,
+};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{Manager, State};
 
@@ -281,16 +286,174 @@ async fn tutor(
            if !file.starts_with(state.root.join("derived/visual-analysis").canonicalize().map_err(err)?){return Err("预览路径无效".into())}
            Some(file)
         }else{None};
-        let reply=call_worker(&app,json!({"stage":"tutor","question":question,"context":context,"cloud":cloud,"route":route,"image":image}))?;
-        if cloud{
-          let db=state.db.lock().map_err(err)?;
-          db.execute("INSERT INTO cloud_requests(model,usage,text_chars,images) VALUES(?1,?2,?3,?4)",
-              rusqlite::params![reply["model"].as_str(),reply["usage"].to_string(),(context.chars().count()+question.chars().count()) as u64,image.is_some()]).map_err(err)?;
-          Ok(reply["answer"].clone())
-        }else{Ok(reply)}
+        if !cloud {
+            return call_worker(&app,json!({"stage":"tutor","question":question,"context":context,"cloud":cloud,"route":route,"image":image}));
+        }
+        tutor_in_cloud(&app, &state, question, context, route, image)
     })
     .await
     .map_err(err)?
+}
+
+/// The decision in front of every cloud send: repeat the question, or stop and
+/// let the user answer for the earlier attempt.
+enum CloudGate {
+    /// Send now; the value names the attempt this one retries, if any.
+    Send(Option<String>),
+    /// Do not send: an earlier attempt is in flight or unresolved.
+    Unsettled(CloudAttempt),
+}
+
+/// A settled attempt never blocks a resend. Success does not either: the user
+/// asking the same question twice is legitimate, and the ledger keeps both rows.
+fn cloud_gate(previous: Option<CloudAttempt>) -> CloudGate {
+    match previous {
+        Some(previous) if previous.state.is_open() || previous.state.needs_user_decision() => {
+            CloudGate::Unsettled(previous)
+        }
+        Some(previous) => CloudGate::Send(previous.attempt_id),
+        None => CloudGate::Send(None),
+    }
+}
+
+/// Send one ticketed cloud request. The ticket is written and committed before
+/// the request exists, so a crash between here and the provider leaves a record
+/// that the request may have been billed.
+fn tutor_in_cloud(
+    app: &tauri::AppHandle,
+    state: &Store,
+    question: String,
+    context: String,
+    route: Option<Value>,
+    image: Option<PathBuf>,
+) -> Result<Value> {
+    let route = route.ok_or("云端处理需要先选择服务与模型")?;
+    let provider = route["provider"]
+        .as_str()
+        .ok_or("云端处理需要先选择服务与模型")?
+        .to_owned();
+    let model = route["model"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let image_hash = match image.as_deref() {
+        Some(path) => Some(file_sha256(path)?),
+        None => None,
+    };
+    let fingerprint = request_fingerprint(
+        "tutor",
+        &provider,
+        &model,
+        &context,
+        &question,
+        image_hash.as_deref(),
+    );
+
+    let attempt = {
+        let mut db = state.db.lock().map_err(err)?;
+        let retry_of = match cloud_gate(latest_attempt_for_fingerprint(&db, &fingerprint)?) {
+            // In flight or unprovable: sending again would buy a second answer
+            // for a question that may already have one.
+            CloudGate::Unsettled(previous) => {
+                return Ok(json!({"status": "unsettled", "attempt": previous}))
+            }
+            CloudGate::Send(retry_of) => retry_of,
+        };
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        let number = begin_attempt(
+            &mut db,
+            &NewAttempt {
+                attempt_id: &attempt_id,
+                retry_of: retry_of.as_deref(),
+                stage: "tutor",
+                provider: &provider,
+                model: &model,
+                fingerprint: &fingerprint,
+                text_chars: (context.chars().count() + question.chars().count()) as i64,
+                images: image.is_some(),
+            },
+        )?;
+        (attempt_id, number)
+    };
+    let (attempt_id, attempt_no) = attempt;
+
+    let mut worker = worker::Worker::new(app);
+    let reply = worker.call_with_attempt(
+        json!({"stage":"tutor","question":question,"context":context,"cloud":true,"route":route,"image":image}),
+        Some(&attempt_id),
+    );
+
+    let outcome = match &reply {
+        Ok(reply) => AttemptOutcome {
+            state: CloudAttemptState::Succeeded,
+            model: reply["model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| Some(model.clone())),
+            usage_json: reply.get("usage").map(Value::to_string),
+            error_class: None,
+            error_http: None,
+        },
+        Err(failure) => AttemptOutcome {
+            state: failure.class.terminal_state(),
+            model: None,
+            usage_json: None,
+            error_class: Some(failure.class),
+            error_http: failure.http,
+        },
+    };
+    // A short retry covers a lock held by a concurrent reader. Without a record
+    // the attempt stays pending and the next start settles it as unknown, which
+    // is the honest answer; resending to "fix the bookkeeping" is not.
+    let recorded = settle_attempt(state, &attempt_id, &outcome).is_ok();
+
+    match reply {
+        Ok(reply) => Ok(json!({
+            "status": "succeeded",
+            "answer": reply["answer"].clone(),
+            "attempt_id": attempt_id,
+            "attempt_no": attempt_no,
+            "recorded": recorded,
+        })),
+        Err(failure) => {
+            let message = String::from(worker::WorkerFailure {
+                class: failure.class,
+                http: failure.http,
+                message: failure.message,
+            });
+            Err(message)
+        },
+    }
+}
+
+fn settle_attempt(state: &Store, attempt_id: &str, outcome: &AttemptOutcome) -> Result<()> {
+    let mut last = String::new();
+    for _ in 0..3 {
+        match state.db.lock() {
+            Ok(db) => match finish_attempt(&db, attempt_id, outcome) {
+                Ok(()) => return Ok(()),
+                Err(error) => last = error,
+            },
+            Err(error) => last = err(error),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(last)
+}
+
+fn file_sha256(path: &std::path::Path) -> Result<String> {
+    let bytes = std::fs::read(path).map_err(err)?;
+    Ok(format!("{:x}", sha2::Sha256::digest(&bytes)))
+}
+
+/// Read-only view of the cloud attempts that still need a decision. Without it
+/// an `unknown` attempt is invisible, which makes the whole state machine a
+/// private record nobody can act on.
+#[tauri::command]
+fn cloud_attempts(state: State<Store>) -> Result<Value> {
+    let db = state.db.lock().map_err(err)?;
+    serde_json::to_value(unsettled_attempts(&db)?).map_err(err)
 }
 #[tauri::command]
 async fn export_text(text: String) -> Result<()> {
@@ -517,6 +680,7 @@ fn main() {
          library::recover(&cfg,error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
+ let mut db = db;
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;
  scope.allow_directory(root.join("assets"),true)?;
@@ -538,15 +702,19 @@ fn main() {
     }
     queue.send(id)?;
  }
- app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message});
- jobs::start_dispatcher(app.handle().clone(), pending);
+ // The desktop is a single instance, so no request of ours can still be in
+ // flight here: every remaining pending row belongs to a process that is gone.
+ if let Err(error) = classroom_storage::converge_stale_attempts(&mut db, 0) {
+     eprintln!("云端请求记录收敛失败：{error}");
+ }
+  app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
  Ok(())
  }).on_window_event(|window,event|{
      if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop{paths,..})=event{
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
 
 
@@ -601,5 +769,55 @@ mod tests {
     #[test]
     fn local_tutoring_does_not_require_a_cloud_route() {
         assert!(check_cloud_route(false, &None).is_ok());
+    }
+
+    fn attempt(id: &str, state: CloudAttemptState) -> CloudAttempt {
+        CloudAttempt {
+            attempt_id: Some(id.into()),
+            attempt_no: 1,
+            retry_of: None,
+            stage: "tutor".into(),
+            provider: Some("OpenAI".into()),
+            model: Some("gpt-4.1-mini".into()),
+            state,
+            error_class: None,
+            error_http: None,
+            sent_at: "2026-01-01 00:00:00".into(),
+            finished_at: None,
+            text_chars: Some(10),
+            images: Some(0),
+            usage: None,
+            request_fingerprint: Some("f".into()),
+        }
+    }
+
+    #[test]
+    fn an_unresolved_earlier_attempt_stops_the_request_before_it_is_sent() {
+        for state in [CloudAttemptState::Pending, CloudAttemptState::Unknown] {
+            match cloud_gate(Some(attempt("earlier", state))) {
+                CloudGate::Unsettled(previous) => {
+                    assert_eq!(previous.attempt_id.as_deref(), Some("earlier"));
+                }
+                CloudGate::Send(_) => panic!("{state:?} must not send a second request"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_settled_earlier_attempt_only_names_what_is_being_retried() {
+        for (state, retry_of) in [
+            (CloudAttemptState::Succeeded, Some("earlier")),
+            (CloudAttemptState::Failed, Some("earlier")),
+            (CloudAttemptState::Abandoned, Some("earlier")),
+        ] {
+            match cloud_gate(Some(attempt("earlier", state))) {
+                CloudGate::Send(previous) => assert_eq!(previous.as_deref(), retry_of),
+                CloudGate::Unsettled(_) => panic!("{state:?} is settled and must send"),
+            }
+        }
+        match cloud_gate(None) {
+            CloudGate::Send(previous) => assert!(previous.is_none()),
+            CloudGate::Unsettled(_) => panic!("a first request has nothing to wait for"),
+        }
     }
 }

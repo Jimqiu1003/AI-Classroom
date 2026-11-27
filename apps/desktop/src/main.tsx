@@ -59,6 +59,30 @@ type Lesson = {
   edits: Record<string, string>;
 };
 type StorageCandidate = { path: string; kind: "existing" | "empty" };
+/** One recorded cloud execution. `unknown` means nobody can prove whether the
+ * provider ran it, so only the user may decide what happens next. */
+type CloudAttempt = {
+  attempt_id: string | null;
+  attempt_no: number;
+  retry_of: string | null;
+  stage: string;
+  provider: string | null;
+  model: string | null;
+  state: "pending" | "succeeded" | "failed" | "unknown" | "abandoned";
+  error_class: string | null;
+  error_http: number | null;
+  sent_at: string;
+  finished_at: string | null;
+  text_chars: number | null;
+  images: number | null;
+};
+const attemptReason: Record<string, string> = {
+  pre_send: "请求未发出",
+  rejected: "服务端明确拒绝",
+  ambiguous: "结果未知（超时或连接中断，可能已计费）",
+  result_unusable: "服务端已完成但结果不可用（已产生费用）",
+  worker_lost: "处理进程中断（可能已计费）",
+};
 type Catalog = {
   storage?: { pending?: string; message?: string; overridden?: boolean };
   courses: string[];
@@ -257,6 +281,8 @@ function App() {
     [question, setQuestion] = useState(""),
     [answer, setAnswer] = useState(""),
     [cloud, setCloud] = useState(cloudLessons);
+  const [unsettled, setUnsettled] = useState<CloudAttempt | null>(null);
+  const [cloudAttempts, setCloudAttempts] = useState<CloudAttempt[]>([]);
   const [copyStatus, setCopyStatus] = useState<{
     lesson: string;
     message: string;
@@ -883,6 +909,14 @@ function App() {
       ]),
     ].join("\n\n");
   }
+  const refreshCloudAttempts = React.useCallback(() => {
+    invoke<CloudAttempt[]>("cloud_attempts")
+      .then(setCloudAttempts)
+      .catch(() => setCloudAttempts([]));
+  }, []);
+  useEffect(() => {
+    if (view === "答疑") refreshCloudAttempts();
+  }, [view, refreshCloudAttempts]);
   const tutorForm = (
     <form
       onSubmit={(e) => {
@@ -895,19 +929,36 @@ function App() {
                 providerLabel(provider) +
                 " / " +
                 model +
-                " 发送当前显示的材料、附图和问题？",
+                " 发送当前显示的材料、附图和问题？\n若结果未知，不会自动重发。",
             )
           )
             return;
-          setAnswer(
-            await invoke("tutor", {
-              context,
-              question,
-              cloud,
-              route: cloud ? { ...route, session: tutorSession.current } : null,
-              attachment: attachment?.ref ?? null,
-            }),
-          );
+          const reply = await invoke<unknown>("tutor", {
+            context,
+            question,
+            cloud,
+            route: cloud ? { ...route, session: tutorSession.current } : null,
+            attachment: attachment?.ref ?? null,
+          });
+          const settled =
+            reply && typeof reply === "object"
+              ? (reply as { status?: string; answer?: unknown; attempt?: CloudAttempt })
+              : null;
+          // An unsettled earlier attempt is not a failure: nothing was sent.
+          if (settled?.status === "unsettled") {
+            setUnsettled(settled.attempt ?? null);
+            setAnswer("");
+          } else {
+            setUnsettled(null);
+            setAnswer(
+              settled?.answer != null
+                ? String(settled.answer)
+                : typeof reply === "string"
+                  ? reply
+                  : "",
+            );
+          }
+          refreshCloudAttempts();
         });
       }}
     >
@@ -952,6 +1003,22 @@ function App() {
       </label>
       <button disabled={busy}>提问</button>
       <div aria-live="polite">
+        {unsettled && (
+          <div className="cloud-unsettled">
+            <h3>上一次云端请求状态未定</h3>
+            <p>
+              这一次没有发送。{unsettled.provider ?? "未知服务"} ·{" "}
+              {unsettled.model ?? "未知模型"} · {unsettled.sent_at} · 发送约{" "}
+              {unsettled.text_chars ?? 0} 字
+              {unsettled.images ? "，含图片" : ""}
+              。{attemptReason[unsettled.error_class ?? ""] ?? "结局无法确认"}
+              。
+            </p>
+            <p>
+              是否重发由你决定：确认服务端没有处理后再重新提问，可能产生第二次费用。
+            </p>
+          </div>
+        )}
         {answer && (
           <>
             <h3>AI 补充讲解</h3>
@@ -959,6 +1026,25 @@ function App() {
           </>
         )}
       </div>
+      {cloudAttempts.length > 0 && (
+        <section className="cloud-attempts">
+          <h3>待处理的云端请求</h3>
+          <ul>
+            {cloudAttempts.map((entry) => (
+              <li key={entry.attempt_id ?? entry.sent_at}>
+                {entry.state === "pending" ? "进行中" : "状态未定"} ·{" "}
+                {entry.provider ?? "未知服务"} · {entry.model ?? "未知模型"} ·{" "}
+                {entry.sent_at} · 发送约 {entry.text_chars ?? 0} 字
+                {entry.images ? "，含图片" : ""}
+                {entry.error_class
+                  ? " · " + (attemptReason[entry.error_class] ?? entry.error_class)
+                  : ""}
+              </li>
+            ))}
+          </ul>
+          <p>这些记录不会自动重发，也不会自动删除。</p>
+        </section>
+      )}
       {answer && (
         <button
           type="button"
@@ -2518,16 +2604,24 @@ function App() {
                 onClick={() =>
                   action(async () => {
                     setApiStatus("");
-                    await invoke("tutor", {
-                      context: "",
-                      question: "Reply OK.",
-                      cloud: true,
-                      route,
-                      attachment: null,
-                    });
-                    setApiStatus(
-                      providerLabel(provider) + " · " + model + " 模型响应成功",
+                    const reply = await invoke<{ status?: string } | null>(
+                      "tutor",
+                      {
+                        context: "",
+                        question: "Reply OK.",
+                        cloud: true,
+                        route,
+                        attachment: null,
+                      },
                     );
+                    setApiStatus(
+                      reply && typeof reply === "object"
+                        ? reply.status === "unsettled"
+                          ? "上一次云端请求状态未定，已跳过测试。请先处理云端请求记录。"
+                          : providerLabel(provider) + " · " + model + " 模型响应成功"
+                        : providerLabel(provider) + " · " + model + " 模型响应成功",
+                    );
+                    refreshCloudAttempts();
                   })
                 }
               >
