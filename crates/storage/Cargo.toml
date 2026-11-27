@@ -1,6 +1,6 @@
 [package]
 name = "classroom-storage"
-version = "0.9.0"
+version = "2.0.0-rc.1"
 edition = "2021"
 
 [dependencies]
