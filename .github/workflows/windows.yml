@@ -37,7 +37,11 @@ jobs:
         run: ./scripts/release/build-windows.ps1
       - name: Test Rust desktop and classroom storage
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --bins --tests
-      - name: Ensure WebView2 runtime
+      # The image's own runtime is the one that works. windows-2022 ships 131.0.2903.86,
+      # which drives CDP; upgrading it to 158 breaks the endpoint exactly as
+      # actions/runner-images#14738 reports for newer runtimes. Report the version and
+      # install only when the image has no runtime at all.
+      - name: Report WebView2 runtime
         run: |
           $keys = @(
             "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
@@ -50,15 +54,16 @@ jobs:
             }
             return $null
           }
-          $runtime = "C:\Program Files (x86)\Microsoft\EdgeWebView\Application"
-          Write-Host "WebView2 directory present: $(Test-Path $runtime)"
-          Write-Host "WebView2 before: $(Get-WebView2Version)"
+          $version = Get-WebView2Version
+          Write-Host "WebView2 runtime: $version"
+          if ($version) { exit 0 }
+          Write-Host "No WebView2 runtime found; installing the bootstrapper"
           $installer = Join-Path $env:RUNNER_TEMP "MicrosoftEdgeWebview2Setup.exe"
           $ProgressPreference = "SilentlyContinue"
           Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $installer -UseBasicParsing
           Start-Process -FilePath $installer -ArgumentList "/silent", "/install" -Wait
           $version = Get-WebView2Version
-          Write-Host "WebView2 after: $version"
+          Write-Host "WebView2 runtime after install: $version"
           if (-not $version) {
             throw "WebView2 runtime registry key missing after install"
           }
