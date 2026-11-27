@@ -195,3 +195,179 @@ fn external_references_are_opt_in_and_refuse_changed_or_missing_originals() {
         .unwrap_err()
         .contains("无法读取"));
 }
+
+#[test]
+fn a_failed_batch_quarantines_the_file_published_before_the_failure() {
+    let fixture = Scratch::new();
+    let root = fixture.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let good = fixture.0.join("good.wav");
+    let empty = fixture.0.join("empty.wav");
+    fs::write(&good, b"first file").unwrap();
+    fs::write(&empty, b"").unwrap();
+    let mut db = database();
+
+    let error = import_files(
+        &root,
+        &mut db,
+        None,
+        "Math".into(),
+        "Class".into(),
+        "2026-11-26".into(),
+        Sources::Copy(vec![good.clone(), empty.clone()]),
+    )
+    .unwrap_err();
+
+    assert!(error.contains("文件为空"), "{error}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM lessons"), 0);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM source_imports"), 0);
+    // The published copy and the incomplete partial are set aside, never deleted,
+    // and neither is left inside the catalogue directory.
+    let recovery = root.join(".source-recovery");
+    assert_eq!(fs::read_dir(&recovery).unwrap().count(), 2);
+    let audio = root.join("assets/audio");
+    if audio.is_dir() {
+        for lesson in fs::read_dir(&audio).unwrap() {
+            let lesson = lesson.unwrap();
+            assert_eq!(
+                fs::read_dir(lesson.path()).unwrap().count(),
+                0,
+                "{} must not keep a published or partial file",
+                lesson.path().display()
+            );
+        }
+    }
+    assert_eq!(fs::read(&good).unwrap(), b"first file");
+    assert_eq!(fs::read(&empty).unwrap(), b"");
+}
+
+#[test]
+fn a_failed_append_keeps_published_assets_and_the_lesson_record() {
+    let fixture = Scratch::new();
+    let root = fixture.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let first = fixture.0.join("first.wav");
+    fs::write(&first, b"published").unwrap();
+    let empty = fixture.0.join("empty.wav");
+    fs::write(&empty, b"").unwrap();
+    let mut db = database();
+
+    let id = import_files(
+        &root,
+        &mut db,
+        None,
+        "Math".into(),
+        "Class".into(),
+        "2026-11-26".into(),
+        Sources::Copy(vec![first]),
+    )
+    .unwrap();
+    let before = load(&db, &id).unwrap();
+    let published = PathBuf::from(before["assets"][0]["path"].as_str().unwrap());
+    let recoveries = || {
+        fs::read_dir(root.join(".source-recovery"))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    let before_count = recoveries();
+
+    assert!(import_files(
+        &root,
+        &mut db,
+        Some(id.clone()),
+        "".into(),
+        "".into(),
+        "".into(),
+        Sources::Copy(vec![empty]),
+    )
+    .is_err());
+
+    assert_eq!(load(&db, &id).unwrap(), before);
+    assert_eq!(fs::read(&published).unwrap(), b"published");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM source_imports"), 0);
+    assert!(
+        recoveries() > before_count,
+        "the incomplete copy must be quarantined, not left in the asset directory"
+    );
+}
+
+#[test]
+fn empty_missing_and_non_file_sources_are_rejected_without_leaving_intents() {
+    let fixture = Scratch::new();
+    let root = fixture.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let empty = fixture.0.join("empty.wav");
+    fs::write(&empty, b"").unwrap();
+    let folder = fixture.0.join("folder.wav");
+    fs::create_dir(&folder).unwrap();
+    let missing = fixture.0.join("missing.wav");
+    let mut db = database();
+
+    for (source, expected) in [
+        (empty.clone(), Some("文件为空")),
+        (missing, None),
+        (folder, None),
+    ] {
+        let result = import_files(
+            &root,
+            &mut db,
+            None,
+            "Math".into(),
+            "Class".into(),
+            "2026-11-26".into(),
+            Sources::Copy(vec![source.clone()]),
+        );
+        let error = result.expect_err(&format!("{} must be refused", source.display()));
+        if let Some(expected) = expected {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM lessons"), 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM source_imports"), 0);
+    }
+    assert_eq!(fs::read(&empty).unwrap(), b"");
+}
+
+#[test]
+fn recovery_leaves_claimed_assets_in_place_and_is_idempotent() {
+    let fixture = Scratch::new();
+    let root = fixture.0.join("library");
+    fs::create_dir(&root).unwrap();
+    let input = fixture.0.join("kept.wav");
+    fs::write(&input, b"committed").unwrap();
+    let mut db = database();
+    let id = import_files(
+        &root,
+        &mut db,
+        None,
+        "Math".into(),
+        "Class".into(),
+        "2026-11-26".into(),
+        Sources::Copy(vec![input]),
+    )
+    .unwrap();
+    let lesson = load(&db, &id).unwrap();
+    let asset = lesson["assets"][0]["id"].as_str().unwrap().to_owned();
+    let published = PathBuf::from(lesson["assets"][0]["path"].as_str().unwrap());
+
+    // A stale intent names an asset the lesson already claims.
+    db.execute(
+        "INSERT INTO source_imports VALUES (?1,?2,?3,'wav')",
+        params![Uuid::new_v4().to_string(), id, asset],
+    )
+    .unwrap();
+
+    recover_source_imports(&root, &db).unwrap();
+    recover_source_imports(&root, &db).unwrap();
+
+    assert!(
+        published.exists(),
+        "a claimed asset must never be quarantined by recovery"
+    );
+    assert_eq!(fs::read(&published).unwrap(), b"committed");
+    assert_eq!(load(&db, &id).unwrap(), lesson);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM source_imports"), 0);
+    let leftovers = fs::read_dir(root.join(".source-recovery"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0);
+}
