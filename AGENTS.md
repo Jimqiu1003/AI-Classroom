@@ -2,7 +2,7 @@
 
 > 本文件是仓库级开发约束。若具体任务、已批准的架构决策或当前代码与本文冲突，先识别冲突并报告，不要自行扩大修改范围。
 >
-> 文档基线：2026-11-24。当前产品基线为 V1.0-rc2；所有“已实现”描述均应在具体任务开始时对照当前分支重新核实。
+> 文档基线：2026-11-27。当前代码基线为 2.0.0-rc.1；所有“已实现”描述均应在具体任务开始时对照当前分支重新核实。
 
 ## 1. 项目目标与 V1 范围
 
@@ -21,7 +21,8 @@ V1 范围：
 
 - 项目总目录：`D:\01_MyProjects\AI Classroom`
 - 代码工作区：`D:\01_MyProjects\AI Classroom\AI Classroom-workspace`
-- 本机课堂数据：`D:\01_MyProjects\AI Classroom\AI Classroom Data`
+- 课堂数据位置：由应用配置解析（`CLASSROOM_DATA` 环境变量优先，其次是 `%APPDATA%\local.jim.aiclassroom\location.json`）。不要假设固定盘符；当前开发机解析到 `C:\Users\Jim\Documents\录音`。
+- 本机模型与 Worker 环境：`D:\01_MyProjects\AI Classroom\AI Classroom Data\models`，独立存放，不随课堂库迁移。
 - 本机安装与验收环境：`D:\01_MyProjects\AI Classroom\AI Classroom Lab`
 
 不要另建 `AIClassroomData` 等重复数据目录。源码不得写死开发机盘符；运行数据路径必须通过配置解析。发布版默认使用 Windows 用户应用数据目录，并允许用户指定存储位置。
@@ -47,14 +48,18 @@ V1 范围：
 - 任何数据库结构调整、任务协议调整、文件布局调整或 Provider 接口调整，都必须先检查现有数据与调用方，并说明迁移/兼容策略。
 
 已知桌面入口（开始工作时仍须重新核实）：
-- `apps/desktop/src/`：React / TypeScript 桌面界面。
-- `apps/desktop/src-tauri/`：Tauri / Rust 桌面入口和命令。
-- `apps/desktop/src-tauri/src/main.rs`：桌面命令注册及主要协调入口。
-- `apps/desktop/src-tauri/src/jobs.rs`：任务队列、阶段进度及恢复相关逻辑。
-- `apps/desktop/src-tauri/src/worker.rs`：Python Worker 启动与结果读取。
-- `crates/storage/`：SQLite 与课堂资料存储。
+- `apps/desktop/src/`：React / TypeScript 界面；`main.tsx` 仍是单文件主界面。
+- `apps/desktop/src-tauri/src/main.rs`：命令注册与状态装配入口。
+- `apps/desktop/src-tauri/src/jobs.rs`：任务队列、阶段推进、检查点复用与失败恢复。
+- `apps/desktop/src-tauri/src/worker.rs` + `ipc.rs`：Python Worker 启动与 JSONL 协议。
+- `apps/desktop/src-tauri/src/library.rs`：课堂库路径解析、切换与回滚。
+- `apps/desktop/src-tauri/src/models.rs` + `model_transfer.rs`：模型清单、下载、校验与激活。
+- `apps/desktop/src-tauri/src/resource.rs`：资源监测、准入与回收。
+- `apps/desktop/src-tauri/src/job_control.rs`：任务终止与 Worker 子进程绑定。
+- `apps/desktop/src-tauri/src/candidate.rs`：候选版本健康检查与启动登记。
+- `crates/storage/src/`：`source`（导入与恢复）、`artifact`（不可变成果）、`schema`（迁移）、`library_backup`（备份恢复）、`queue`（优先级与老化）、`workflow`（阶段图）、`cache`（阶段缓存）、`manual`（人工转录）。
 - `workers/ai/`：Python AI Worker、本地模型和云端适配。
-- `docs/product/验收与模型下载.md`：现有验收/模型说明（若路径已变更，以仓库实际为准）。
+- `docs/product/验收与模型下载.md`：验收/模型说明（若路径已变更，以仓库实际为准）。
 
 未来可以按职责逐步演进，但不预设必须采用某一种 crate 拆分方式。
 
@@ -161,6 +166,7 @@ Git 规则：
 以上层级不可互相替代。合成音频测试通过不能证明 ASR 准确率合格；模拟 Provider 测试通过不能证明真实云端 API 可用。
 
 Windows 发布与更新：
+- **桌面可执行文件必须经 `npm run tauri build`（或 `scripts/release/build-windows.ps1`）生成。** 直接 `cargo build --release` 的产物不含前端资源，运行时会去连 `devUrl` 并显示 `ERR_CONNECTION_REFUSED`，既不能分发也不能用于验收。
 - 保持应用标识 `local.jim.aiclassroom`、产品名称和 Windows 安装范围稳定。
 - 现有安装原位升级，按 Windows 记录的安装位置复用路径。完整安装包通过 NSIS `/UPDATE /P` 进入原位更新。
 - 完整安装包用于首次安装、修复及增量基线不匹配时。
