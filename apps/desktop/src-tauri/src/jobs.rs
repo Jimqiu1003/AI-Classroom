@@ -6,7 +6,7 @@ use classroom_storage::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -122,7 +122,6 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         };
         workflow.check_input(&initial)?;
         let resource = if workflow.profile == "starter" { &state.cpu } else { &state.gpu };
-        let _guard = resource.lock().map_err(err)?;
         let cloud = !initial["llm_route"].is_null();
         if cloud {
             let ids: Vec<_> = initial["assets"]
@@ -144,6 +143,10 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
         while let Some(stage) = workflow.next_ready()?.cloned() {
             control.check()?;
+            // A stage the provider answers is a network wait, so the lane stays
+            // free while it runs. Every other stage takes the lane for its whole
+            // body, which is where the local model actually runs.
+            let _guard = hold_lane(resource, holds_lane(&stage.operation, cloud))?;
             let step = workflow.completed.len() + 1;
             workflow.start(&stage.key)?;
             let asset = stage.asset.as_deref().and_then(|id| {
@@ -209,7 +212,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                     &workflow.profile,
                     json!(std::env::var("CLASSROOM_LLM").unwrap_or_else(|_| "qwen3.5:4b".into())),
                 );
-                if cloud && matches!(stage.operation.as_str(), "notes" | "cleanup" | "vision") {
+                if cloud && runs_on_provider(&stage.operation) {
                     latest["runs"][&stage.key]["llm"] = initial["llm_route"].clone();
                 }
                 latest["artifacts"][&stage.key] = json!(hash);
@@ -242,6 +245,37 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
     })
     .await
     .map_err(err)?
+}
+
+/// Take the processing lane for one stage, or nothing when the stage does not
+/// need it.
+///
+/// The lane is a plain `Mutex`, so a returned guard must live for the whole
+/// stage body: taking and dropping it around parts of a stage would let two
+/// local models run at once.
+fn hold_lane(lane: &Mutex<()>, hold: bool) -> Result<Option<MutexGuard<'_, ()>>> {
+    if hold {
+        Ok(Some(lane.lock().map_err(err)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Stages the cloud route can answer instead of a local model.
+///
+/// These are the same four operations `Workflow::recover` treats as unconfirmed
+/// cloud work, because they are the same set the worker can send upstream.
+fn runs_on_provider(operation: &str) -> bool {
+    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
+}
+
+/// Whether a stage needs the lane before it runs.
+///
+/// A provider-answered stage uploads text or pages and then waits on a network
+/// reply; the machine runs no model, so another job may hold the lane meanwhile.
+/// Everything else keeps exclusive use, exactly as before.
+fn holds_lane(operation: &str, cloud: bool) -> bool {
+    !(cloud && runs_on_provider(operation))
 }
 
 /// One run record: what produced this artifact, and for how long.
@@ -619,6 +653,74 @@ mod tests {
     use super::*;
 
     const AID: &str = "asset-1";
+
+    /// Whether a second job could take the lane right now. Runs on its own
+    /// thread because that is what the other job is: the dispatcher gives every
+    /// lesson its own thread, and the interactive commands run on another.
+    fn another_job_gets_the_lane(lane: &Mutex<()>) -> bool {
+        std::thread::scope(|scope| scope.spawn(|| lane.try_lock().is_ok()).join().unwrap())
+    }
+
+    #[test]
+    fn a_cloud_stage_leaves_the_lane_free_for_another_job() {
+        let lane = Mutex::new(());
+        let _held = hold_lane(&lane, holds_lane("notes", true)).unwrap();
+        assert!(
+            another_job_gets_the_lane(&lane),
+            "a stage waiting on the provider runs no local model and must not hold the lane"
+        );
+    }
+
+    #[test]
+    fn a_local_stage_holds_the_lane_even_with_a_cloud_route_configured() {
+        let lane = Mutex::new(());
+        let _held = hold_lane(&lane, holds_lane("asr", true)).unwrap();
+        assert!(
+            !another_job_gets_the_lane(&lane),
+            "local inference must stay exclusive whenever the cloud route is in use"
+        );
+    }
+
+    #[test]
+    fn only_provider_answered_stages_release_the_lane() {
+        // Every operation `Workflow::for_lesson` can build, with whether the lane
+        // is held while a cloud route answers that stage.
+        let cloud_lane = [
+            ("asr", true),
+            ("speakers", true),
+            ("verify", true),
+            ("cleanup", false),
+            ("notes", false),
+            ("vision", false),
+            ("summary", false),
+        ];
+        for (operation, held) in cloud_lane {
+            assert_eq!(
+                holds_lane(operation, true),
+                held,
+                "cloud route, stage {operation}"
+            );
+            assert!(
+                holds_lane(operation, false),
+                "a local route always holds the lane, stage {operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lane_released_for_a_cloud_stage_is_taken_again_by_the_next_local_stage() {
+        let lane = Mutex::new(());
+        for operation in ["cleanup", "notes", "summary"] {
+            let guard = hold_lane(&lane, holds_lane(operation, true)).unwrap();
+            assert!(another_job_gets_the_lane(&lane), "stage {operation}");
+            drop(guard);
+        }
+        let _held = hold_lane(&lane, holds_lane("asr", true)).unwrap();
+        assert!(
+            !another_job_gets_the_lane(&lane),
+            "the lane must come back before a local model runs"
+        );
+    }
 
     #[test]
     fn a_run_record_names_the_worker_build_that_produced_it() {
