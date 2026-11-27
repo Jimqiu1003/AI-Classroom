@@ -413,6 +413,19 @@ try {
     return !current.queued && current.status.includes("Legacy worker");
   }, "Legacy worker failure did not reach the persisted status");
   assert.equal(await invoke("processing_audio"), null);
+  await invoke("enqueue", { id: lesson.id });
+  await until(async () => {
+    const current = (await invoke("catalog")).lessons[0];
+    return current.queued && current.status.startsWith("处理中");
+  }, "Worker did not start before termination");
+  await invoke("stop_job", { id: lesson.id });
+  await until(async () => {
+    const current = (await invoke("catalog")).lessons[0];
+    return !current.queued && current.status.includes("已终止") && !current.active_step;
+  }, "Terminated job did not release its queue entry");
+  assert.equal((await invoke("catalog")).lessons[0].edits["speaker-test"], "老师");
+  assert.deepEqual(await fs.readFile(lesson.assets[0].path), wav);
+  assert.equal(await invoke("processing_audio"), null);
   // Resume from synthetic acoustic checkpoints; the actual Python worker calls the loopback fixture.
   fixtureSource = lesson.assets[0].id;
   execFileSync("python", [
@@ -598,6 +611,23 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     () => evaluate("document.body.innerText.includes('外观与阅读')"),
     "Settings not visible",
   );
+  await click("模型和资源中心");
+  await until(
+    () => evaluate("document.body.innerText.includes('系统可用内存')"),
+    "Windows resource data did not reach the Model Center",
+  );
+  await click("一键优化");
+  await until(
+    () => evaluate("[...document.querySelectorAll('[role=status]')].some(node => /可重建缓存|有任务等候/.test(node.textContent))"),
+    "Resource optimization did not report its outcome",
+  );
+  assert.equal(await evaluate("document.activeElement.textContent.trim()"), "一键优化");
+  await click("优化记录");
+  await until(
+    () => evaluate("document.body.innerText.includes('清理可重建缓存') || document.body.innerText.includes('等任务完成后再清理')"),
+    "Resource history did not show the saved action",
+  );
+  await click("模型和资源中心");
   await evaluate(
     `(() => { const select=[...document.querySelectorAll("label")].find(x=>x.textContent.startsWith("外观")).querySelector("select");select.value="dark";select.dispatchEvent(new Event("change",{bubbles:true})); })()`,
   );

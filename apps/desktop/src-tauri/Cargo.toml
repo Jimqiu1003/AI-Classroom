@@ -1,6 +1,6 @@
 [package]
 name = "classroom-companion"
-version = "1.0.0-rc.2"
+version = "2.0.0-rc.1"
 edition = "2021"
 
 [build-dependencies]
@@ -14,3 +14,7 @@ rfd = "0.15"
 classroom-storage = { path = "../../../crates/storage" }
 tauri-plugin-single-instance = "2"
 uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+sha2 = "0.10"
+url = "2"
+serde = { version = "1", features = ["derive"] }

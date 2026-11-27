@@ -1,5 +1,12 @@
 [project]
 name = "classroom-ai-worker"
-version = "1.0.0-rc.2"
+version = "1.1.0"
 requires-python = ">=3.11,<3.14"
-dependencies = ["qwen-asr", "faster-whisper==1.2.1", "av<19", "pyannote.audio>=4,<5", "PyMuPDF", "Pillow", "pillow-heif", "keyring"]
+dependencies = []
+
+[project.optional-dependencies]
+starter = ["faster-whisper==1.2.1", "av<19"]
+full = [
+    "qwen-asr", "faster-whisper==1.2.1", "av<19", "pyannote.audio>=4,<5",
+    "numpy", "imageio-ffmpeg", "PyMuPDF", "Pillow", "pillow-heif", "keyring",
+]

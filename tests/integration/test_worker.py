@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 worker_path = Path(__file__).resolve().parents[2] / "workers/ai/worker.py"
@@ -14,6 +14,95 @@ spec.loader.exec_module(worker)
 
 
 class WorkerContract(unittest.TestCase):
+
+    def test_starter_cpu_profile_uses_local_english_model_without_gpu(self):
+        from types import SimpleNamespace
+        word = SimpleNamespace(start=0.1, end=0.4, word="hello")
+        segment = SimpleNamespace(start=0.1, end=0.4, text="hello", words=[word])
+        model = Mock()
+        model.transcribe.return_value = (iter([segment]), None)
+        factory = Mock(return_value=model)
+        with patch.dict(os.environ, {"CLASSROOM_ASR": "starter"}), \
+                patch.dict("sys.modules", {"faster_whisper": SimpleNamespace(WhisperModel=factory)}), \
+                patch.object(worker, "local_model", return_value="local-small-en") as local:
+            result = worker.transcribe(Path("sample.wav"), Path("library"))
+        local.assert_called_once_with(Path("library"), "faster-whisper-small.en")
+        factory.assert_called_once_with(
+            "local-small-en", device="cpu", compute_type="int8", local_files_only=True
+        )
+        model.transcribe.assert_called_once_with("sample.wav", language="en", word_timestamps=True)
+        self.assertEqual(result[0]["words"], [[0.1, 0.4, "hello"]])
+
+    def test_versioned_jsonl_worker_correlates_results_and_keeps_session_after_error(self):
+        import contextlib
+        import io
+
+        requests = [
+            {"type": "hello", "version": 1},
+            {"type": "request", "version": 1, "id": "first", "request": {"stage": "test"}},
+            {"type": "request", "version": 1, "id": "second", "request": {"stage": "test"}},
+        ]
+        data = io.BytesIO("".join(json.dumps(frame) + "\n" for frame in requests).encode())
+        replies = io.StringIO()
+        with contextlib.redirect_stdout(replies), patch.object(worker, "run", side_effect=[ValueError("failed"), {"ok": True}]):
+            worker.serve_jsonl(data)
+        hello, error, result = [json.loads(line) for line in replies.getvalue().splitlines()]
+        self.assertEqual(hello, {"type": "hello", "version": 1})
+        self.assertEqual(error["id"], "first")
+        self.assertEqual(error["type"], "error")
+        self.assertEqual(result, {"id": "second", "version": 1, "type": "result", "data": {"ok": True}})
+
+    def test_jsonl_rejects_unsupported_handshake_and_unterminated_frame(self):
+        import io
+        with self.assertRaisesRegex(ValueError, "handshake"):
+            worker.serve_jsonl(io.BytesIO(b'{"type":"hello","version":2}\n'))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            worker.serve_jsonl(io.BytesIO(b'{"type":"hello","version":1}'))
+
+    def test_qwen_reuses_verified_chunk_after_worker_interruption(self):
+        from types import SimpleNamespace
+
+        def window(sample, begin):
+            return SimpleNamespace(tobytes=lambda: sample), begin, begin, begin + 60
+
+        first = SimpleNamespace(text="first", time_stamps=[
+            SimpleNamespace(start_time=0.2, end_time=0.4, text="first")])
+        second = SimpleNamespace(text="second", time_stamps=[
+            SimpleNamespace(start_time=0.2, end_time=0.5, text="second")])
+        models = SimpleNamespace(Qwen3ASRModel=Mock())
+        model = models.Qwen3ASRModel.from_pretrained.return_value
+        windows = [window(b"first window", 0), window(b"second window", 60)]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            models_path = path / "models"
+            models_path.mkdir()
+            with patch.dict(os.environ, {"CLASSROOM_ASR":"qwen"}), \
+                    patch.dict("sys.modules", {"qwen_asr":models, "torch":SimpleNamespace(float16="float16")}), \
+                    patch.object(worker, "local_model", return_value=str(models_path)), \
+                    patch.object(worker, "audio_windows", return_value=windows):
+                model.transcribe.side_effect = [[first], RuntimeError("worker stopped")]
+                with self.assertRaisesRegex(RuntimeError, "worker stopped"):
+                    worker.transcribe(Path("sample.wav"), path, path)
+                self.assertEqual(len(list(path.glob("*.json"))), 1)
+
+                model.transcribe.reset_mock()
+                model.transcribe.side_effect = [[second]]
+                rows = worker.transcribe(Path("sample.wav"), path, path)
+                self.assertEqual(model.transcribe.call_count, 1)
+                self.assertEqual([row["text"] for row in rows], ["first", "second"])
+                self.assertGreater(rows[1]["start"], 60)
+
+    def test_chunk_seal_rejects_tampering(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            payload = {"text":"original", "words":[[0.1,0.5,"original"]]}
+            worker.write_chunk(path, "entry", payload)
+            self.assertEqual(worker.read_chunk(path, "entry"), payload)
+            data = json.loads((path/"entry.json").read_text())
+            data["payload"]["words"][0][2] = "changed"
+            (path/"entry.json").write_text(json.dumps(data))
+            self.assertIsNone(worker.read_chunk(path, "entry"))
+
     def test_long_recording_keeps_last_sample_and_bounds_chunk_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"synthetic.wav"

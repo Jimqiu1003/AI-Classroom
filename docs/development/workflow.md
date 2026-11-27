@@ -110,3 +110,23 @@ uv run pytest
 - 增量包必须匹配已知基线；不匹配时使用完整包。
 - 发布前确认没有把真实课堂数据、密钥、模型权重或本机日志打进安装包。
 - 保留上一稳定版本安装包和数据库备份恢复方案。
+
+### 统一 Windows 安装与升级包
+
+使用 `./scripts/release/build-windows.ps1` 生成对用户交付的单个 x64 EXE。构建脚本复用 Tauri 生成的完整包模板，分发文件默认在 `apps/desktop/src-tauri/target/release/distribution`。脚本也可接受 `-Output` 指定新文件路径。
+
+安装器读取 Windows 中同一产品的安装登记。有旧程序时复用原路径进入原位升级，程序在运行时提示先处理完任务并关闭。没有旧程序时进入正常安装流程。正式包继续使用 `local.jim.aiclassroom`，启动沿用现有课堂库配置，并在数据库迁移前生成独立快照。日常交付使用一个完整包。历史增量脚本保留供已知基线的内部验证。
+
+### Windows 程序槽验证
+
+NSIS 安装目录的 `updater` 包含离线候选验证、暂存和启动脚本。更新根目录保存程序槽和启动记录，课堂库使用单独的目录。暂存需要可信公钥、签名清单和 SQLite 独立快照。候选只有在重新核对文件并完成嵌入式运行时与迁移自检后，才取得可激活凭据。
+
+首次登记使用 `launch-classroom.ps1 -Action Initialize` 关联已通过验证的槽和现有课堂库。接管旧程序时填入 `-LegacyExecutable`。后续用 `-Action Activate`、`-Action Launch` 或 `-Action Rollback`。切换要求前一个程序已经退出、无排队课堂任务，且签名清单的数据兼容标识 `data_contract` 与 SQLite schema 一致。启动器在受管桌面窗口运行期间保有更新锁。兼容回滚重新使用当前课堂库，升级后生成的记录和素材可继续读取。跨数据契约或 schema 的迁移采用独立验收和前向修复。
+
+本机可用同一套 Windows 程序文件执行合成数据流程：
+
+```powershell
+./tests/integration/update-slots.ps1 -BuildDirectory ./apps/desktop/src-tauri/target/debug
+```
+
+测试用临时私钥和合成库覆盖激活、窗口启动、更新锁、损坏后的兼容回滚以及人工记录与素材保留。安装尚未登记程序槽时，NSIS 快捷方式打开内置程序。要用同一个快捷方式启动受管程序，将安装目录的 `updater` 用作更新根，把获授权的公钥放到 `updater/trusted-public.xml`，登记时将 `-LegacyExecutable` 指向安装程序入口。正式发行仍需配置正式信任根并验证 RC1/RC2 的接管。

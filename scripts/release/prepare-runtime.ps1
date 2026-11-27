@@ -1,13 +1,30 @@
+[CmdletBinding()]
+param(
+    [string]$Archive = $env:CLASSROOM_PYTHON_ARCHIVE,
+    [switch]$Offline
+)
+
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $runtime = Join-Path $repo 'apps/desktop/src-tauri/runtime'
-if ((Test-Path "$runtime/python.exe") -and (Test-Path "$runtime/python312.zip")) { return }
+$required = @('python.exe', 'python312.dll', 'python312.zip', 'python312._pth')
+if (@($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $runtime $_) -PathType Leaf) }).Count -eq 0) {
+    return
+}
+if (!$Archive -and ($Offline -or $env:CARGO_NET_OFFLINE -eq 'true')) {
+    throw 'Provide a local CPython archive with -Archive or CLASSROOM_PYTHON_ARCHIVE for an offline build.'
+}
 $url = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip'
-$archive = Join-Path ([IO.Path]::GetTempPath()) ("classroom-python-{0}.zip" -f [guid]::NewGuid())
+$downloaded = !$Archive
+if ($Archive) {
+    $archivePath = (Resolve-Path -LiteralPath $Archive).Path
+} else {
+    $archivePath = Join-Path ([IO.Path]::GetTempPath()) ("classroom-python-{0}.zip" -f [guid]::NewGuid())
+}
 try {
-    Invoke-WebRequest -UseBasicParsing $url -OutFile $archive
+    if ($downloaded) { Invoke-WebRequest -UseBasicParsing $url -OutFile $archivePath }
     $hasher = [Security.Cryptography.SHA256]::Create()
-    $stream = [IO.File]::OpenRead($archive)
+    $stream = [IO.File]::OpenRead($archivePath)
     try {
         $digest = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '')
     } finally {
@@ -16,7 +33,7 @@ try {
     }
     if ($digest -ne '4ACBED6DD1C744B0376E3B1CF57CE906F9DC9E95E68824584C8099A63025A3C3') { throw 'Python runtime hash mismatch' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $package = [IO.Compression.ZipFile]::OpenRead($archive)
+    $package = [IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
         [IO.Directory]::CreateDirectory($runtime) | Out-Null
         foreach ($entry in $package.Entries) {
@@ -27,5 +44,5 @@ try {
         $package.Dispose()
     }
 } finally {
-    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
+    if ($downloaded -and (Test-Path -LiteralPath $archivePath)) { Remove-Item -LiteralPath $archivePath }
 }

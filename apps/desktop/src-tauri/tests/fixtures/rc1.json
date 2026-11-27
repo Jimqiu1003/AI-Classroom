@@ -1,0 +1,56 @@
+{
+  "id": "417f8636-79bc-449d-bdea-19a9f0000001",
+  "course": "Synthetic Mathematics",
+  "title": "Synthetic classroom",
+  "date": "2026-11-24",
+  "assets": [
+    {
+      "id": "71eca71a-0dee-4be6-8b1a-89b600000001",
+      "name": "synthetic-source.wav",
+      "kind": "audio",
+      "size": 33,
+      "sha256": "6f226ebd049ac2857223d5b7c32b98b1ee429985dc9db50e4a770702f173280b"
+    }
+  ],
+  "results": {
+    "71eca71a-0dee-4be6-8b1a-89b600000001/asr": [
+      {
+        "start": 0,
+        "end": 2,
+        "text": "Read chapter two."
+      }
+    ],
+    "71eca71a-0dee-4be6-8b1a-89b600000001/notes": [
+      {
+        "kind": "task",
+        "text": "Read chapter 2.",
+        "source": 0
+      }
+    ]
+  },
+  "edits": {
+    "71eca71a-0dee-4be6-8b1a-89b600000001/row/0": "Read chapter 2.",
+    "71eca71a-0dee-4be6-8b1a-89b600000001/note/[\"task\",0,\"Read chapter 2.\"]/status": "已确认"
+  },
+  "history": [
+    {
+      "key": "71eca71a-0dee-4be6-8b1a-89b600000001/row/0",
+      "old": null,
+      "new": "Read chapter 2."
+    },
+    {
+      "key": "71eca71a-0dee-4be6-8b1a-89b600000001/note/[\"task\",0,\"Read chapter 2.\"]/status",
+      "old": null,
+      "new": "已确认"
+    }
+  ],
+  "status": "完成",
+  "summary": [
+    {
+      "text": "Review chapter 2. 复习第二章。",
+      "sources": [
+        "71eca71a-0dee-4be6-8b1a-89b600000001/0"
+      ]
+    }
+  ]
+}
