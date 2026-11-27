@@ -16,7 +16,10 @@ const exe =
       import.meta.url,
     ),
   );
-const dir = await fs.mkdtemp(path.join(os.tmpdir(), "classroom-smoke-"));
+const dir = await fs.mkdtemp(
+  // CI points this at runner.temp so the upload step and the run agree on a path.
+  path.join(process.env.CLASSROOM_E2E_DIR || os.tmpdir(), "classroom-smoke-"),
+);
 const wav = Buffer.alloc(44 + 32000);
 wav.write("RIFF");
 wav.writeUInt32LE(wav.length - 8, 4);
