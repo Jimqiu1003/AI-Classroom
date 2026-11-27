@@ -385,7 +385,9 @@ try {
     const meter = await invoke("processing_audio");
     if (meter) seen.push(meter.covered);
     return meter?.covered === 50;
-  }, "ASR progress not observed");
+    // The synthetic worker needs 4.1s of progress events after a cold Python
+    // start; eight seconds is not enough on a hosted runner.
+  }, "ASR progress not observed", 30000);
   assert.ok(
     seen.includes(20) &&
       seen.every((v, i) => [20, 50].includes(v) && (!i || v >= seen[i - 1])),
@@ -410,7 +412,7 @@ try {
       current.active_step?.endsWith("/asr") &&
       current.status.startsWith("处理中")
     );
-  }, "Legacy worker did not enter ASR");
+  }, "Legacy worker did not enter ASR", 30000);
   assert.equal(await invoke("processing_audio"), null);
   await until(async () => {
     const current = (await invoke("catalog")).lessons[0];
