@@ -9,7 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
+
+/// How long the worker may stay silent mid-request before it is treated as gone.
+/// The worker sends a heartbeat every five seconds while a stage runs, so this is
+/// four missed beats: long enough that a slow model load is not mistaken for a
+/// crash, short enough that a hung worker is noticed while the user is still
+/// watching.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
 /// A worker older than the versioned hello reports nothing about itself. An
@@ -137,11 +144,26 @@ impl Session {
     ) -> std::result::Result<Value, FrameFailure> {
         self.write(&json!({"type":"request", "version": VERSION, "id":id, "request":data}))
             .map_err(FrameFailure::pre_send)?;
-        let response = self
-            .frames
-            .recv()
-            .map_err(|_| FrameFailure::worker_lost("Worker closed before responding"))?;
-        parse_response(response.map_err(FrameFailure::result_unusable)?, id)
+        // A stage can legitimately run for minutes, so there is no fixed reply
+        // deadline: the worker proves it is alive instead. Silence past the beat
+        // budget means it stopped, and its answer cannot be recovered from here.
+        loop {
+            match self.frames.recv_timeout(HEARTBEAT_TIMEOUT) {
+                Ok(Ok(frame)) if frame["type"] == "heartbeat" => continue,
+                Ok(Ok(frame)) => {
+                    return parse_response(frame, id);
+                }
+                Ok(Err(error)) => return Err(FrameFailure::result_unusable(error.to_string())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(FrameFailure::worker_lost(
+                        "Worker went silent while working, so its answer is unknown",
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(FrameFailure::worker_lost("Worker closed before responding"));
+                }
+            }
+        }
     }
 
     fn write(&mut self, value: &Value) -> Result<()> {
@@ -237,14 +259,15 @@ mod tests {
 
     #[test]
     fn requires_correlated_versioned_responses_and_accepts_null() {
-        let frame = json!({"type":"result","version":1,"id":"a","data":null});
+        let frame = json!({"type":"result","version": VERSION,"id":"a","data":null});
         assert!(parse_response(frame.clone(), "b").is_err());
         assert_eq!(parse_response(frame, "a").unwrap(), Value::Null);
         assert!(
-            parse_response(json!({"type":"result","version":2,"id":"a","data":1}), "a").is_err()
+            parse_response(json!({"type":"result","version": VERSION - 1,"id":"a","data":1}), "a")
+                .is_err()
         );
         let failure =
-            parse_response(json!({"type":"error","version":1,"id":"a","message":"failed"}), "a")
+            parse_response(json!({"type":"error","version": VERSION,"id":"a","message":"failed"}), "a")
                 .unwrap_err();
         assert_eq!(failure.message, "failed");
         // A worker that reports no phase cannot prove anything either way.
@@ -276,7 +299,7 @@ mod tests {
     #[test]
     fn a_timeout_on_a_status_line_and_a_dead_worker_both_stay_unresolved() {
         let timed_out = parse_response(
-            json!({"type":"error","version":1,"id":"a","message":"请求超时","phase":"ambiguous"}),
+            json!({"type":"error","version": VERSION,"id":"a","message":"请求超时","phase":"ambiguous"}),
             "a",
         )
         .unwrap_err();
@@ -288,7 +311,7 @@ mod tests {
         );
 
         let refused = parse_response(
-            json!({"type":"error","version":1,"id":"a","message":"no key","phase":"pre_send"}),
+            json!({"type":"error","version": VERSION,"id":"a","message":"no key","phase":"pre_send"}),
             "a",
         )
         .unwrap_err();
@@ -299,9 +322,9 @@ mod tests {
     #[test]
     fn an_answered_but_unusable_result_is_not_treated_as_unsent() {
         for response in [
-            json!({"type":"result","version":1,"id":"a"}),
-            json!({"type":"result","version":2,"id":"a","data":1}),
-            json!({"type":"greeting","version":1,"id":"a"}),
+            json!({"type":"result","version": VERSION,"id":"a"}),
+            json!({"type":"result","version": VERSION - 1,"id":"a","data":1}),
+            json!({"type":"greeting","version": VERSION,"id":"a"}),
         ] {
             let failure = parse_response(response, "a").unwrap_err();
             assert_eq!(failure.class, CloudErrorClass::ResultUnusable);
@@ -321,33 +344,33 @@ mod tests {
     #[test]
     fn a_worker_that_reports_a_version_hands_that_version_to_the_desktop() {
         let response =
-            json!({"type":"hello","version":1,"worker_version":"2.0.0rc1","note_schema":2});
+            json!({"type":"hello","version": VERSION,"worker_version":"2.0.0rc1","note_schema":2});
         assert_eq!(negotiated_version(&response).unwrap(), "2.0.0rc1");
     }
 
     #[test]
     fn a_worker_without_a_version_still_negotiates_and_reports_unknown() {
         // A worker that predates the version report speaks only the old hello.
-        let legacy = json!({"type":"hello","version":1});
+        let legacy = json!({"type":"hello","version": VERSION});
         assert_eq!(negotiated_version(&legacy).unwrap(), UNKNOWN_WORKER_VERSION);
 
         // Unknown shapes of the optional field must never fail the handshake.
         for version in [json!(""), json!("   "), json!(7), json!(null)] {
-            let response = json!({"type":"hello","version":1,"worker_version":version});
+            let response = json!({"type":"hello","version": VERSION,"worker_version":version});
             assert_eq!(
                 negotiated_version(&response).unwrap(),
                 UNKNOWN_WORKER_VERSION
             );
         }
         // A future worker may add fields this desktop does not know yet.
-        let extended = json!({"type":"hello","version":1,"note_schema":9,"capabilities":["x"]});
+        let extended = json!({"type":"hello","version": VERSION,"note_schema":9,"capabilities":["x"]});
         assert_eq!(
             negotiated_version(&extended).unwrap(),
             UNKNOWN_WORKER_VERSION
         );
 
-        assert!(negotiated_version(&json!({"type":"hello","version":2})).is_err());
-        assert!(negotiated_version(&json!({"type":"result","version":1})).is_err());
+        assert!(negotiated_version(&json!({"type":"hello","version": VERSION - 1})).is_err());
+        assert!(negotiated_version(&json!({"type":"result","version": VERSION})).is_err());
     }
 
     /// The real bundled worker, started the way the desktop starts it.
@@ -400,6 +423,35 @@ mod tests {
         assert!(diagnostics["models"].is_array());
     }
 
+    /// A stage can run for minutes, so the worker proves it is alive instead of
+    /// the desktop guessing with a fixed deadline. Heartbeats must not be mistaken
+    /// for the answer.
+    #[test]
+    fn heartbeats_keep_a_request_open_until_its_answer_arrives() {
+        use std::{path::Path, process::Stdio};
+
+        let script = "import json,sys,time\n\
+             print(json.dumps({'type':'hello','version':2,'worker_version':'beat'}),flush=True)\n\
+             sys.stdin.readline()\n\
+             for _ in range(2):\n\
+             \x20   print(json.dumps({'type':'heartbeat','version':2,'id':'a'}),flush=True)\n\
+             \x20   time.sleep(0.05)\n\
+             print(json.dumps({'type':'result','version':2,'id':'a','data':{'ok':True}}),flush=True)\n";
+        let desktop = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut command = Command::new(desktop.join("runtime/python.exe"));
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut worker = Session::spawn(&mut command).unwrap();
+        worker.negotiate().unwrap();
+
+        let answer = worker.request("a", &json!({})).unwrap();
+        assert_eq!(answer["ok"], true);
+    }
+
     /// A worker that dies after taking a request may already have reached the
     /// provider, so the outcome cannot be read as a failure to repeat.
     #[test]
@@ -407,7 +459,7 @@ mod tests {
         use std::{path::Path, process::Stdio};
 
         let script = "import json,os,sys\n\
-             print(json.dumps({'type':'hello','version':1,'worker_version':'synthetic'}),flush=True)\n\
+             print(json.dumps({'type':'hello','version':2,'worker_version':'synthetic'}),flush=True)\n\
              sys.stdin.readline()\n\
              os._exit(1)\n";
         let desktop = Path::new(env!("CARGO_MANIFEST_DIR"));

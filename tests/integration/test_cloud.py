@@ -115,10 +115,10 @@ class CloudFailureClassification(unittest.TestCase):
 
     def test_the_framing_survives_the_jsonl_boundary(self):
         requests = "".join(json.dumps(frame) + "\n" for frame in [
-            {"type": "hello", "version": 1},
-            {"type": "request", "version": 1, "id": "cloud",
+            {"type": "hello", "version": worker.IPC_VERSION},
+            {"type": "request", "version": worker.IPC_VERSION, "id": "cloud",
              "request": {"stage": "tutor", "cloud": True, "context": "材料", "question": "为什么"}},
-            {"type": "request", "version": 1, "id": "local", "request": {"stage": "test"}},
+            {"type": "request", "version": worker.IPC_VERSION, "id": "local", "request": {"stage": "test"}},
         ])
         replies = io.StringIO()
         with patch.object(
