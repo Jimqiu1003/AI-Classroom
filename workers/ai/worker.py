@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import sys
 import tempfile
 import urllib.request
@@ -606,10 +607,16 @@ def watch_desktop():
 
 # Kept in step with the version in workers/ai/pyproject.toml: a run record names
 # the worker build that produced an artifact, so both must move together.
-WORKER_VERSION = "2.0.0rc1"
+WORKER_VERSION = "2.0.0rc2"
 
-IPC_VERSION = 1
+IPC_VERSION = 2
 MAX_IPC_FRAME = 32 * 1024 * 1024
+# The desktop treats a silent worker as lost. A stage that loads a model or waits
+# on a provider can outlast any fixed reply timeout, so the worker says it is
+# still alive instead of the desktop guessing.
+HEARTBEAT_SECONDS = 5
+
+_write_lock = threading.Lock()
 
 
 def read_frame(stream):
@@ -624,11 +631,35 @@ def read_frame(stream):
     return frame
 
 
-def write_frame(frame):
+def write_frame(frame, stream=None):
     line = json.dumps(frame, ensure_ascii=True, allow_nan=False)
     if len(line) + 1 > MAX_IPC_FRAME:
         raise ValueError("IPC response exceeds its limit")
-    print(line, flush=True)
+    # Whole frames only: the heartbeat thread writes the same stream while a
+    # request runs. The caller may pin the stream, which is what keeps the
+    # heartbeat on stdout even after run() redirects stdout to stderr.
+    with _write_lock:
+        out = stream if stream is not None else sys.stdout
+        out.write(line + "\n")
+        out.flush()
+
+
+def start_heartbeat(request_id):
+    """Report liveness until the returned event is set."""
+    stop = threading.Event()
+    # Captured now: inside run() stdout points at stderr so that print() from
+    # model code cannot corrupt the frame stream.
+    out = sys.stdout
+
+    def beat():
+        while not stop.wait(HEARTBEAT_SECONDS):
+            try:
+                write_frame({"type": "heartbeat", "version": IPC_VERSION, "id": request_id}, out)
+            except Exception:
+                return
+
+    threading.Thread(target=beat, daemon=True).start()
+    return stop
 
 
 def serve_jsonl(stream):
@@ -655,6 +686,7 @@ def serve_jsonl(stream):
             raise ValueError("Invalid worker request envelope")
         reply = {"version": IPC_VERSION, "id": request_id}
         token = ipc_request_id.set(request_id)
+        stop_heartbeat = start_heartbeat(request_id)
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 result = run(request)
@@ -672,6 +704,7 @@ def serve_jsonl(stream):
                 frame["http"] = http
             write_frame(frame)
         finally:
+            stop_heartbeat.set()
             ipc_request_id.reset(token)
 
 if __name__ == "__main__":

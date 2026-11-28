@@ -350,8 +350,7 @@ fn begin_stage<'a>(
 ) -> Result<StageWork<'a>> {
     match checkpoint {
         Some(artifact) => Ok(StageWork::Reused(artifact)),
-        None if holds => Ok(StageWork::Running(Some(lane.lock().map_err(err)?))),
-        None => Ok(StageWork::Running(None)),
+        None => Ok(StageWork::Running(hold_lane(lane, holds)?)),
     }
 }
 

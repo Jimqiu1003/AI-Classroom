@@ -38,28 +38,31 @@ class WorkerContract(unittest.TestCase):
         import io
 
         requests = [
-            {"type": "hello", "version": 1},
-            {"type": "request", "version": 1, "id": "first", "request": {"stage": "test"}},
-            {"type": "request", "version": 1, "id": "second", "request": {"stage": "test"}},
+            {"type": "hello", "version": worker.IPC_VERSION},
+            {"type": "request", "version": worker.IPC_VERSION, "id": "first", "request": {"stage": "test"}},
+            {"type": "request", "version": worker.IPC_VERSION, "id": "second", "request": {"stage": "test"}},
         ]
         data = io.BytesIO("".join(json.dumps(frame) + "\n" for frame in requests).encode())
         replies = io.StringIO()
         with contextlib.redirect_stdout(replies), patch.object(worker, "run", side_effect=[ValueError("failed"), {"ok": True}]):
             worker.serve_jsonl(data)
         hello, error, result = [json.loads(line) for line in replies.getvalue().splitlines()]
-        self.assertEqual(hello, {"type": "hello", "version": 1,
+        self.assertEqual(hello, {"type": "hello", "version": worker.IPC_VERSION,
                                  "worker_version": worker.WORKER_VERSION,
                                  "note_schema": worker.STUDY_NOTE_VERSION})
         self.assertEqual(error["id"], "first")
         self.assertEqual(error["type"], "error")
-        self.assertEqual(result, {"id": "second", "version": 1, "type": "result", "data": {"ok": True}})
+        self.assertEqual(result, {"id": "second", "version": worker.IPC_VERSION, "type": "result", "data": {"ok": True}})
 
     def test_jsonl_rejects_unsupported_handshake_and_unterminated_frame(self):
         import io
+        # A version this worker does not speak is refused before any request.
         with self.assertRaisesRegex(ValueError, "handshake"):
-            worker.serve_jsonl(io.BytesIO(b'{"type":"hello","version":2}\n'))
+            worker.serve_jsonl(io.BytesIO(b'{"type":"hello","version":1}\n'))
+        # A frame that never gets its newline cannot be read whole.
         with self.assertRaisesRegex(ValueError, "incomplete"):
-            worker.serve_jsonl(io.BytesIO(b'{"type":"hello","version":1}'))
+            frame = ('{"type":"hello","version":%d}' % worker.IPC_VERSION).encode()
+            worker.serve_jsonl(io.BytesIO(frame))
 
     def test_qwen_reuses_verified_chunk_after_worker_interruption(self):
         from types import SimpleNamespace
