@@ -3,6 +3,8 @@ import base64
 import ctypes
 from ctypes import wintypes as wt
 import json
+import socket
+import ssl
 import uuid
 import urllib.error
 import urllib.request
@@ -13,6 +15,34 @@ ENDPOINTS = {
     "OpenCode Go": "https://opencode.ai/inference/go/openai/v1",
     "OpenAI": "https://api.openai.com/v1/responses",
 }
+
+# Phases describe where a request stopped, which is what decides whether the
+# desktop may ever resend it:
+#   pre_send          provably never left this machine      -> safe to resend
+#   response          a full status line came back           -> the code decides
+#   response_partial  status line read, body did not arrive  -> billing unknown
+#   response_complete the provider finished and answered     -> already paid for
+#   ambiguous         no proof either way                    -> billing unknown
+PRE_SEND = "pre_send"
+RESPONSE = "response"
+RESPONSE_PARTIAL = "response_partial"
+RESPONSE_COMPLETE = "response_complete"
+AMBIGUOUS = "ambiguous"
+
+
+class CloudFailure(RuntimeError):
+    """A cloud request failure that keeps the phase it happened in.
+
+    The phase is the only honest answer to "may this be resent". Collapsing every
+    failure into one message loses it, which is why the desktop reads this field
+    instead of the text.
+    """
+
+    def __init__(self, message, phase, http=None):
+        super().__init__(message)
+        self.phase = phase
+        self.http = http
+        self.retryable = phase == PRE_SEND
 
 
 class Credential(ctypes.Structure):
@@ -59,6 +89,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Failures raised before any HTTP byte is written. urllib merges a slow connect
+# with a slow status line, so a timeout is deliberately absent: it goes to
+# ambiguous, where the cost of being wrong is one extra user confirmation rather
+# than a second bill.
+NEVER_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLError, ssl.CertificateError)
+
+
+def _never_sent(reason):
+    return isinstance(reason, NEVER_SENT)
+
+
 def key_status(provider):
     try:
         credential(provider)
@@ -77,26 +118,47 @@ def send(provider, url, key, body=None, session=None):
     request = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), headers)
     try:
         with urllib.request.build_opener(NoRedirect()).open(request,timeout=45 if body is None else 300) as response:
-            return json.load(response)
+            try:
+                return json.load(response)
+            except (TimeoutError, OSError):
+                raise CloudFailure(f"{provider} 响应读取中断 · 结果未知，可能已计费", RESPONSE_PARTIAL) from None
+            except ValueError:
+                raise CloudFailure(f"{provider} 返回内容无法解析 · 已产生费用", RESPONSE_COMPLETE) from None
     except urllib.error.HTTPError as exc:
         hints = {401:"检查 API Key", 402:"检查账户余额", 403:"检查订阅、工作区区域设置及模型权限",
                  404:"检查模型 ID 和 API 协议", 429:"检查订阅额度或稍后重试",
                  400:"检查模型 ID、视觉输入及 JSON 输出支持"}
-        raise RuntimeError(f"{provider} HTTP {exc.code} · {hints.get(exc.code,'检查服务状态和模型配置')}") from None
-    except urllib.error.URLError:
-        raise RuntimeError(f"{provider} 连接失败 · 检查网络后重试") from None
+        # A 5xx may arrive after the provider already inferred; only a refusal
+        # carries proof that nothing was processed.
+        phase = AMBIGUOUS if exc.code >= 500 else RESPONSE
+        raise CloudFailure(f"{provider} HTTP {exc.code} · {hints.get(exc.code,'检查服务状态和模型配置')}",
+                           phase, exc.code) from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise CloudFailure(f"{provider} 请求超时 · 结果未知，可能已计费", AMBIGUOUS) from None
+        if _never_sent(exc.reason):
+            raise CloudFailure(f"{provider} 连接失败 · 检查网络后重试", PRE_SEND) from None
+        raise CloudFailure(f"{provider} 连接中断 · 结果未知，可能已计费", AMBIGUOUS) from None
 
 
 def go_usage(reuse_console=False):
-    key = credential("OpenCode Go", reuse_console=reuse_console)
+    key = _credential_for("OpenCode Go", reuse_console)
     data = send("OpenCode Go", "https://opencode.ai/inference/go/v1/usage", key)
     return {name:value for name,value in data["usage"].items() if name in {"rolling","weekly","monthly"}}
+
+
+def _credential_for(provider, reuse_console=False):
+    """Read a stored key, reporting a local failure as one that never sent."""
+    try:
+        return credential(provider, reuse_console=reuse_console)
+    except (ValueError, OSError) as exc:
+        raise CloudFailure(str(exc), PRE_SEND) from None
 
 
 def complete(config,prompt,image=None,structured=False):
     provider,model=config["provider"],config["model"].strip()
     if provider not in ENDPOINTS or not model:
-        raise ValueError("请选择服务商并填写模型 ID")
+        raise CloudFailure("请选择服务商并填写模型 ID", PRE_SEND)
     url=ENDPOINTS[provider]
     protocol = "chat-completions" if provider == "DeepSeek" else "responses"
     if provider == "OpenCode Go":
@@ -104,7 +166,7 @@ def complete(config,prompt,image=None,structured=False):
         protocol = config.get("protocol") or ("responses" if model.startswith("gpt-") else "chat-completions")
         paths = {"responses":"/responses","chat-completions":"/chat/completions"}
         if protocol not in paths or not model:
-            raise ValueError("OpenCode Go 模型 ID 或协议无效")
+            raise CloudFailure("OpenCode Go 模型 ID 或协议无效", PRE_SEND)
         url += paths[protocol]
     uri=None
     if image:
@@ -123,14 +185,15 @@ def complete(config,prompt,image=None,structured=False):
         if structured:
             body["text"]={"format":{"type":"json_object"}}
     if provider == "OpenCode Go":
-        key = credential(provider, reuse_console=config.get("reuse_console") is True)
+        key = _credential_for(provider, config.get("reuse_console") is True)
     else:
-        key = credential(provider)
+        key = _credential_for(provider)
     data = send(provider,url,key,body,config.get("session"))
     if protocol=="chat-completions":
         answer=data["choices"][0]["message"]["content"]
     else:
         answer="\n".join(part["text"] for item in data.get("output",[]) for part in item.get("content",[]) if part["type"]=="output_text")
     if not answer:
-        raise ValueError(f"{provider} 未返回有效文本")
+        # HTTP 200 already happened: the provider finished and would have billed.
+        raise CloudFailure(f"{provider} 未返回有效文本", RESPONSE_COMPLETE)
     return {"answer":json.loads(answer) if structured else answer,"model":data.get("model",model),"usage":data.get("usage",{})}

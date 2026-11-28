@@ -122,7 +122,9 @@ await fs.writeFile(
   `import json, sys, time
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(path.dirname(exe).replaceAll("\\", "/"))})
-from worker import run
+# Import the real worker lazily: the asr branch below never calls run(), and a
+# module-level import makes every asr run depend on the worker's own imports
+# succeeding first.
 req = json.load(sys.stdin)
 try:
     if req.get("stage") == "asr":
@@ -136,15 +138,21 @@ try:
             time.sleep(0.65)
         time.sleep(1.5)
         raise ValueError("Synthetic ASR failure")
+    from worker import run
     print(json.dumps(run(req), ensure_ascii=True))
 except Exception as error:
     sys.exit(str(error))
 `,
 );
+// The developer machine may point CLASSROOM_PYTHON at a full virtualenv while a
+// hosted runner has no such override and uses the bundled runtime. Inheriting it
+// here means the suite exercises a different interpreter than CI, so drop it.
+const hostEnv = { ...process.env };
+delete hostEnv.CLASSROOM_PYTHON;
 const launch = () =>
   spawn(binary, [], {
     env: {
-      ...process.env,
+      ...hostEnv,
       CLASSROOM_DATA: dir,
       CLASSROOM_OLLAMA_PORT: String(inferenceFixture.address().port),
       WEBVIEW2_USER_DATA_FOLDER: path.join(dir, "webview"),
@@ -365,11 +373,10 @@ try {
     (await invoke("catalog")).lessons[0].edits["speaker-test"],
     "老师",
   );
-  await invoke("enqueue", { id: lesson.id });
-  await assert.rejects(
-    invoke("archive_lesson", { id: lesson.id, archive: true }),
-    /课堂正在/,
-  );
+  // Open the meter before starting the run. The synthetic worker reports four
+  // progress events in about four seconds and then fails; on a hosted runner the
+  // UI work below takes longer than that, so a run started first can finish
+  // before the first sample is read.
   await until(
     () =>
       evaluate(
@@ -380,12 +387,19 @@ try {
   await evaluate(
     "[...document.querySelectorAll('summary')].find(e => e.textContent.includes('处理详情')).click()",
   );
+  await invoke("enqueue", { id: lesson.id });
+  await assert.rejects(
+    invoke("archive_lesson", { id: lesson.id, archive: true }),
+    /课堂正在/,
+  );
   const seen = [];
   await until(async () => {
     const meter = await invoke("processing_audio");
     if (meter) seen.push(meter.covered);
     return meter?.covered === 50;
-  }, "ASR progress not observed");
+    // The synthetic worker needs 4.1s of progress events after a cold Python
+    // start; eight seconds is not enough on a hosted runner.
+  }, "ASR progress not observed", 30000);
   assert.ok(
     seen.includes(20) &&
       seen.every((v, i) => [20, 50].includes(v) && (!i || v >= seen[i - 1])),
@@ -410,7 +424,7 @@ try {
       current.active_step?.endsWith("/asr") &&
       current.status.startsWith("处理中")
     );
-  }, "Legacy worker did not enter ASR");
+  }, "Legacy worker did not enter ASR", 30000);
   assert.equal(await invoke("processing_audio"), null);
   await until(async () => {
     const current = (await invoke("catalog")).lessons[0];

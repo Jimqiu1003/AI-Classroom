@@ -1,8 +1,10 @@
-use super::worker::Worker;
-use super::{err, job_control::JobControl, validate_route, Result, Store};
+use super::worker::{Worker, WorkerFailure};
+use super::{err, job_control::JobControl, settle_attempt, validate_route, Result, Store};
 use classroom_storage::{
-    fingerprint_reuses, load, read_fingerprint, save, write_fingerprint, FingerprintInputs,
-    FingerprintModel, FingerprintPrompt, FingerprintWorker, Stage, StageFingerprint, Workflow,
+    begin_attempt, fingerprint_reuses, latest_attempt_for_fingerprint, load, read_fingerprint,
+    request_fingerprint, save, write_fingerprint, AttemptOutcome, CloudAttemptState,
+    FingerprintInputs, FingerprintModel, FingerprintPrompt, FingerprintWorker, NewAttempt, Stage,
+    StageFingerprint, Workflow,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -143,10 +145,10 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
         while let Some(stage) = workflow.next_ready()?.cloned() {
             control.check()?;
-            // A stage the provider answers is a network wait, so the lane stays
-            // free while it runs. Every other stage takes the lane for its whole
-            // body, which is where the local model actually runs.
-            let _guard = hold_lane(resource, holds_lane(&stage.operation, cloud))?;
+            // The lane is claimed further down, once the checkpoint question is
+            // settled: begin_stage owns the decision so there is exactly one place
+            // that can take it. Claiming here as well deadlocks the loop, because
+            // a std Mutex is not reentrant.
             let step = workflow.completed.len() + 1;
             workflow.start(&stage.key)?;
             let asset = stage.asset.as_deref().and_then(|id| {
@@ -158,36 +160,84 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             if stage.asset.is_some() && asset.is_none() {
                 return Err("找不到处理阶段对应的课堂资料".into());
             }
-            let lesson = {
+            // Read the lesson and decide whether a recorded checkpoint covers this
+            // stage. Nothing in here touches the inference lane.
+            let (lesson, stage_fingerprint, checkpoint) = {
                 let db = state.db.lock().map_err(err)?;
                 control.check()?;
                 let mut lesson = load(&db, &id)?;
                 workflow.check_input(&lesson)?;
-                if let Some(artifact) =
-                    reusable_checkpoint(&state.root, &lesson, &stage, &meta.fingerprint(&lesson, &stage))
-                {
-                    workflow.finish(&stage.key, artifact)?;
+                let stage_fingerprint = meta.fingerprint(&lesson, &stage);
+                let checkpoint =
+                    reusable_checkpoint(&state.root, &lesson, &stage, &stage_fingerprint);
+                if checkpoint.is_none() {
+                    lesson["active_step"] = json!(stage.key);
+                    lesson["status"] = json!(format!(
+                        "处理中 {step}/{} · {}",
+                        workflow.nodes.len(),
+                        stage_label(&stage.operation)
+                    ));
+                    // Commit the marker before asking the worker to do anything.
                     write_workflow(&mut lesson, &workflow)?;
                     save(&db, &lesson)?;
-                    continue;
                 }
-                lesson["active_step"] = json!(stage.key);
-                lesson["status"] = json!(format!(
-                    "处理中 {step}/{} · {}",
-                    workflow.nodes.len(),
-                    stage_label(&stage.operation)
-                ));
-                // Commit the marker before asking the worker to do anything.
-                write_workflow(&mut lesson, &workflow)?;
-                save(&db, &lesson)?;
-                lesson
+                (lesson, stage_fingerprint, checkpoint)
             };
 
+
+            // A reused checkpoint runs nothing, so it must not hold the lane.
+            let lane = match begin_stage(resource, checkpoint, holds_lane(&stage.operation, cloud))? {
+                StageWork::Reused(artifact) => {
+                    let db = state.db.lock().map_err(err)?;
+                    control.check()?;
+                    let mut latest = load(&db, &id)?;
+                    workflow.check_input(&latest)?;
+                    workflow.finish(&stage.key, artifact)?;
+                    write_workflow(&mut latest, &workflow)?;
+                    save(&db, &latest)?;
+                    continue;
+                }
+                StageWork::Running(lane) => lane,
+            };
+
+            // Record the cloud request before it exists, so a crash between here
+            // and the provider still leaves evidence that it may be billed.
+            let attempt = match cloud_charge(
+                cloud,
+                &initial["llm_route"],
+                &lesson,
+                &stage,
+                &stage_fingerprint,
+            ) {
+                Some(charge) => {
+                    let mut db = state.db.lock().map_err(err)?;
+                    Some(begin_stage_attempt(&mut db, &charge)?)
+                }
+                None => None,
+            };
+
+
             let started = std::time::Instant::now();
-            let mut output = worker.call(json!({
-                "stage":stage.operation, "route":initial["llm_route"], "asset":asset, "run_id":workflow.id(),
-                "lesson":lesson, "root":state.root,
-            }))?;
+            let reply = {
+                // Holding the lane means inference: the reuse path already left.
+                let _lane = lane;
+                worker.call_with_attempt(
+                    json!({
+                        "stage":stage.operation, "route":initial["llm_route"], "asset":asset, "run_id":workflow.id(),
+                        "lesson":lesson, "root":state.root,
+                    }),
+                    attempt.as_ref().map(|attempt| attempt.id.as_str()),
+                )
+            };
+            // Settle before the failure propagates: the record is the only thing
+            // a later retry can be judged against. If settling itself fails the row
+            // stays pending, and startup converges it to `unknown` — resending a
+            // request to tidy the bookkeeping is exactly how money is spent twice.
+            if let Some(attempt) = &attempt {
+                let outcome = stage_outcome(&reply, &attempt.model);
+                let _ = settle_attempt(&state, &attempt.id, &outcome);
+            }
+            let mut output = reply.map_err(String::from)?;
             // The worker can be replaced on its own, so the record names the
             // build it reported rather than the one that shipped the desktop.
             let worker_version = worker.worker_version().to_owned();
@@ -260,24 +310,6 @@ fn hold_lane(lane: &Mutex<()>, hold: bool) -> Result<Option<MutexGuard<'_, ()>>>
         Ok(None)
     }
 }
-
-/// Stages the cloud route can answer instead of a local model.
-///
-/// These are the same four operations `Workflow::recover` treats as unconfirmed
-/// cloud work, because they are the same set the worker can send upstream.
-fn runs_on_provider(operation: &str) -> bool {
-    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
-}
-
-/// Whether a stage needs the lane before it runs.
-///
-/// A provider-answered stage uploads text or pages and then waits on a network
-/// reply; the machine runs no model, so another job may hold the lane meanwhile.
-/// Everything else keeps exclusive use, exactly as before.
-fn holds_lane(operation: &str, cloud: bool) -> bool {
-    !(cloud && runs_on_provider(operation))
-}
-
 /// One run record: what produced this artifact, and for how long.
 ///
 /// `worker_version` is the build the worker itself reported. The desktop's own
@@ -297,6 +329,171 @@ fn run_metadata(
         "asr": profile,
         "llm": llm,
     })
+}
+
+/// What one stage needs before it can proceed.
+enum StageWork<'a> {
+    /// A recorded artifact already covers this stage: nothing runs.
+    Reused(Option<String>),
+    /// The stage runs. The lane is held only when a local model actually runs;
+    /// a provider-answered stage carries `None` so another job may use it.
+    Running(Option<std::sync::MutexGuard<'a, ()>>),
+}
+
+/// Claim the model lane only when the stage will actually run. Holding the lane
+/// therefore always means inference is happening, which the reuse path used to
+/// break by taking it before looking at the checkpoint.
+fn begin_stage<'a>(
+    lane: &'a std::sync::Mutex<()>,
+    checkpoint: Option<Option<String>>,
+    holds: bool,
+) -> Result<StageWork<'a>> {
+    match checkpoint {
+        Some(artifact) => Ok(StageWork::Reused(artifact)),
+        None if holds => Ok(StageWork::Running(Some(lane.lock().map_err(err)?))),
+        None => Ok(StageWork::Running(None)),
+    }
+}
+
+/// Stages the cloud route can answer instead of a local model.
+fn runs_on_provider(operation: &str) -> bool {
+    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
+}
+
+/// Whether a stage needs the lane before it runs.
+///
+/// A provider-answered stage uploads text or pages and then waits on a network
+/// reply; the machine runs no model, so another job may hold the lane meanwhile.
+/// Everything else keeps exclusive use, exactly as before.
+fn holds_lane(operation: &str, cloud: bool) -> bool {
+    !(cloud && runs_on_provider(operation))
+}
+
+/// A stage that is about to spend money at a provider, described the way the
+/// ledger needs it.
+struct CloudCharge {
+    stage: String,
+    provider: String,
+    model: String,
+    fingerprint: String,
+    text_chars: i64,
+    images: bool,
+}
+
+/// Only a lesson with a cloud route pays a provider, and only `notes`, `cleanup`
+/// and `vision` send material there. On a local route those same stages run on
+/// the local model, so they carry no charge.
+///
+/// Every stage the worker sends to a provider, `summary` included: it runs from the
+/// same loop branch and settles the same way, so leaving it out was the one place
+/// a repeat charge could still go unrecorded.
+fn cloud_charge(
+    cloud: bool,
+    route: &Value,
+    lesson: &Value,
+    stage: &Stage,
+    fingerprint: &StageFingerprint,
+) -> Option<CloudCharge> {
+    if !cloud || !matches!(
+        stage.operation.as_str(),
+        "notes" | "cleanup" | "vision" | "summary"
+    ) {
+        return None;
+    }
+    let provider = route["provider"].as_str()?;
+    let model = route["model"].as_str()?;
+    // The stage fingerprint is the logical identity of the request: the same
+    // inputs, prompt, model and options hash alike, which is exactly when a
+    // checkpoint is reused. A real rerun under it is a new attempt, so the
+    // ledger shows how often one stage was bought.
+    let context = serde_json::to_string(fingerprint).ok()?;
+    Some(CloudCharge {
+        stage: stage.operation.clone(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        fingerprint: request_fingerprint(
+            &stage.operation,
+            provider,
+            model,
+            &context,
+            &stage.key,
+            None,
+        ),
+        text_chars: sent_text_chars(lesson, stage),
+        images: stage.operation == "vision",
+    })
+}
+
+/// Upper bound on the text a stage hands the worker: the recorded results it
+/// derives from. The worker composes the actual prompt, so this measures what it
+/// was given, not the wire body.
+fn sent_text_chars(lesson: &Value, stage: &Stage) -> i64 {
+    stage
+        .requires
+        .iter()
+        .filter(|key| !lesson["results"][key.as_str()].is_null())
+        .map(|key| lesson["results"][key.as_str()].to_string().chars().count() as i64)
+        .sum()
+}
+
+/// One recorded pipeline attempt, kept so it can be settled after the answer.
+struct StageAttempt {
+    id: String,
+    /// The route's model, used when the reply does not name one.
+    model: String,
+}
+
+/// Write the pending row and return what settling it will need. `retry_of` names
+/// the previous attempt under the same fingerprint, so a stage that really reruns
+/// leaves a chain instead of a pile of indistinguishable rows.
+fn begin_stage_attempt(
+    db: &mut rusqlite::Connection,
+    charge: &CloudCharge,
+) -> Result<StageAttempt> {
+    let attempt_id = uuid::Uuid::new_v4().to_string();
+    let retry_of = latest_attempt_for_fingerprint(db, &charge.fingerprint)?
+        .and_then(|previous| previous.attempt_id);
+    begin_attempt(
+        db,
+        &NewAttempt {
+            attempt_id: &attempt_id,
+            retry_of: retry_of.as_deref(),
+            stage: &charge.stage,
+            provider: &charge.provider,
+            model: &charge.model,
+            fingerprint: &charge.fingerprint,
+            text_chars: charge.text_chars,
+            images: charge.images,
+        },
+    )?;
+    Ok(StageAttempt {
+        id: attempt_id,
+        model: charge.model.clone(),
+    })
+}
+
+/// How one pipeline call settled. The class of a failure decides between
+/// `failed` (provably not billed) and `unknown` (may already be billed).
+fn stage_outcome(reply: &std::result::Result<Value, WorkerFailure>, model: &str) -> AttemptOutcome {
+    match reply {
+        Ok(reply) => AttemptOutcome {
+            state: CloudAttemptState::Succeeded,
+            model: reply["model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| Some(model.to_owned())),
+            usage_json: reply.get("usage").map(Value::to_string),
+            error_class: None,
+            error_http: None,
+        },
+        Err(failure) => AttemptOutcome {
+            state: failure.class.terminal_state(),
+            model: None,
+            usage_json: None,
+            error_class: Some(failure.class),
+            error_http: failure.http,
+        },
+    }
 }
 
 fn retry_workflow(lesson: &Value, profile: &str, local: bool) -> Result<Workflow> {
@@ -651,6 +848,7 @@ pub(super) fn start_dispatcher(app: tauri::AppHandle, pending: std::sync::mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use classroom_storage::CloudErrorClass;
 
     const AID: &str = "asset-1";
 
@@ -1005,6 +1203,278 @@ mod tests {
         let fingerprint = meta("prompt-a").fingerprint(&after, &notes);
 
         assert!(reusable_checkpoint(&root.0, &after, &notes, &fingerprint).is_none());
+    }
+
+    /// A lesson carrying the upstream results the billable stages read.
+    fn cloud_lesson() -> Value {
+        let mut lesson = json!({"assets": [{"id": AID, "kind": "audio", "sha256": "source-hash"}]});
+        lesson["results"][format!("{AID}/asr")] =
+            json!([{"start": 0.0, "end": 1.5, "text": "the integral of x"}]);
+        lesson["results"][format!("{AID}/cleanup")] = json!([{"text": "The integral of x."}]);
+        lesson
+    }
+
+    fn cloud_route() -> Value {
+        json!({"provider": "OpenAI", "model": "gpt-4.1-mini"})
+    }
+
+    fn failed(class: CloudErrorClass) -> std::result::Result<Value, WorkerFailure> {
+        Err(WorkerFailure {
+            class,
+            http: None,
+            message: "provider failed".into(),
+        })
+    }
+
+    /// `(state, error_class)` of one ledger row.
+    fn ledger(db: &rusqlite::Connection, id: &str) -> (String, Option<String>) {
+        db.query_row(
+            "SELECT state, error_class FROM cloud_requests WHERE attempt_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// The gap this task closes: `notes`, `cleanup` and `vision` write their
+    /// request before it leaves the machine, and a failure settles it instead of
+    /// leaving a row that looks in flight forever.
+    #[test]
+    fn every_billable_stage_records_its_request_and_its_failure() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        classroom_storage::migrate_library_schema(&mut db, None).unwrap();
+        let lesson = cloud_lesson();
+        let route = cloud_route();
+
+        for stage in [
+            stage(
+                &format!("{AID}/cleanup"),
+                "cleanup",
+                &[format!("{AID}/asr")],
+            ),
+            stage(
+                &format!("{AID}/notes"),
+                "notes",
+                &[format!("{AID}/cleanup")],
+            ),
+            stage(&format!("{AID}/vision"), "vision", &[]),
+        ] {
+            let fingerprint = meta("prompt-a").fingerprint(&lesson, &stage);
+            let charge = cloud_charge(true, &route, &lesson, &stage, &fingerprint)
+                .expect("a cloud lesson bills these three stages");
+
+            let first = begin_stage_attempt(&mut db, &charge).unwrap();
+            assert_eq!(
+                ledger(&db, &first.id),
+                ("pending".to_owned(), None),
+                "{} must be recorded before the request exists",
+                stage.key
+            );
+
+            let refused = stage_outcome(&failed(CloudErrorClass::PreSend), &first.model);
+            classroom_storage::finish_attempt(&db, &first.id, &refused).unwrap();
+            assert_eq!(
+                ledger(&db, &first.id),
+                ("failed".to_owned(), Some("pre_send".to_owned())),
+                "{} provably never left, so it settles as failed",
+                stage.key
+            );
+
+            let second = begin_stage_attempt(&mut db, &charge).unwrap();
+            let chain: (i64, Option<String>) = db
+                .query_row(
+                    "SELECT attempt_no, retry_of FROM cloud_requests WHERE attempt_id=?1",
+                    [&second.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                chain,
+                (2, Some(first.id.clone())),
+                "{} reruns under one identity and points back at the first try",
+                stage.key
+            );
+
+            let ambiguous = stage_outcome(&failed(CloudErrorClass::Ambiguous), &second.model);
+            classroom_storage::finish_attempt(&db, &second.id, &ambiguous).unwrap();
+            assert_eq!(
+                ledger(&db, &second.id),
+                ("unknown".to_owned(), Some("ambiguous".to_owned())),
+                "{} may already be billed, so only the user may move it",
+                stage.key
+            );
+
+            let open: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM cloud_requests WHERE state='pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(open, 0, "no stage may leave its ledger row pending");
+
+            let third = begin_stage_attempt(&mut db, &charge).unwrap();
+            let answered = stage_outcome(
+                &Ok(json!({"answer": "ok", "usage": {"total_tokens": 12}})),
+                &third.model,
+            );
+            classroom_storage::finish_attempt(&db, &third.id, &answered).unwrap();
+            assert_eq!(
+                ledger(&db, &third.id),
+                ("succeeded".to_owned(), None),
+                "{} answered, so it settles as succeeded",
+                stage.key
+            );
+        }
+    }
+
+    /// A local route runs the same stages on the local model, and the analysis
+    /// stages never leave the machine: neither spends money, so neither is billed.
+    #[test]
+    fn a_local_route_or_a_local_stage_never_touches_the_ledger() {
+        let lesson = cloud_lesson();
+        let route = cloud_route();
+        let notes = stage(&format!("{AID}/notes"), "notes", &[]);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+        assert!(
+            cloud_charge(false, &route, &lesson, &notes, &fingerprint).is_none(),
+            "a local model costs nothing to record"
+        );
+        for operation in ["asr", "speakers", "verify"] {
+            let other = stage(&format!("{AID}/{operation}"), operation, &[]);
+            let fingerprint = meta("prompt-a").fingerprint(&lesson, &other);
+            assert!(
+                cloud_charge(true, &route, &lesson, &other, &fingerprint).is_none(),
+                "{operation} does not bill a provider"
+            );
+        }
+        assert!(cloud_charge(true, &route, &lesson, &notes, &fingerprint).is_some());
+    }
+
+    /// `summary` answers from the route like the per-asset stages do, so it is the
+    /// fourth thing that can be bought twice if it goes unrecorded.
+    #[test]
+    fn a_summary_that_uses_the_route_is_recorded() {
+        let lesson = cloud_lesson();
+        let route = cloud_route();
+        let summary = stage("summary", "summary", &[]);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &summary);
+        let charge = cloud_charge(true, &route, &lesson, &summary, &fingerprint)
+            .expect("a routed summary is a billable request");
+        assert_eq!(charge.stage, "summary");
+        assert_eq!(charge.provider, route["provider"].as_str().unwrap());
+        assert!(
+            cloud_charge(false, &route, &lesson, &summary, &fingerprint).is_none(),
+            "a local summary costs nothing to record"
+        );
+    }
+
+    /// The stage fingerprint is the ledger's notion of "the same request", so a
+    /// real rerun is a new attempt under one identity rather than a new identity.
+    #[test]
+    fn one_stage_identity_covers_every_real_retry_of_it() {
+        let lesson = cloud_lesson();
+        let notes = stage(
+            &format!("{AID}/notes"),
+            "notes",
+            &[format!("{AID}/cleanup")],
+        );
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &notes);
+        let first = cloud_charge(true, &cloud_route(), &lesson, &notes, &fingerprint).unwrap();
+        let again = cloud_charge(true, &cloud_route(), &lesson, &notes, &fingerprint).unwrap();
+        assert_eq!(first.fingerprint, again.fingerprint);
+
+        let switched = cloud_charge(
+            true,
+            &json!({"provider": "OpenAI", "model": "gpt-4.1-mini-2024"}),
+            &lesson,
+            &notes,
+            &fingerprint,
+        )
+        .unwrap();
+        assert_ne!(
+            first.fingerprint, switched.fingerprint,
+            "another model is another request"
+        );
+
+        let reprompted = cloud_charge(
+            true,
+            &cloud_route(),
+            &lesson,
+            &notes,
+            &meta("prompt-b").fingerprint(&lesson, &notes),
+        )
+        .unwrap();
+        assert_ne!(
+            first.fingerprint, reprompted.fingerprint,
+            "another prompt is another request"
+        );
+        assert!(!first.images);
+
+        let vision = stage(&format!("{AID}/vision"), "vision", &[]);
+        let vision = cloud_charge(
+            true,
+            &cloud_route(),
+            &lesson,
+            &vision,
+            &meta("prompt-a").fingerprint(&lesson, &vision),
+        )
+        .unwrap();
+        assert!(vision.images, "a page analysis sends pictures");
+    }
+    /// The invariant this task adds: the lane is held exactly while a model runs.
+    /// A reused checkpoint runs nothing, so another job must get the lane.
+    #[test]
+    fn a_reused_checkpoint_does_not_hold_the_model_lane() {
+        let lane = std::sync::Mutex::new(());
+        let reused = begin_stage(&lane, Some(Some("artifact".into())), true).unwrap();
+        assert!(matches!(&reused, StageWork::Reused(Some(_))));
+        assert!(
+            another_job_gets_the_lane(&lane),
+            "reusing a checkpoint must not lock another job out"
+        );
+        drop(reused);
+
+        let bare = begin_stage(&lane, Some(None), true).unwrap();
+        assert!(matches!(&bare, StageWork::Reused(None)));
+        assert!(another_job_gets_the_lane(&lane));
+    }
+
+    #[test]
+    fn a_stage_that_runs_holds_the_model_lane_until_it_returns() {
+        let lane = std::sync::Mutex::new(());
+        {
+            let running = begin_stage(&lane, None, true).unwrap();
+            assert!(matches!(&running, StageWork::Running(Some(_))));
+            assert!(
+                !another_job_gets_the_lane(&lane),
+                "a running stage must hold the lane"
+            );
+        }
+        assert!(
+            another_job_gets_the_lane(&lane),
+            "the lane must come back when the stage returns"
+        );
+    }
+
+    #[test]
+    fn a_provider_answered_stage_starts_without_the_lane() {
+        let lane = std::sync::Mutex::new(());
+        // notes over a cloud route runs no local model, so it must not hold.
+        let work = begin_stage(&lane, None, holds_lane("notes", true)).unwrap();
+        assert!(matches!(&work, StageWork::Running(None)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(
+                    lane.try_lock().is_ok(),
+                    "another job must be able to take the lane"
+                );
+            });
+        });
+        drop(work);
+        // The same operation on a local route still asks for it.
+        let local = begin_stage(&lane, None, holds_lane("notes", false)).unwrap();
+        assert!(matches!(&local, StageWork::Running(Some(_))));
     }
 
     /// `STUDY_NOTE_SCHEMA` is a mirror of the worker constant; this fails as soon

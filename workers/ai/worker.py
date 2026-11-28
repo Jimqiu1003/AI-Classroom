@@ -660,7 +660,17 @@ def serve_jsonl(stream):
                 result = run(request)
             write_frame({**reply, "type": "result", "data": result})
         except Exception as exc:
-            write_frame({**reply, "type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]})
+            frame = {**reply, "type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]}
+            # A cloud failure knows where it stopped; the desktop needs that to
+            # decide whether the request may ever be resent. Everything else
+            # reports no phase, which the desktop reads as unresolved.
+            phase = getattr(exc, "phase", None)
+            if isinstance(phase, str):
+                frame["phase"] = phase
+            http = getattr(exc, "http", None)
+            if isinstance(http, int):
+                frame["http"] = http
+            write_frame(frame)
         finally:
             ipc_request_id.reset(token)
 

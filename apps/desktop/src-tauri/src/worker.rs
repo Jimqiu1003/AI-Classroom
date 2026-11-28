@@ -1,9 +1,10 @@
 use super::{
     err,
-    ipc::{Session, UNKNOWN_WORKER_VERSION},
+    ipc::{FrameFailure, Session, UNKNOWN_WORKER_VERSION},
     job_control::JobControl,
     Result, Store,
 };
+use classroom_storage::{CloudAttemptState, CloudErrorClass};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader},
@@ -15,8 +16,69 @@ use std::{
 };
 use tauri::Manager;
 
+/// A failed worker call that remembers whether the request could have left this
+/// machine. `message` is what the user reads; the class is what decides whether
+/// a cloud attempt may ever be retried on its own.
+pub(super) struct WorkerFailure {
+    pub(super) class: CloudErrorClass,
+    pub(super) http: Option<u16>,
+    pub(super) message: String,
+}
+
+/// Existing call sites keep turning a failure into text with `?`. A retry that
+/// guesses wrong costs money, so the text says so instead of reading as a plain
+/// failure the next click would repeat.
+impl From<WorkerFailure> for String {
+    fn from(failure: WorkerFailure) -> Self {
+        if failure.class.terminal_state() == CloudAttemptState::Unknown {
+            format!("{}（云端请求状态未知，可能已计费；请到云端请求记录中确认）", failure.message)
+        } else {
+            failure.message
+        }
+    }
+}
+
+impl From<FrameFailure> for WorkerFailure {
+    fn from(failure: FrameFailure) -> Self {
+        Self {
+            class: failure.class,
+            http: failure.http,
+            message: failure.message,
+        }
+    }
+}
+
+impl WorkerFailure {
+    /// The worker process never started or never accepted the request.
+    fn pre_send(message: impl std::fmt::Display) -> Self {
+        Self {
+            class: CloudErrorClass::PreSend,
+            http: None,
+            message: message.to_string(),
+        }
+    }
+
+    /// The worker died without answering, so it may already have been billed.
+    fn worker_lost(message: impl std::fmt::Display) -> Self {
+        Self {
+            class: CloudErrorClass::WorkerLost,
+            http: None,
+            message: message.to_string(),
+        }
+    }
+
+    /// The worker answered, but not with something this request can use.
+    fn unusable(message: impl std::fmt::Display) -> Self {
+        Self {
+            class: CloudErrorClass::ResultUnusable,
+            http: None,
+            message: message.to_string(),
+        }
+    }
+}
+
 pub(super) fn call_worker(app: &tauri::AppHandle, request: Value) -> Result<Value> {
-    Worker::new(app).call(request)
+    Worker::new(app).call(request).map_err(String::from)
 }
 
 #[derive(Default)]
@@ -60,16 +122,31 @@ impl<'a> Worker<'a> {
         worker
     }
 
-    pub(super) fn call(&mut self, request: Value) -> Result<Value> {
+    pub(super) fn call(&mut self, request: Value) -> std::result::Result<Value, WorkerFailure> {
+        self.call_with_attempt(request, None)
+    }
+
+    /// Call the worker under a caller-chosen id. A cloud attempt passes its own
+    /// `attempt_id` so the reply frame carries the ledger key it belongs to.
+    /// The worker caps request ids at 64 characters; a UUID is 36.
+    pub(super) fn call_with_attempt(
+        &mut self,
+        request: Value,
+        attempt_id: Option<&str>,
+    ) -> std::result::Result<Value, WorkerFailure> {
         if let Some(control) = &self.control {
-            control.check()?;
+            control.check().map_err(WorkerFailure::pre_send)?;
         }
         if !self.legacy && self.session.is_none() {
-            let mut session = Session::spawn(&mut command(self.app, self.profile.as_deref())?)?;
+            let mut python = command(self.app, self.profile.as_deref()).map_err(WorkerFailure::pre_send)?;
+            let mut session =
+                Session::spawn(&mut python).map_err(WorkerFailure::pre_send)?;
             if let Some(control) = &self.control {
-                session.attach_to(control)?;
+                session.attach_to(control).map_err(WorkerFailure::pre_send)?;
             }
-            let stderr = session.take_stderr().ok_or("Worker stderr unavailable")?;
+            let stderr = session
+                .take_stderr()
+                .ok_or_else(|| WorkerFailure::pre_send("Worker stderr unavailable"))?;
             drain_stderr(stderr, self.app.clone(), self.progress.clone());
             if session.negotiate().is_ok() {
                 self.worker_version = Some(session.worker_version().to_owned());
@@ -81,24 +158,27 @@ impl<'a> Worker<'a> {
             }
         }
         if let Some(control) = &self.control {
-            control.check()?;
+            control.check().map_err(WorkerFailure::pre_send)?;
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        self.set_progress(&request, (!self.legacy).then_some(id.clone()))?;
+        let id = attempt_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.set_progress(&request, (!self.legacy).then_some(id.clone()))
+            .map_err(WorkerFailure::pre_send)?;
         let result = if let Some(session) = &mut self.session {
-            session.request(&id, &request)
+            session.request(&id, &request).map_err(WorkerFailure::from)
         } else {
             self.legacy_call(&request)
         };
-        let mut progress = self.progress.lock().map_err(err)?;
-        if let Some((lesson, _, _)) = progress.target.take() {
-            self.app
-                .state::<Store>()
-                .audio_progress
-                .lock()
-                .map_err(err)?
-                .remove(&lesson);
+        // A failure to clear progress bookkeeping must not overwrite what the
+        // request itself concluded.
+        if let Ok(mut progress) = self.progress.lock() {
+            if let Some((lesson, _, _)) = progress.target.take() {
+                if let Ok(mut live) = self.app.state::<Store>().audio_progress.lock() {
+                    live.remove(&lesson);
+                }
+            }
         }
         result
     }
@@ -129,31 +209,42 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    fn legacy_call(&self, request: &Value) -> Result<Value> {
-        let mut child = command(self.app, self.profile.as_deref())?
+    fn legacy_call(&self, request: &Value) -> std::result::Result<Value, WorkerFailure> {
+        let mut child = command(self.app, self.profile.as_deref())
+            .map_err(WorkerFailure::pre_send)?
             .spawn()
-            .map_err(err)?;
+            .map_err(WorkerFailure::pre_send)?;
         if let Some(control) = &self.control {
             if let Err(error) = control.attach(&child) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(error);
+                return Err(WorkerFailure::pre_send(error));
             }
         }
-        let stderr = child.stderr.take().ok_or("Worker stderr unavailable")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| WorkerFailure::pre_send("Worker stderr unavailable"))?;
         let reader = drain_stderr(stderr, self.app.clone(), self.progress.clone());
-        let input = child.stdin.take().ok_or("Worker stdin unavailable")?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| WorkerFailure::pre_send("Worker stdin unavailable"))?;
         let mut input = input;
         let written = serde_json::to_writer(&mut input, request).map_err(err);
         drop(input);
-        let out = child.wait_with_output().map_err(err)?;
+        let out = child
+            .wait_with_output()
+            .map_err(|error| WorkerFailure::worker_lost(err(error)))?;
         let stderr = reader.join().unwrap_or_default();
         if !out.status.success() {
+            // The one-shot worker ran and then died: it may have acted on the
+            // request before exiting, so this is not a safe retry.
             let tail: Vec<char> = stderr.chars().rev().take(1800).collect();
-            return Err(tail.into_iter().rev().collect());
+            return Err(WorkerFailure::worker_lost(tail.into_iter().rev().collect::<String>()));
         }
-        written?;
-        serde_json::from_slice(&out.stdout).map_err(err)
+        written.map_err(WorkerFailure::pre_send)?;
+        serde_json::from_slice(&out.stdout).map_err(|error| WorkerFailure::unusable(err(error)))
     }
 }
 
