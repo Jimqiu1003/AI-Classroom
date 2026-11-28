@@ -145,10 +145,10 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
         while let Some(stage) = workflow.next_ready()?.cloned() {
             control.check()?;
-            // A stage the provider answers is a network wait, so the lane stays
-            // free while it runs. Every other stage takes the lane for its whole
-            // body, which is where the local model actually runs.
-            let _guard = hold_lane(resource, holds_lane(&stage.operation, cloud))?;
+            // The lane is claimed further down, once the checkpoint question is
+            // settled: begin_stage owns the decision so there is exactly one place
+            // that can take it. Claiming here as well deadlocks the loop, because
+            // a std Mutex is not reentrant.
             let step = workflow.completed.len() + 1;
             workflow.start(&stage.key)?;
             let asset = stage.asset.as_deref().and_then(|id| {
@@ -184,6 +184,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 (lesson, stage_fingerprint, checkpoint)
             };
 
+
             // A reused checkpoint runs nothing, so it must not hold the lane.
             let lane = match begin_stage(resource, checkpoint, holds_lane(&stage.operation, cloud))? {
                 StageWork::Reused(artifact) => {
@@ -214,6 +215,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 }
                 None => None,
             };
+
 
             let started = std::time::Instant::now();
             let reply = {
