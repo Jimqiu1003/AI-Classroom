@@ -384,9 +384,9 @@ struct CloudCharge {
 /// and `vision` send material there. On a local route those same stages run on
 /// the local model, so they carry no charge.
 ///
-/// ponytail: `summary` also answers from the route; it stays outside the ledger
-/// until this loop records it. Add `| "summary"` here and settle it like the
-/// other three.
+/// Every stage the worker sends to a provider, `summary` included: it runs from the
+/// same loop branch and settles the same way, so leaving it out was the one place
+/// a repeat charge could still go unrecorded.
 fn cloud_charge(
     cloud: bool,
     route: &Value,
@@ -394,7 +394,10 @@ fn cloud_charge(
     stage: &Stage,
     fingerprint: &StageFingerprint,
 ) -> Option<CloudCharge> {
-    if !cloud || !matches!(stage.operation.as_str(), "notes" | "cleanup" | "vision") {
+    if !cloud || !matches!(
+        stage.operation.as_str(),
+        "notes" | "cleanup" | "vision" | "summary"
+    ) {
         return None;
     }
     let provider = route["provider"].as_str()?;
@@ -1325,7 +1328,7 @@ mod tests {
         }
     }
 
-    /// A local route runs the same three stages on the local model, and the other
+    /// A local route runs the same stages on the local model, and the analysis
     /// stages never leave the machine: neither spends money, so neither is billed.
     #[test]
     fn a_local_route_or_a_local_stage_never_touches_the_ledger() {
@@ -1337,7 +1340,7 @@ mod tests {
             cloud_charge(false, &route, &lesson, &notes, &fingerprint).is_none(),
             "a local model costs nothing to record"
         );
-        for operation in ["asr", "speakers", "verify", "summary"] {
+        for operation in ["asr", "speakers", "verify"] {
             let other = stage(&format!("{AID}/{operation}"), operation, &[]);
             let fingerprint = meta("prompt-a").fingerprint(&lesson, &other);
             assert!(
@@ -1346,6 +1349,24 @@ mod tests {
             );
         }
         assert!(cloud_charge(true, &route, &lesson, &notes, &fingerprint).is_some());
+    }
+
+    /// `summary` answers from the route like the per-asset stages do, so it is the
+    /// fourth thing that can be bought twice if it goes unrecorded.
+    #[test]
+    fn a_summary_that_uses_the_route_is_recorded() {
+        let lesson = cloud_lesson();
+        let route = cloud_route();
+        let summary = stage("summary", "summary", &[]);
+        let fingerprint = meta("prompt-a").fingerprint(&lesson, &summary);
+        let charge = cloud_charge(true, &route, &lesson, &summary, &fingerprint)
+            .expect("a routed summary is a billable request");
+        assert_eq!(charge.stage, "summary");
+        assert_eq!(charge.provider, route["provider"].as_str().unwrap());
+        assert!(
+            cloud_charge(false, &route, &lesson, &summary, &fingerprint).is_none(),
+            "a local summary costs nothing to record"
+        );
     }
 
     /// The stage fingerprint is the ledger's notion of "the same request", so a
