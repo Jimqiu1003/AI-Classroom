@@ -30,6 +30,7 @@ export function StorageSettings({
       <h3>数据与存储</h3>
       <p>应用版本 {data.version ?? "读取中"}</p>
       <p>数据目录 · {data.root}</p>
+      <hr className="settings-divider" />
       <button
         ref={storagePicker}
         disabled={busy || data.storage?.overridden}
@@ -45,6 +46,7 @@ export function StorageSettings({
       >
         选择数据根目录
       </button>
+      <hr className="settings-divider" />
       {storageCandidate && (
         <fieldset>
           <legend>确认切换课堂库</legend>
@@ -123,6 +125,7 @@ export function StorageSettings({
       >
         恢复到新目录
       </button>
+      <hr className="settings-divider" />
       <details>
         <summary ref={removedSummary}>已移除的课堂</summary>
         {removed.length === 0 && <p>没有可恢复的课堂。</p>}
@@ -150,8 +153,8 @@ export function StorageSettings({
           ))}
         </ul>
       </details>
-      <p role="status">{storageStatus}</p>
-      <p>
+      <p className="settings-hint" role="status">{storageStatus}</p>
+      <p className="settings-hint">
         切换数据目录需要重启，文件保留在当前所在位置。课堂详情的更多操作可导出笔记和转录。
       </p>
     </div>

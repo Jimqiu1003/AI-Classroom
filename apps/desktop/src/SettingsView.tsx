@@ -29,6 +29,7 @@ export function SettingsView({
   return (
     <>
       <h2>设置</h2>
+      <p className="page-lede">调整外观、数据位置与云端服务。</p>
       <div className="settings-group">
         <h3>外观与阅读</h3>
         <label>

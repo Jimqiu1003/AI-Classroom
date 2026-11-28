@@ -33,6 +33,7 @@ export function LibraryView({
   return (
     <>
       <h2>课程库</h2>
+      <p className="page-lede">全部课堂按课程归档，可按状态和日期筛选。</p>
       <div className="inline-actions library-filters">
         <label>
           查找课堂

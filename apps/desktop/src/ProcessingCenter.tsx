@@ -32,6 +32,7 @@ export function ProcessingCenter({
   return (
     <>
       <h2>处理中心</h2>
+      <p className="page-lede">排队中的任务、需要处理的课堂，以及最近完成的结果。</p>
       <p role="status">{queueStatus}</p>
       {[
         ["排队与运行", running],
@@ -40,9 +41,9 @@ export function ProcessingCenter({
       ].map(([label, list]) => (
         <div key={label as string}>
           <h3>{label as string}</h3>
-          {!(list as Lesson[]).length && <p>暂无课堂</p>}
+          {!(list as Lesson[]).length && <p className="empty-hint">暂无课堂</p>}
           {(list as Lesson[]).map((l) => (
-            <div key={l.id}>
+            <div key={l.id} className="lesson-entry">
               {lessonItem(l)}
               <StatusDetails lesson={l} signal={signal} />
               {l.queued && (

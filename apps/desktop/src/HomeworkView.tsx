@@ -14,6 +14,7 @@ export function HomeworkView({
   return (
     <>
       <h2>课堂作业</h2>
+      <p className="page-lede">跨课堂汇总的作业与要求，点条目可回到原课堂核对来源。</p>
       {lessons.map((l) => {
         const tasks = l.assets.flatMap((a) =>
           notes(l, a)

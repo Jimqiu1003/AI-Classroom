@@ -41,6 +41,7 @@ export function ImportView({
       }}
     >
       <h2>导入一节课</h2>
+      <p className="page-lede">导入录音和可选课件，处理全程在本机完成。</p>
       <label>
         <input
           type="checkbox"
