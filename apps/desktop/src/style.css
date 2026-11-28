@@ -1,48 +1,73 @@
 :root {
   color-scheme: light;
-  --canvas: #f6f4ef;
-  --surface: #fff;
-  --rail: #eeeee9;
-  --ink: #202329;
-  --muted: #5c6572;
-  --blue: #385c9f;
-  --on-blue: #fff;
-  --border: #777f8c;
-  --line: #d7d9df;
-  --active: #e8effb;
+  /* 取自 Claude 实际界面的像素值（#fcfcfb），不是品牌规范里的 #faf9f5：
+     规范色偏暖 5/255，用在整页会显出米黄。 */
+  --canvas: #fcfcfb;
+  --surface: #ffffff;
+  /* 第三层：从画布上浮起的面（卡片、面板）。同色，靠投影离开背景。 */
+  --raised: #ffffff;
+  --rail: #f7f6f4;
+  --ink: #141413;
+  --muted: #5e5d59;
+  /* 官方赭石是 #d97757，在 #faf9f5 上只有 3.0:1，不达文字 AA(4.5)；
+     加深到 #a94f33 后对 #faf9f5 为 5.18:1、对 --active #f0eee6 为 4.69:1。
+     主按钮不用它：--ink 底 + --canvas 字在深色下自动反色，且对比度更高。 */
+  --blue: #a94f33;
+  --border: #d2d2ce;
+  --line: #e9e9e6;
+  --active: #ececec;
+  /* danger 保持原红色：赭石与红需可区分，且原值对比度已达标。 */
   --danger: #a12632;
-  --error: #fcebed;
+  --error: #fbf0ec;
+  /* 状态切换的时长：够短以致不拖沓，够长以致不突兀。 */
+  --dur: 140ms;
+  /* 两级投影：sm 给并列卡片，md 给需要离开背景的面。 */
+  --shadow-sm:
+    0 1px 2px rgb(20 20 19 / 0.06), 0 1px 1px rgb(20 20 19 / 0.04);
+  --shadow-md:
+    0 2px 8px rgb(20 20 19 / 0.07), 0 1px 2px rgb(20 20 19 / 0.05);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --canvas: #191b1f;
-  --surface: #21252b;
-  --rail: #1e2127;
-  --ink: #e8edf4;
-  --muted: #a7b2c1;
-  --blue: #a9c4ff;
-  --on-blue: #171f2c;
-  --border: #727e90;
-  --line: #4d5867;
-  --active: #303f57;
+  --canvas: #141413;
+  --surface: #1a1918;
+  --raised: #201f1e;
+  --rail: #1f1e1d;
+  --ink: #f0efec;
+  --muted: #898781;
+  /* 深色下官方赭石对 #141413 为 6.06:1，可用原值。 */
+  --blue: #d97757;
+  --border: #4a4a46;
+  --line: #343431;
+  --active: #2c2b29;
   --danger: #ff9eaa;
-  --error: #482832;
+  --error: #3a2422;
+  --shadow-sm:
+    0 1px 2px rgb(0 0 0 / 0.4), 0 1px 1px rgb(0 0 0 / 0.35);
+  --shadow-md:
+    0 2px 10px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.4);
 }
 @media (prefers-color-scheme: dark) {
+  /* 注意：本块必须与上面 [data-theme="dark"] 逐字一致。
+     不一致会导致「跟随系统」与「手动深色」出现两种深色，这是本文件最容易埋的 bug。 */
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --canvas: #191b1f;
-    --surface: #21252b;
-    --rail: #1e2127;
-    --ink: #e8edf4;
-    --muted: #a7b2c1;
-    --blue: #a9c4ff;
-    --on-blue: #171f2c;
-    --border: #727e90;
-    --line: #4d5867;
-    --active: #303f57;
+    --canvas: #141413;
+    --surface: #1a1918;
+    --raised: #201f1e;
+    --rail: #1f1e1d;
+    --ink: #f0efec;
+    --muted: #898781;
+    --blue: #d97757;
+    --border: #4a4a46;
+    --line: #343431;
+    --active: #2c2b29;
     --danger: #ff9eaa;
-    --error: #482832;
+    --error: #3a2422;
+    --shadow-sm:
+      0 1px 2px rgb(0 0 0 / 0.4), 0 1px 1px rgb(0 0 0 / 0.35);
+    --shadow-md:
+      0 2px 10px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.4);
   }
 }
 * {
@@ -52,11 +77,11 @@ body {
   margin: 0;
   color: var(--ink);
   background: var(--canvas);
+  /* 前两项不含汉字。中文按 Claude 的顺序回退：
+     苹方（macOS）→ 微软雅黑（Windows）→ Noto Sans SC（跨平台兜底）。 */
   font:
-    15px/1.65 "Segoe UI",
-    "Microsoft YaHei UI",
-    system-ui,
-    sans-serif;
+    15px/1.65 "Anthropic Sans", "Anthropic Sans Web Text", "Inter",
+    "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
 }
 .app-shell {
   display: grid;
@@ -73,8 +98,11 @@ body {
 }
 .app-sidebar h1 {
   margin: 4px 0 20px;
-  font-size: 1.12rem;
-  letter-spacing: 0.02em;
+  font-family: "Anthropic Serif", "Anthropic Serif Web Text",
+    "Source Serif 4", Georgia, "Songti SC", "SimSun", "Noto Serif SC", serif;
+  font-size: 1.18rem;
+  font-weight: 600;
+  letter-spacing: 0.005em;
 }
 .app-sidebar nav {
   display: grid;
@@ -96,30 +124,63 @@ body {
   background: var(--active);
 }
 .app-sidebar [aria-current="page"] {
-  color: var(--blue);
+  position: relative;
   background: var(--active);
-  font-weight: 650;
+  font-weight: 600;
+}
+.app-sidebar [aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 22%;
+  bottom: 22%;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--blue);
 }
 .app-main {
   min-width: 0;
   overflow-y: auto;
-  padding: 34px clamp(18px, 4vw, 62px);
+  padding: 44px clamp(20px, 4.5vw, 68px);
   scroll-padding-top: 126px;
 }
 .app-main > form,
 .settings-group,
 .continue-study {
-  max-width: 76ch;
+  max-width: 62ch;
 }
 h2 {
+  font-family: "Anthropic Serif", "Anthropic Serif Web Text",
+    "Source Serif 4", Georgia, "Songti SC", "SimSun", "Noto Serif SC", serif;
   font-size: clamp(1.65rem, 3.4vw, 2.15rem);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.25;
-  margin: 6px 0 18px;
+  letter-spacing: -0.012em;
+  margin: 6px 0 22px;
+}
+/* 页标题下的一道短线：一个位置固定、面积很小的品牌色落点。 */
+.app-main > h2::after {
+  content: "";
+  display: block;
+  width: 32px;
+  height: 2px;
+  margin-top: 14px;
+  border-radius: 1px;
+  background: var(--blue);
+}
+/* 页头说明：给标题和内容之间加一层，避免「标题直接压着列表」。 */
+.page-lede {
+  max-width: 56ch;
+  margin: -10px 0 26px;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1.7;
 }
 h3 {
-  margin: 22px 0 10px;
-  font-size: 1.1rem;
+  margin: 26px 0 10px;
+  font-size: 1.18rem;
+  font-weight: 600;
+  letter-spacing: -0.005em;
 }
 h4 {
   margin: 8px 0;
@@ -136,7 +197,12 @@ p {
   overflow-wrap: anywhere;
 }
 a {
-  color: var(--blue);
+  color: var(--ink);
+  text-decoration-color: var(--border);
+  text-underline-offset: 2px;
+}
+a:hover {
+  text-decoration-color: currentColor;
 }
 button,
 select,
@@ -150,22 +216,24 @@ select {
   margin: 1px 0;
   min-height: 32px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface);
   padding: 3px 10px;
   cursor: pointer;
   font-size: 0.9rem;
+  transition:
+    background-color var(--dur) ease,
+    border-color var(--dur) ease;
 }
 button:hover:enabled,
 button[aria-pressed="true"] {
-  color: var(--blue);
   background: var(--active);
 }
 button.primary {
-  color: var(--on-blue);
-  background: var(--blue);
-  border-color: var(--blue);
-  font-weight: 650;
+  color: var(--canvas);
+  background: var(--ink);
+  border-color: var(--ink);
+  font-weight: 600;
 }
 button.danger {
   color: var(--danger);
@@ -174,9 +242,9 @@ button.link-button {
   padding-left: 0;
   min-height: 30px;
   border-color: transparent;
-  color: var(--blue);
+  color: var(--ink);
   background: transparent;
-  font-weight: 650;
+  font-weight: 600;
   text-align: left;
 }
 button:disabled {
@@ -185,7 +253,20 @@ button:disabled {
 }
 input,
 progress {
-  accent-color: var(--blue);
+  accent-color: var(--ink);
+}
+/* 两级焦点反馈：
+   - 鼠标点击后也要知道「我刚才点的是这个」，给一道 1px 的赭石浅边；
+   - 键盘 Tab 导航时给 2px 实边，因为此时没有别的线索说明位置。
+   两者都用 outline，不占布局，不推挤内容。 */
+button:focus,
+select:focus,
+input:focus,
+textarea:focus,
+summary:focus,
+a:focus {
+  outline: 1px solid color-mix(in srgb, var(--blue) 45%, transparent);
+  outline-offset: 2px;
 }
 :focus-visible {
   outline: 2px solid var(--blue);
@@ -202,7 +283,7 @@ textarea {
   min-width: 0;
   padding: 7px 9px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface);
 }
 textarea {
@@ -214,11 +295,12 @@ summary {
   padding: 3px 6px;
 }
 article {
-  background: var(--surface);
+  background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  margin: 10px 0;
-  padding: 13px 16px;
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  margin: 12px 0;
+  padding: 16px 20px;
   overflow-wrap: anywhere;
 }
 [role="alert"]:not(:empty) {
@@ -257,14 +339,78 @@ article {
 }
 .continue-study,
 .settings-group {
-  padding: 12px 17px 17px;
+  padding: 18px 22px 20px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  margin: 14px 0;
+  border-radius: 12px;
+  background: var(--raised);
+  box-shadow: var(--shadow-sm);
+  margin: 24px 0;
+}
+.continue-study {
+  position: relative;
+}
+.continue-study::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 18px;
+  bottom: 18px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--blue);
 }
 .continue-study button {
   margin-top: 8px;
+}
+/* 设置卡片内部：段落之间要有呼吸，否则一组设置看起来像一坨文字。 */
+.settings-group > p {
+  margin: 10px 0;
+}
+/* 用一条 1px 线把设置切成几组，比加内边距更能说明「这是两件事」。 */
+.settings-divider {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 18px 0 16px;
+}
+/* 空状态提示：说明「这里暂时没有」，不是内容，不该用正文色。 */
+.empty-hint {
+  margin: 8px 0 4px;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+/* 辅助说明：退到次要层级，不与设置项争视线。 */
+.settings-hint {
+  margin: 10px 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.65;
+}
+/* 处理中心：一节课的标题行、处理详情和操作收进同一个框里。
+   否则同一节课被画成「有框的卡片 + 裸的折叠行」，看起来像两件事。 */
+.lesson-entry {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
+  margin: 12px 0;
+  padding-bottom: 12px;
+  overflow: hidden;
+}
+/* 框内的卡片不再自己画框，只留内边距。 */
+.lesson-entry > article {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 16px 20px 8px;
+}
+.lesson-entry > .processing-details {
+  margin: 0;
+  padding: 0 20px;
+}
+.lesson-entry > button {
+  margin: 8px 20px 0;
 }
 .continue-study h3,
 .settings-group h3 {
@@ -330,8 +476,20 @@ article {
   height: 40px;
 }
 .reading-column {
-  max-width: 76ch;
+  max-width: 62ch;
   line-height: 1.65;
+}
+/* 双字体系统，与 Claude 的做法一致：
+   读的段落（笔记正文、转录）用衬线，一屏里只有一处是「书」；
+   控件、标签、按钮保持无衬线，它们不是拿来读的。
+   衬线正文的行高比无衬线要松一点，中文尤其。 */
+.reading-column p,
+.study-note-text,
+.transcript-paragraph {
+  font-family: "Anthropic Serif", "Anthropic Serif Web Text", "Source Serif 4",
+    Georgia, "Noto Serif SC", serif;
+  line-height: 1.78;
+  letter-spacing: 0.001em;
 }
 .transcript-search {
   flex: 1 1 14ch;
@@ -344,7 +502,7 @@ article {
   padding: 13px 4px;
 }
 .transcript-paragraph small {
-  font-weight: 650;
+  font-weight: 600;
 }
 .segment-controls {
   margin-block: 10px;
@@ -356,7 +514,9 @@ article {
   text-decoration-color: var(--blue);
 }
 .timestamp {
+  font-family: "Anthropic Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
 }
 .asset-preview,
 figure img {
@@ -378,7 +538,7 @@ figure img {
 .workspace-drawer {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 12px 15px;
   color: var(--ink);
   overflow-y: auto;
@@ -399,7 +559,9 @@ figure img {
   max-height: calc(100vh - 20px);
 }
 .workspace-drawer::backdrop {
-  background: rgb(28 33 42 / 0.55);
+  /* 第一行给不认识 color-mix 的 WebView2 兜底；第二行跟随主题。 */
+  background: rgb(20 20 19 / 0.55);
+  background: color-mix(in srgb, var(--canvas) 55%, #000);
 }
 .panel-heading h3 {
   margin: 0;
@@ -450,5 +612,11 @@ figure img {
   button[aria-pressed="true"] {
     font-weight: 700;
     text-decoration: underline;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 1ms !important;
   }
 }
