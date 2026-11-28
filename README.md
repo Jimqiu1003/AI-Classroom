@@ -39,7 +39,7 @@ Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相�
 
 ## 当前版本状态
 
-当前源码版本为 **2.0-rc1**（应用版本 `2.0.0-rc.1`）。
+当前源码版本为 **2.0-rc2**（应用版本 `2.0.0-rc.2`）。
 
 - 课堂笔记按主题组织并优先展示作业。知识点可直接发起答疑或复制精选上下文。
 - 转录支持阅读版、原始识别和人工修订，来源仍可定位到录音时间或课件页码。
@@ -58,17 +58,13 @@ Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相�
 
 ## 项目位置
 
-默认开发机路径：
-- 项目总目录：`D:\01_MyProjects\AI Classroom`
-- 代码工作区：`D:\01_MyProjects\AI Classroom\AI Classroom-workspace`
-- 本机运行数据：`D:\01_MyProjects\AI Classroom\AI Classroom Data`
-- 安装与验收环境：`D:\01_MyProjects\AI Classroom\AI Classroom Lab`
+仓库本身是一个工作区：`apps/` 是桌面应用，`workers/` 是 Python 推理 Worker，`crates/` 是存储与领域逻辑，`tests/` 是集成与端到端测试。
 
-完整目录规范见 [AGENTS.md](AGENTS.md)。源码不得依赖上述开发机绝对路径；发布版数据位置应由应用配置解析。
+课堂库、模型与 Worker 环境保存在仓库之外的独立目录，由应用配置解析。源码不得依赖开发机绝对路径；发布版的数据位置由 `CLASSROOM_DATA` 环境变量或应用配置决定。目录约定见 [AGENTS.md](AGENTS.md)。
 
 ## 安装与模型配置
 
-2.0-rc1 请使用下方构建命令生成的 Windows x64 统一安装包。同一个安装包可首次安装，也可原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务，再关闭应用。已发布的旧版仍可从 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2) 获取。
+2.0-rc2 请使用下方构建命令生成的 Windows x64 统一安装包。同一个安装包可首次安装，也可原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务，再关闭应用。已发布的旧版仍可从 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2) 获取。
 
 原位升级沿用已有安装位置。课堂数据和模型存放于独立数据目录。模型和 GPU Worker 环境需单独配置，见 [验收与模型下载](docs/product/验收与模型下载.md) 和 [云端 Provider 与隐私规则](docs/product/cloud-providers.md)。
 
@@ -116,6 +112,7 @@ npm --prefix apps/desktop ci
 - [模型基准测试计划](docs/testing/benchmark.md)：WER、DER、RTF、显存和真实课堂评估。
 - [云端 Provider 与隐私](docs/product/cloud-providers.md)：授权、最小化发送、密钥与 Provider 适配。
 - [开发工作流](docs/development/workflow.md)：分支、PR、测试和 Agent 协作。
+- [变更记录](CHANGELOG.md)：每个版本的用户可感知变更。
 - [架构决策记录索引](docs/decisions/README.md)：关键决策及其原因。
 
 ## 许可证
