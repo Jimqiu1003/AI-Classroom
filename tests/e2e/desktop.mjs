@@ -365,11 +365,10 @@ try {
     (await invoke("catalog")).lessons[0].edits["speaker-test"],
     "老师",
   );
-  await invoke("enqueue", { id: lesson.id });
-  await assert.rejects(
-    invoke("archive_lesson", { id: lesson.id, archive: true }),
-    /课堂正在/,
-  );
+  // Open the meter before starting the run. The synthetic worker reports four
+  // progress events in about four seconds and then fails; on a hosted runner the
+  // UI work below takes longer than that, so a run started first can finish
+  // before the first sample is read.
   await until(
     () =>
       evaluate(
@@ -379,6 +378,11 @@ try {
   );
   await evaluate(
     "[...document.querySelectorAll('summary')].find(e => e.textContent.includes('处理详情')).click()",
+  );
+  await invoke("enqueue", { id: lesson.id });
+  await assert.rejects(
+    invoke("archive_lesson", { id: lesson.id, archive: true }),
+    /课堂正在/,
   );
   const seen = [];
   await until(async () => {
