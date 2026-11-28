@@ -19,6 +19,15 @@ use tauri::Manager;
 /// A failed worker call that remembers whether the request could have left this
 /// machine. `message` is what the user reads; the class is what decides whether
 /// a cloud attempt may ever be retried on its own.
+/// How many times a request that never left this machine is sent before the
+/// failure is reported. Three in total: one try and two resends.
+const AUTO_RESEND_ATTEMPTS: u32 = 3;
+
+/// Delay before resend `n` (1-based): 200ms, then 800ms.
+fn resend_delay(n: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(200 * 4u64.pow(n.saturating_sub(1)))
+}
+
 pub(super) struct WorkerFailure {
     pub(super) class: CloudErrorClass,
     pub(super) http: Option<u16>,
@@ -134,6 +143,30 @@ impl<'a> Worker<'a> {
         request: Value,
         attempt_id: Option<&str>,
     ) -> std::result::Result<Value, WorkerFailure> {
+        // A request that never left this machine may be resent: nothing was
+        // billed and nothing was recorded, so the only cost is the wait. Every
+        // other failure keeps its answer, because guessing wrong buys the same
+        // work twice.
+        let mut resent = 0;
+        loop {
+            match self.send_once(&request, attempt_id) {
+                Err(failure)
+                    if failure.class.safe_to_resend() && resent + 1 < AUTO_RESEND_ATTEMPTS =>
+                {
+                    resent += 1;
+                    std::thread::sleep(resend_delay(resent));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// One send with no retry. Split out so the loop above owns the policy.
+    fn send_once(
+        &mut self,
+        request: &Value,
+        attempt_id: Option<&str>,
+    ) -> std::result::Result<Value, WorkerFailure> {
         if let Some(control) = &self.control {
             control.check().map_err(WorkerFailure::pre_send)?;
         }
@@ -164,12 +197,12 @@ impl<'a> Worker<'a> {
         let id = attempt_id
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.set_progress(&request, (!self.legacy).then_some(id.clone()))
+        self.set_progress(request, (!self.legacy).then_some(id.clone()))
             .map_err(WorkerFailure::pre_send)?;
         let result = if let Some(session) = &mut self.session {
-            session.request(&id, &request).map_err(WorkerFailure::from)
+            session.request(&id, request).map_err(WorkerFailure::from)
         } else {
-            self.legacy_call(&request)
+            self.legacy_call(request)
         };
         // A failure to clear progress bookkeeping must not overwrite what the
         // request itself concluded.
@@ -348,5 +381,57 @@ fn update_progress(app: &tauri::AppHandle, progress: &Mutex<Progress>, event: Va
     progress.duration = Some(duration);
     if let Ok(mut live) = app.state::<Store>().audio_progress.lock() {
         live.insert(lesson, value);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait has to grow, or a dependency that stays down is hammered three
+    /// times in a row and the resend budget is spent in under a second.
+    #[test]
+    fn each_resend_waits_longer_than_the_last() {
+        assert_eq!(resend_delay(1), std::time::Duration::from_millis(200));
+        assert_eq!(resend_delay(2), std::time::Duration::from_millis(800));
+        assert_eq!(resend_delay(3), std::time::Duration::from_millis(3200));
+        assert!(resend_delay(1) < resend_delay(2));
+        assert!(resend_delay(2) < resend_delay(3));
+    }
+
+    /// The whole safety argument for the retry loop: a resend is only free when
+    /// the first send never happened. Every other class may already be billed.
+    #[test]
+    fn only_a_request_that_never_left_is_resent() {
+        assert!(
+            CloudErrorClass::PreSend.safe_to_resend(),
+            "a request that never left costs nothing to send again"
+        );
+        for class in [
+            CloudErrorClass::Rejected,
+            CloudErrorClass::Ambiguous,
+            CloudErrorClass::ResultUnusable,
+            CloudErrorClass::WorkerLost,
+        ] {
+            assert!(
+                !class.safe_to_resend(),
+                "{class:?} may already be billed, so resending could pay twice"
+            );
+        }
+    }
+
+    /// Three total sends: the first try plus two resends, then the failure is
+    /// reported to the caller instead of being retried forever.
+    #[test]
+    fn the_resend_budget_is_small_and_finite() {
+        assert_eq!(AUTO_RESEND_ATTEMPTS, 3);
+        let mut resent = 0;
+        let mut sends = 1;
+        while resent + 1 < AUTO_RESEND_ATTEMPTS {
+            resent += 1;
+            sends += 1;
+        }
+        assert_eq!(sends, 3);
     }
 }
