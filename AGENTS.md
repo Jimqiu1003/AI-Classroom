@@ -21,7 +21,7 @@ V1 范围：
 
 - 项目总目录：`D:\01_MyProjects\AI Classroom`
 - 代码工作区：`D:\01_MyProjects\AI Classroom\AI Classroom-workspace`
-- 课堂数据位置：由应用配置解析（`CLASSROOM_DATA` 环境变量优先，其次是 `%APPDATA%\local.jim.aiclassroom\location.json`）。不要假设固定盘符；当前开发机解析到 `C:\Users\Jim\Documents\录音`。
+- 课堂数据位置：由应用配置解析（`CLASSROOM_DATA` 环境变量优先，其次是 `%APPDATA%\local.jim.aiclassroom\location.json`）。不要假设固定盘符；当前开发机解析到用户目录下的一个课堂库。
 - 本机模型与 Worker 环境：`D:\01_MyProjects\AI Classroom\AI Classroom Data\models`，独立存放，不随课堂库迁移。
 - 本机安装与验收环境：`D:\01_MyProjects\AI Classroom\AI Classroom Lab`
 

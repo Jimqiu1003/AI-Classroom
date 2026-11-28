@@ -1,120 +1,168 @@
 # AI Classroom Companion
 
-AI Classroom Companion（AI 课堂学习伴侣）是一款 Windows 学习应用。用户课后导入英文课堂录音，以及可选的 PPT、PDF 和板书照片，应用将资料整理为可查证的双语 **AI笔记**，帮助学生理解老师讲解、核对课堂要求与作业，并复习专业英语。
+把一节 60–90 分钟的英文课堂录音，变成**可回听、可核对、可修订**的双语学习笔记。
 
-## V1.0 目标
+Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 
-- 导入约 60–90 分钟课堂录音，在本机完成语音转录、说话人分离和时间对齐。
-- 理解静态课件、板书、图表和公式，并关联到相关课堂讲解。
-- 生成课堂速览、知识点、作业/要求和英语词汇等 AI笔记。
-- 允许用户回听原始录音、查看课件证据、修订转录与说话人并纠正笔记。
-- 支持按课程管理历史课堂和待办任务。
-- 支持本地答疑；云端 AI 仅在用户查看发送范围并明确授权后使用。
+[![Windows CI](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml/badge.svg)](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-2.0--rc2-informational.svg)](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V2.0-rc2)
 
-## V1.0 范围与非目标
+![学习首页](docs/images/home.png)
 
-**V1.0：**
-- Windows 11 x64 桌面应用。
-- 课后导入录音笔文件；MP3、WAV、M4A 为优先格式，其他格式以实际解码测试为准。
-- 静态 PPT、PDF、图片和板书材料。
-- 本地 AI 处理与用户授权的云端 AI。
-- 可追溯 AI笔记、人工修订、任务管理和导出。
+> English summary at the [bottom](#english).
 
-**不属于 V1.0：**
-- 实时课堂录音或实时转写。
-- 实时视频/屏幕理解。
-- macOS、iOS、Android 客户端。
-- 多用户云端协作或在线课堂平台集成。
-- 未经用户确认的自动云端上传。
+## 它解决什么
 
-## 技术架构
+课后回听一节课，多数人要花掉和上课差不多的时间，而且经常听了半天还是找不到"作业到底是什么"。
 
-当前技术基线：
-- Tauri 2、Rust、React、TypeScript、Vite。
-- 独立 Python AI Worker。
-- SQLite + 本机文件存储。
-- 本地模型与云端 Provider Adapter。
+这个应用把这段过程变成可查的：
 
-Rust 负责桌面业务协调、任务和存储；Python Worker 负责模型相关处理。模型名称、量化配置和 GPU 执行策略以真实课堂样本与目标电脑实测为准。
+**听不全** → 在本机完成语音转录、说话人分离和时间对齐。支持阅读版、原始识别和逐句修订三种视图。
 
-## 当前版本状态
+**抓不住重点** → 生成按主题组织的笔记，作业与课堂要求优先展示。知识点可以直接发起答疑。
 
-当前源码版本为 **2.0-rc2**（应用版本 `2.0.0-rc.2`）。
+**记了不敢信** → 每条结论都能回到证据：录音的秒数，或课件的页码。AI 说的和老师说的分得开。
 
-- 课堂笔记按主题组织并优先展示作业。知识点可直接发起答疑或复制精选上下文。
-- 转录支持阅读版、原始识别和人工修订，来源仍可定位到录音时间或课件页码。
-- 处理中心显示阶段和可测的转写进度，支持终止单个处理任务。课堂支持归档及恢复。
-- Windows 统一安装包会检测已有安装并沿用原安装位置和课堂库。首次打开旧课堂库时会先备份，再应用数据库迁移。
+**不想上传** → 录音默认不出本机。云端只在你看到发送范围并明确同意后使用。
 
-**已知待验收项：**
-- 真实课堂录音的 ASR 准确率和专业术语表现。
-- 目标 GPU 上的显存峰值、稳定性与完整处理时间。
-- 说话人区分和教师归属准确率。
-- PPTX、HEIC 及真实板书材料的保真度。
-- 真实云端 Provider 调用与用量记录。
-- 未预装运行环境的 Windows 安装体验，以及完整一小时课堂的复习效果。
+## 快速开始
 
-合成数据测试、模拟模型测试和真实课堂验收是不同层级，不能互相替代。详细状态见 [V1.0 验收标准](docs/product/acceptance.md)。
+### 1. 安装应用
 
-## 项目位置
+下载并运行 [2.0-rc2 安装包](https://github.com/Jimqiu1003/AI-Classroom/releases/download/V2.0-rc2/AI.Classroom.Companion.2.0.0-rc.2_x64-setup.exe)（12.4 MB）。
 
-仓库本身是一个工作区：`apps/` 是桌面应用，`workers/` 是 Python 推理 Worker，`crates/` 是存储与领域逻辑，`tests/` 是集成与端到端测试。
+同一个安装包可以首次安装，也可以原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务。
 
-课堂库、模型与 Worker 环境保存在仓库之外的独立目录，由应用配置解析。源码不得依赖开发机绝对路径；发布版的数据位置由 `CLASSROOM_DATA` 环境变量或应用配置决定。目录约定见 [AGENTS.md](AGENTS.md)。
+### 2. 准备推理环境（一次性，约 14.5 GB）
 
-## 安装与模型配置
+应用本身只有 12 MB，模型和 Python 环境需要单独准备：
 
-2.0-rc2 请使用下方构建命令生成的 Windows x64 统一安装包。同一个安装包可首次安装，也可原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务，再关闭应用。已发布的旧版仍可从 [V1.0-rc2 发布页](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V1.0-rc2) 获取。
+| 组件 | 体积 | 作用 |
+|---|---|---|
+| Qwen3-ASR-1.7B | 4.38 GB | 英文语音识别 |
+| faster-whisper-large-v3 | 2.88 GB | 备选识别方案 |
+| Qwen3-ForcedAligner-0.6B | 1.71 GB | 时间戳对齐 |
+| speaker-diarization-community-1 | 0.03 GB | 说话人分离 |
+| worker-env | 5.50 GB | Python 推理环境（含 PyTorch / CUDA） |
 
-原位升级沿用已有安装位置。课堂数据和模型存放于独立数据目录。模型和 GPU Worker 环境需单独配置，见 [验收与模型下载](docs/product/验收与模型下载.md) 和 [云端 Provider 与隐私规则](docs/product/cloud-providers.md)。
+模型下载、许可与校验说明见 [验收与模型下载](docs/product/验收与模型下载.md)。**不要从不可信镜像获取可执行文件或模型权重。**
 
-模型文件、CUDA/PyTorch 兼容性和访问许可可能随版本变化。下载前核对官方模型卡、许可证和文件校验信息；不要从不可信镜像获取可执行文件或模型权重。
+### 3. 导入课堂
 
-## 云端 AI
+打开应用 → 导入课堂 → 选择录音（MP3 / WAV / M4A），可选附上 PPT、PDF 或板书照片 → 等待处理 → 在课堂页阅读笔记、回听原音、修订转录。
 
-当前项目说明列出的 Provider 包括 DeepSeek、OpenCode Console、OpenCode Go 和 OpenAI。实际可用模型、端点、订阅权益和接口兼容性以服务商当前文档及用户账号为准。
+## 系统要求
 
-- API Key 通过 Windows 凭据管理器保存。
-- 用户必须确认本次发送范围。
-- 默认只发送完成任务所需的最小资料。
-- 不应默认上传整节原始录音或整套课件。
-- Provider 详细配置与隐私规则见 [cloud-providers.md](docs/product/cloud-providers.md)。
+| | |
+|---|---|
+| 系统 | Windows 11 x64 |
+| 显卡 | NVIDIA GPU，**开发机实测为 RTX 5060 Laptop 8 GB 显存**；更低显存配置尚未验证 |
+| 内存 | 开发机 31.6 GB，未测下限 |
+| 磁盘 | 模型与环境约 14.5 GB，另加课堂库和临时文件 |
+| 网络 | 仅云端功能需要；本地处理全程离线 |
 
-## 本地构建
+上表里的"未验证"是事实，不是保守措辞：真实课堂的显存峰值和完整处理时间还没有实测数据，见[项目状态](#项目状态)。
 
-在具备 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2 的环境中，从代码根目录执行：
+## 隐私模型
+
+- **录音默认不出本机。** 转录、说话人分离、笔记生成都在本地完成。
+- **云端需要显式授权。** 每次发送前展示将要发送的范围，只发送完成任务所需的最小材料，默认不上传整节原始录音或整套课件。
+- **API Key 存在 Windows 凭据管理器**，不落在应用配置文件里。
+- **云端请求在发出前记账。** 请求超时也不会留下空白——数据库里先有记录，再发出去。结果无法证明时标记为"未决"，**永不自动重发**，因为重发就是为同一份工作付两次钱。
+
+## 架构
+
+```
+┌─────────────────────────────────────────────────┐
+│ Tauri 2 桌面（Rust + React 19 + TypeScript）      │
+│  任务调度 · 存储 · 证据链 · GPU 通道               │
+└───────────────┬─────────────────────────────────┘
+                │ JSONL IPC（心跳 + 帧协议）
+┌───────────────▼─────────────────────────────────┐
+│ Python Worker（独立进程，可单独替换）              │
+│  ASR · 对齐 · 说话人分离 · 视觉理解 · 云端适配      │
+└─────────────────────────────────────────────────┘
+```
+
+**为什么分两段**：Rust 管业务、存储和进程生命周期，不碰模型；Python 管推理，可以独立升级而不动桌面。Worker 崩溃不会带倒应用，桌面重启也不重跑已完成的阶段。
+
+**关键设计**：
+
+- 每个阶段的产物记录**输入身份**（上游产物哈希、资料哈希、提示词摘要、模型、选项）。改动提示词只重算受影响的阶段。
+- 内容寻址的产物存储：同一份内容不会存两次，也不会被静默覆盖。
+- 处理流程是可恢复的 DAG：任意阶段崩溃，重启从该阶段继续。
+
+细节见[架构总览](docs/architecture/overview.md)与[数据契约](docs/architecture/data-contracts.md)。
+
+## 从源码构建
+
+需要 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2：
 
 ```powershell
 npm --prefix apps/desktop ci
 ./scripts/release/build-windows.ps1
 ```
 
-统一安装包输出到 `apps/desktop/src-tauri/target/release/distribution/`，构建命令也会输出 SHA-256。
+安装包输出到 `apps/desktop/src-tauri/target/release/distribution/`，构建脚本同时打印 SHA-256。
 
-构建脚本和 Worker Runtime 准备方式可能随版本调整；开始构建前先阅读仓库中的脚本和对应文档。若终端找不到链接器，请使用 x64 Native Tools Command Prompt。
+若终端找不到链接器，请使用 x64 Native Tools Command Prompt。Worker Runtime 的准备方式见脚本与[开发工作流](docs/development/workflow.md)。
 
-## 验证与测试
+## 测试与验收
 
-测试分为：
-1. 单元/静态检查。
-2. 合成资料的集成与 E2E 测试。
-3. 真实模型推理、性能和资源测试。
-4. 经授权且人工校对的真实课堂端到端验收。
+| 层级 | 内容 | 状态 |
+|---|---|---|
+| 单元与静态检查 | Rust 104 项、Python 30 项 | ✅ 进 CI |
+| 合成资料 E2E | 18 个场景，真实 WebView2 | ✅ 进 CI |
+| 发布契约 | 程序槽位、升级验证、敏感信息扫描 | ✅ 进 CI |
+| 真实模型推理 | 识别质量、延迟、显存峰值 | ⬜ 未测 |
+| 真实课堂验收 | 人工校对的端到端效果 | ⬜ 未测 |
 
-每次发布在 GitHub Release 中记录构建提交、安装包校验值和实测范围。详见 [基准测试计划](docs/testing/benchmark.md)。
+前两层每次提交都跑；**后两层需要真实课堂样本和人工校对，目前是空白**。合成数据通过不代表真实课堂可用，这两件事不能互相替代。
 
-## 文档索引
+详细的评估方法见[模型基准测试计划](docs/testing/benchmark.md)。
 
-- [AGENTS.md](AGENTS.md)：Agent 开发约定和安全边界。
-- [V1.0 验收标准](docs/product/acceptance.md)：功能范围、验收门槛和发布条件。
-- [架构总览](docs/architecture/overview.md)：组件职责、数据流和任务执行。
-- [数据契约](docs/architecture/data-contracts.md)：数据对象、证据关系和版本兼容原则。
-- [模型基准测试计划](docs/testing/benchmark.md)：WER、DER、RTF、显存和真实课堂评估。
-- [云端 Provider 与隐私](docs/product/cloud-providers.md)：授权、最小化发送、密钥与 Provider 适配。
-- [开发工作流](docs/development/workflow.md)：分支、PR、测试和 Agent 协作。
-- [变更记录](CHANGELOG.md)：每个版本的用户可感知变更。
-- [架构决策记录索引](docs/decisions/README.md)：关键决策及其原因。
+## 项目状态
+
+当前 `2.0-rc2`。**这是预发布版本**，还不是可以推荐给非技术用户的正式版。
+
+已经完成：数据安全（导入失败不留残缺）、结果可追溯、云端请求不重复计费、任务不会无声卡死、Worker 失联可发现。
+
+尚未完成：
+
+- **真实课堂的识别质量、首字延迟、显存占用没有实测数据**——这是正式发布的前置条件。
+- 安装包未签名。
+- 云端供应商的真实调用只在开发环境验证过，CI 里没有凭据。
+- 模型与 Worker 环境仍和课堂库混在同一目录，备份会一并复制 14.5 GB（已列[下一阶段计划](https://github.com/Jimqiu1003/AI-Classroom/issues/12)）。
+
+## 文档
+
+- [变更记录](CHANGELOG.md)：每个版本的用户可感知变更
+- [架构总览](docs/architecture/overview.md)：组件职责、数据流、任务执行
+- [数据契约](docs/architecture/data-contracts.md)：数据对象、证据关系、版本兼容
+- [云端 Provider 与隐私](docs/product/cloud-providers.md)：授权、最小发送、密钥管理
+- [模型基准测试计划](docs/testing/benchmark.md)：WER、DER、RTF、显存
+- [验收标准](docs/product/acceptance.md)：功能范围与发布门槛
+- [开发工作流](docs/development/workflow.md)：分支、PR、测试
+- [架构决策记录](docs/decisions/README.md)：关键选择及原因
+- [Agent 开发约定](AGENTS.md)：安全边界与协作规则
 
 ## 许可证
 
-许可证文件以仓库根目录 `LICENSE` 为准。若仓库尚未提供 LICENSE，不应仅凭 README 推断项目已采用某种开源许可证。
+[Apache License 2.0](LICENSE)。
+
+---
+
+## English
+
+**AI Classroom Companion** turns a 60–90 minute English class recording into bilingual study notes you can verify.
+
+Import the audio (plus optional slides, PDFs or whiteboard photos). Everything — transcription, speaker diarization, alignment, note generation — runs **on your machine**. Each conclusion links back to the audio timestamp or the slide it came from, so AI output and the teacher's actual words stay distinguishable.
+
+**Status: `2.0-rc2`, pre-release.** The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, and a cloud request ledger that refuses to retry anything it cannot prove was never sent. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, and the installer is unsigned.
+
+**Requirements**: Windows 11 x64, NVIDIA GPU (tested on 8 GB VRAM), ~14.5 GB for models and the Python environment.
+
+Build from source with `npm --prefix apps/desktop ci` followed by `./scripts/release/build-windows.ps1`. Tests: 104 Rust, 30 Python, 18 end-to-end scenarios — all in CI.
+
+Licensed under Apache 2.0.
