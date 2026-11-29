@@ -201,24 +201,75 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     result
 }
 
-fn job_directory(root: &Path, id: &str, version: &str) -> Result<PathBuf> {
+fn directory_entries(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// Any installed version or an unfinished download counts. A half-downloaded
+/// 4 GB model left in the old location must not become invisible, because the
+/// user would have to fetch it again to get the same bytes.
+fn holds_models(models: &Path) -> bool {
+    // Models placed by hand live in a flat `models/<name>/`, which the worker
+    // reads when no version is active. Ignoring that layout would make an
+    // existing 14.5 GB store look empty.
+    MODEL_NAMES.iter().any(|name| models.join(name).is_dir())
+        || directory_entries(&models.join(".versions"))
+            .iter()
+            .any(|id| {
+                directory_entries(id)
+                    .iter()
+                    .any(|version| version.join(MANIFEST).is_file())
+            })
+        || directory_entries(&models.join(".downloads"))
+            .iter()
+            .any(|job| job.join(MANIFEST).is_file())
+}
+
+/// Weights belong to the application, not to one classroom library: changing the
+/// library must not cost another 14.5 GB of downloads. An existing install that
+/// still keeps its models inside the active library is adopted where it is until
+/// the user moves it — a store that is half visible is worse than one that has
+/// not been migrated yet.
+pub(super) fn resolve(shared: PathBuf, library: &Path) -> (PathBuf, Option<String>) {
+    let legacy = library.join("models");
+    if legacy != shared && !holds_models(&shared) && holds_models(&legacy) {
+        return (
+            legacy.clone(),
+            Some(format!(
+                "模型仍在课堂库内：{}。换课堂库会重新下载，建议迁移到共享模型库 {}。",
+                legacy.display(),
+                shared.display()
+            )),
+        );
+    }
+    (shared, None)
+}
+
+/// Opening a library creates its root, but nothing has ever created the shared
+/// store, so the first download has to make its own parent.
+fn ensure_store(models: &Path) -> Result<()> {
+    fs::create_dir_all(models).map_err(err)?;
+    directory(models)
+}
+
+fn job_directory(models: &Path, id: &str, version: &str) -> Result<PathBuf> {
     if !MODEL_NAMES.contains(&id) || !version_ok(version) {
         return Err("模型名称或版本无效".into());
     }
-    Ok(root
-        .join("models/.downloads")
-        .join(format!("{id}--{version}")))
+    Ok(models.join(".downloads").join(format!("{id}--{version}")))
 }
 
-fn installed_directory(root: &Path, id: &str, version: &str) -> PathBuf {
-    root.join("models/.versions").join(id).join(version)
+fn installed_directory(models: &Path, id: &str, version: &str) -> PathBuf {
+    models.join(".versions").join(id).join(version)
 }
 
-fn enqueue(root: &Path, manifest: &Manifest) -> Result<()> {
+fn enqueue(models: &Path, manifest: &Manifest) -> Result<()> {
     manifest.validate()?;
-    directory(&root.join("models"))?;
-    directory(&root.join("models/.downloads"))?;
-    let job = job_directory(root, &manifest.id, &manifest.version)?;
+    ensure_store(models)?;
+    directory(&models.join(".downloads"))?;
+    let job = job_directory(models, &manifest.id, &manifest.version)?;
     directory(&job)?;
     let path = job.join(MANIFEST);
     if path.exists() {
@@ -248,9 +299,9 @@ fn read_status(job: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
+fn next_download(models: &Path) -> Result<Option<(PathBuf, Manifest)>> {
     let mut next: Option<(u64, PathBuf, Manifest)> = None;
-    for entry in fs::read_dir(root.join("models/.downloads")).map_err(err)? {
+    for entry in fs::read_dir(models.join(".downloads")).map_err(err)? {
         let entry = entry.map_err(err)?;
         let job = entry.path();
         let status = read_status(&job);
@@ -260,7 +311,7 @@ fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
         let Ok(manifest) = Manifest::load(&job.join(MANIFEST)) else {
             continue;
         };
-        if job != job_directory(root, &manifest.id, &manifest.version)? {
+        if job != job_directory(models, &manifest.id, &manifest.version)? {
             continue;
         }
         let queued_at = status["queued_at"].as_u64().unwrap_or_default();
@@ -274,12 +325,13 @@ fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
     Ok(next.map(|(_, job, manifest)| (job, manifest)))
 }
 
-fn transfer(root: &Path, manifest: &Manifest, pause: &AtomicBool) -> Result<()> {
-    let job = job_directory(root, &manifest.id, &manifest.version)?;
-    let versions = root.join("models/.versions");
+fn transfer(models: &Path, manifest: &Manifest, pause: &AtomicBool) -> Result<()> {
+    ensure_store(models)?;
+    let job = job_directory(models, &manifest.id, &manifest.version)?;
+    let versions = models.join(".versions");
     directory(&versions)?;
     directory(&versions.join(&manifest.id))?;
-    let installed = installed_directory(root, &manifest.id, &manifest.version);
+    let installed = installed_directory(models, &manifest.id, &manifest.version);
     if installed.exists() {
         directory(&installed)?;
         let actual = Manifest::load(&installed.join(MANIFEST))?;
@@ -405,7 +457,7 @@ fn launch(app: tauri::AppHandle, manifest: Manifest) -> Result<()> {
     let state = app.state::<Store>();
     let active = state.model_jobs.lock().map_err(err)?;
     if !active.contains_key(&manifest.key()) {
-        enqueue(&state.root, &manifest)?;
+        enqueue(&state.models, &manifest)?;
     }
     drop(active);
     schedule(app)
@@ -417,7 +469,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
     if !active.is_empty() {
         return Ok(());
     }
-    let Some((job, manifest)) = next_download(&state.root)? else {
+    let Some((job, manifest)) = next_download(&state.models)? else {
         return Ok(());
     };
     save_json(&job.join("status.json"), &json!({"state":"running"}))?;
@@ -427,7 +479,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
     drop(active);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        let outcome = transfer(&state.root, &manifest, &pause);
+        let outcome = transfer(&state.models, &manifest, &pause);
         let status = match outcome {
             Ok(()) => json!({"state":"verified"}),
             Err(_) if pause.load(Ordering::Relaxed) => json!({"state":"paused"}),
@@ -448,7 +500,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
 
 #[tauri::command]
 pub(super) fn pause_model_download(state: State<Store>, id: String, version: String) -> Result<()> {
-    let job = job_directory(&state.root, &id, &version)?;
+    let job = job_directory(&state.models, &id, &version)?;
     let key = format!("{id}--{version}");
     let active = state.model_jobs.lock().map_err(err)?;
     if let Some(pause) = active.get(&key) {
@@ -468,7 +520,7 @@ pub(super) fn resume_model_download(
     version: String,
 ) -> Result<()> {
     let state = app.state::<Store>();
-    let path = job_directory(&state.root, &id, &version)?.join(MANIFEST);
+    let path = job_directory(&state.models, &id, &version)?.join(MANIFEST);
     let manifest = Manifest::load(&path)?;
     if manifest.id != id || manifest.version != version {
         return Err("已保存的下载清单与任务不符".into());
@@ -487,7 +539,7 @@ pub(super) async fn activate_model(
         if !MODEL_NAMES.contains(&id.as_str()) || !version_ok(&version) {
             return Err("模型名称或版本无效".into());
         }
-        let installed = installed_directory(&state.root, &id, &version);
+        let installed = installed_directory(&state.models, &id, &version);
         let manifest = Manifest::load(&installed.join(MANIFEST))?;
         if manifest.id != id || manifest.version != version {
             return Err("安装清单与请求不符".into());
@@ -510,7 +562,7 @@ pub(super) async fn activate_model(
         {
             return Err("请等队列中的任务完成后再切换模型".into());
         }
-        let active = state.root.join("models/.active");
+        let active = state.models.join(".active");
         directory(&active)?;
         save_json(
             &active.join(format!("{id}.json")),
@@ -523,7 +575,7 @@ pub(super) async fn activate_model(
 
 #[tauri::command]
 pub(super) fn model_jobs(state: State<Store>) -> Result<Vec<Value>> {
-    let jobs = state.root.join("models/.downloads");
+    let jobs = state.models.join(".downloads");
     let entries = match fs::read_dir(jobs) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -536,18 +588,18 @@ pub(super) fn model_jobs(state: State<Store>) -> Result<Vec<Value>> {
         let Ok(manifest) = Manifest::load(&job.join(MANIFEST)) else {
             continue;
         };
-        if job != job_directory(&state.root, &manifest.id, &manifest.version)? {
+        if job != job_directory(&state.models, &manifest.id, &manifest.version)? {
             continue;
         }
         let status = read_status(&job);
-        let installed = installed_directory(&state.root, &manifest.id, &manifest.version)
+        let installed = installed_directory(&state.models, &manifest.id, &manifest.version)
             .join(MANIFEST)
             .is_file();
         let running = active.contains_key(&manifest.key());
         let selected: Value = File::open(
             state
-                .root
-                .join("models/.active")
+                .models
+                .join(".active")
                 .join(format!("{}.json", manifest.id)),
         )
         .ok()
@@ -661,5 +713,124 @@ mod tests {
         assert!(verify_installed(Path::new("."), &definition)
             .unwrap_err()
             .contains("config.json"));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("classroom-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    /// An installed version is one directory with the manifest inside, which is
+    /// all the legacy scan is allowed to trust.
+    fn install(models: &Path, definition: &Manifest) {
+        let directory = installed_directory(models, &definition.id, &definition.version);
+        fs::create_dir_all(&directory).unwrap();
+        save_json(&directory.join(MANIFEST), definition).unwrap();
+    }
+
+    #[test]
+    fn models_are_stored_in_the_shared_directory_with_the_same_layout() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, shared.join("models"));
+        assert!(
+            message.is_none(),
+            "an empty store needs no migration notice"
+        );
+
+        let definition = manifest("1.0", b"weights");
+        enqueue(&models, &definition).unwrap();
+        assert_eq!(
+            job_directory(&models, &definition.id, "1.0").unwrap(),
+            models
+                .join(".downloads")
+                .join("faster-whisper-small.en--1.0"),
+        );
+        assert_eq!(
+            installed_directory(&models, &definition.id, "1.0"),
+            models.join(".versions").join(&definition.id).join("1.0"),
+        );
+        assert!(
+            !library.join("models").exists(),
+            "a download must not write into the classroom library"
+        );
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn an_existing_install_inside_the_library_is_adopted_where_it_is() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        let definition = manifest("1.0", b"weights");
+        install(&legacy, &definition);
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(
+            models, legacy,
+            "14.5 GB already on disk is not re-downloaded"
+        );
+        let message = message.expect("the user has to be told why the new location is empty");
+        assert!(
+            message.contains("迁移"),
+            "the notice must name the way out: {message}"
+        );
+        assert!(!shared.join("models").exists());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn a_download_started_in_the_old_location_is_not_abandoned() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        let definition = manifest("1.0", b"half downloaded");
+        enqueue(&legacy, &definition).unwrap();
+        assert!(holds_models(&legacy), "a queued download counts as content");
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, legacy);
+        assert!(message.is_some());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    /// The layout a hand-installed store uses: `<models>/<model name>/`, with no
+    /// version directory and no active pointer. The worker reads it, so the
+    /// fallback has to see it too.
+    #[test]
+    fn models_placed_by_hand_in_the_library_are_still_found() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        fs::create_dir_all(legacy.join(MODEL_NAMES[0])).unwrap();
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, legacy);
+        assert!(message.is_some());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn the_shared_store_wins_once_it_holds_models_of_its_own() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let definition = manifest("1.0", b"weights");
+        install(&library.join("models"), &definition);
+        install(&shared.join("models"), &definition);
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, shared.join("models"));
+        assert!(
+            message.is_none(),
+            "a store that already holds the shared copy has nothing to migrate"
+        );
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
     }
 }

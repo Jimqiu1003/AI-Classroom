@@ -57,8 +57,14 @@ MODEL_FILES = {
 }
 
 
-def model_folder(root, name):
-    models = root / "models"
+def model_store(req):
+    """Weights are shared by every classroom library, so a request may name that
+    store explicitly. Older callers kept them inside the library they named."""
+    shared = req.get("models")
+    return Path(shared) if shared else Path(req["root"]) / "models"
+
+
+def model_folder(models, name):
     active = models / ".active" / (name + ".json")
     if not active.is_file():
         return models / name
@@ -72,9 +78,9 @@ def model_folder(root, name):
     return models / ".versions" / name / version
 
 
-def model_status(root, name):
+def model_status(models, name):
     try:
-        folder = model_folder(root, name)
+        folder = model_folder(models, name)
     except (OSError, ValueError, KeyError, TypeError):
         return "config_error", "已启用的模型版本记录无效"
     files = list(MODEL_FILES[name])
@@ -95,11 +101,11 @@ def model_status(root, name):
     return ("missing", "缺少或未下载完整："+", ".join(missing)) if missing else ("found", "找到所需文件")
 
 
-def local_model(root, name):
-    status, detail = model_status(root,name)
+def local_model(models, name):
+    status, detail = model_status(models,name)
     if status != "found":
-        raise ValueError(f"{root / 'models' / name} · {detail}")
-    return str(model_folder(root, name))
+        raise ValueError(f"{models / name} · {detail}")
+    return str(model_folder(models, name))
 
 
 def decoder():
@@ -206,13 +212,13 @@ def write_chunk(checkpoint, key, payload):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
-def transcribe(path, root, checkpoint=None):
+def transcribe(path, models, checkpoint=None):
     engine = os.getenv("CLASSROOM_ASR", "qwen")
     if engine in {"whisper", "starter"}:
         from faster_whisper import WhisperModel
         starter = engine == "starter"
         model_name = "faster-whisper-small.en" if starter else "faster-whisper-large-v3"
-        model = WhisperModel(local_model(root, model_name),
+        model = WhisperModel(local_model(models, model_name),
                              device="cpu" if starter else "cuda",
                              compute_type="int8" if starter else "float16",
                              local_files_only=True)
@@ -220,8 +226,8 @@ def transcribe(path, root, checkpoint=None):
         return [{"start": s.start, "end": s.end, "text": s.text,
                  "words": [[w.start, w.end, w.word] for w in s.words or []]} for s in parts]
 
-    asr_model = local_model(root, "Qwen3-ASR-1.7B")
-    aligner = local_model(root, "Qwen3-ForcedAligner-0.6B")
+    asr_model = local_model(models, "Qwen3-ASR-1.7B")
+    aligner = local_model(models, "Qwen3-ForcedAligner-0.6B")
     context = (model_digest(asr_model), model_digest(aligner)) if checkpoint else None
     model = None
     segments = []
@@ -274,10 +280,10 @@ def transcribe(path, root, checkpoint=None):
     return segments
 
 
-def diarize(path, root):
+def diarize(path, models):
     import torch
     from pyannote.audio import Pipeline
-    pipe = Pipeline.from_pretrained(local_model(root,"speaker-diarization-community-1"))
+    pipe = Pipeline.from_pretrained(local_model(models,"speaker-diarization-community-1"))
     pipe.to(torch.device("cuda"))
     import numpy as np
     samples = subprocess.check_output([decoder(),"-v","error","-i",str(path),
@@ -455,14 +461,15 @@ def dispatch(req):
     if stage == "diagnostics":
         from importlib.util import find_spec
         root=Path(req["root"])
-        models = []
+        weights=model_store(req)
+        found = []
         starter = os.getenv("CLASSROOM_ASR") == "starter"
         names = ["faster-whisper-small.en"] if starter else [
             name for name in MODEL_FILES if name != "faster-whisper-small.en"
         ]
         for name in names:
-            status, detail = model_status(root,name)
-            models.append({"name":name,"status":status,"detail":detail})
+            status, detail = model_status(weights,name)
+            found.append({"name":name,"status":status,"detail":detail})
         packages = {p:bool(find_spec(p)) for p in ["torch","qwen_asr","pyannote","faster_whisper","PIL","pymupdf","pillow_heif"]}
         if starter:
             packages = {"faster_whisper": packages["faster_whisper"]}
@@ -476,7 +483,7 @@ def dispatch(req):
                     ollama_status = any(m["name"] == llm for m in json.load(response)["models"])
             except (OSError, ValueError, KeyError):
                 ollama_status = False
-        return {"modelDir":str(root/"models"),"python":sys.executable,"models":models,
+        return {"modelDir":str(weights),"python":sys.executable,"models":found,
                 "packages":packages,"ollama":ollama_status}
     if stage == "tutor":
         prompt = "根据以下课堂材料分步答疑，中文解释并保留英文术语。材料："+req["context"]+"\n问题："+req["question"]
@@ -488,10 +495,11 @@ def dispatch(req):
         return summarize_lesson(req["lesson"])
     asset = req["asset"]
     path,root = Path(asset["path"]),Path(req["root"])
+    models=model_store(req)
     if stage == "verify":
         rows=req["lesson"]["results"][asset["id"]+"/asr"]
         mode=os.getenv("CLASSROOM_REVIEW","enhanced")
-        if mode=="off" or not (model_folder(root, "faster-whisper-large-v3") / "model.bin").is_file():
+        if mode=="off" or not (model_folder(models, "faster-whisper-large-v3") / "model.bin").is_file():
             return {"status":"未运行复核","alternatives":{}}
         selected=[]
         for i,row in enumerate(rows):
@@ -502,7 +510,7 @@ def dispatch(req):
         alternatives={}
         if selected:
             from faster_whisper import WhisperModel
-            verifier=WhisperModel(local_model(root,"faster-whisper-large-v3"),device="cuda",compute_type="float16",local_files_only=True)
+            verifier=WhisperModel(local_model(models,"faster-whisper-large-v3"),device="cuda",compute_type="float16",local_files_only=True)
             with tempfile.TemporaryDirectory() as tmp:
                 sample=str(Path(tmp)/"review.wav")
                 for index,row in selected:
@@ -518,16 +526,16 @@ def dispatch(req):
             sample = str(Path(tmp)/"review.wav")
             subprocess.run([decoder(),"-v","error","-ss",str(segment["start"]),"-i",str(path),
                             "-t",str(segment["end"]-segment["start"]),"-ac","1","-ar","16000",sample],check=True)
-            model = WhisperModel(local_model(root,"faster-whisper-large-v3"),device="cuda",compute_type="float16",local_files_only=True)
+            model = WhisperModel(local_model(models,"faster-whisper-large-v3"),device="cuda",compute_type="float16",local_files_only=True)
             output,_ = model.transcribe(sample,language="en")
             return " ".join(s.text.strip() for s in output)
     if stage == "asr":
         checkpoint = checkpoint_directory(root, req.get("run_id"), asset["id"]) if (
             req.get("run_id") and os.getenv("CLASSROOM_ASR", "qwen") == "qwen"
         ) else None
-        return transcribe(path, root, checkpoint)
+        return transcribe(path, models, checkpoint)
     if stage == "speakers":
-        return diarize(path,root)
+        return diarize(path,models)
     if stage == "vision":
         # Pages are rendered into a staging directory and published with a single
         # rename, so an interrupted run never leaves half a lesson of previews in

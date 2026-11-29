@@ -21,7 +21,7 @@
 └──────────────────────────────────────────────────────────────┘
         │
         ├── ① Global Database
-        │     %LOCALAPPDATA%\AI Classroom\classroom.db
+        │     <app_local_data_dir>\classroom.db
         │     唯一权威业务数据源
         │     登记所有 Library、课堂、资产、笔记、转录、任务
         │
@@ -31,8 +31,8 @@
         │     <library>/derived/…   （可再生）
         │
         ├── ③ Global Model Store                 ← 全局共享
-        │     %LOCALAPPDATA%\AI Classroom\models\{.versions,.downloads,.active}
-        │     %LOCALAPPDATA%\AI Classroom\models\runtimes\{python,ffmpeg}
+        │     <app_local_data_dir>\models\{.versions,.downloads,.active}
+        │     <app_local_data_dir>\models\runtimes\{python,ffmpeg}
         │
         ├── ④ Cache & Temporary Store            ← 可删
         │     <library>/cache/stages/

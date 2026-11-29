@@ -47,7 +47,7 @@ directory(&root.join("models"))?;
 ## 2. 目录契约
 
 ```
-%LOCALAPPDATA%\AI Classroom\models\        ← 默认根（可由用户改）
+<app_local_data_dir>\models\                ← 默认根（可由用户改）
 ├── .classroom-model.json                  # 全局 Manifest
 ├── .versions/
 │   ├── qwen3-asr-1.7b/

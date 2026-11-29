@@ -18,7 +18,7 @@
 | 4 | Library Data Root | 用户选择（默认 `%USERPROFILE%\Documents\录音`） | **是** | 是（整体） | 否 | 否 |
 | 5 | Object Store | `<Library>\objects\` | 否（随 Library） | **是** | 零引用+确认 | 否 |
 | 6 | Artifact Store | `<Library>\artifacts\` | 否 | **是** | 随课堂 | 否 |
-| 7 | Global Model Store | `<AppData>\models\` | **是** | 否 | 无租约 | **是** |
+| 7 | Global Model Store | `<app_local_data_dir>\models\` | **是** | 否 | 无租约 | **是** |
 | 8 | Runtime Store | `<AppData>\models\runtimes\` | 随模型根 | 否 | 未使用 | **是** |
 | 9 | Cache Store | `<Library>\cache\` | 否 | 否 | **随时** | 否 |
 | 10 | Staging | `<Library>\staging\` | 否 | 否 | 启动时 | 否 |
@@ -31,7 +31,7 @@
 ## 2. 完整目录树
 
 ```
-%LOCALAPPDATA%\AI Classroom\                      ← ② Global App Data
+<app_local_data_dir>\                                ← ② Global App Data（Tauri 决定）
 ├── classroom.db                                  ← ③ 唯一权威库（Q1 待定）
 ├── classroom.db-wal                              ← 运行时存在
 ├── classroom.db-shm
@@ -91,6 +91,19 @@ models/  14.5 GB           → 移出到 AppData
 - **内容**：数据库、模型、全局日志、界面偏好
 - **可删吗**：不能。删掉等于丢失所有课堂索引
 - **不进库备份的部分**：`prefs.json`（界面偏好，重建成本极低）
+
+### 关于 `<app_local_data_dir>`
+
+Tauri 的 `app_local_data_dir()` 由 `tauri.conf.json` 的 `identifier` 决定，**不是产品名**。
+
+本项目 `identifier` 是 `local.jim.aiclassroom`，因此实际路径为：
+
+```
+C:\Users\<用户>\AppData\Local\local.jim.aiclassroom\
+```
+
+文档早期写的是 `%LOCALAPPDATA%\AI Classroom\`，与实现不符，已更正为符号形式。
+若要改成产品名目录，需要同时改 `identifier` 并接受一次路径迁移（现有用户的数据要搬）。
 
 ### ③ Global Database
 

@@ -264,6 +264,33 @@ git tag 若存在，必须等于 "v" + 产品版本
 
 **✅ 已实现**：`scripts/release/check-versions.ps1`，含正向与负向测试。人工 review 拦不住这类漂移——它已经发生过两次（`2.0.0rc2`、`V2.0-rc2`）。
 
+### Q26. 模型根是 junction 时无法下载/激活（既有缺陷）
+
+**[事实]** 本机 `C:\Users\Jim\Documents\录音\models` 是一个 **junction**，指向
+`D:\01_MyProjects\AI Classroom\AI Classroom Data\models`。
+
+`models.rs::directory()` 里的 `is_link` 检查会拒绝链接类型。所以**在这台机器上**，
+「下载新版本」「激活版本」这条路大概率原本就不通——手工放进去的模型能跑，但通过应用
+下载会失败。
+
+**不是本次改动引入的**，PR D 只换了根路径，没动那条安全检查。
+
+| 选项 | 说明 |
+|---|---|
+| A | 放行「模型根本身是链接」，但子项仍拒绝链接（防符号链接攻击） |
+| **B（建议）** | 查明 `directory()` 的检查原意，只对**用户可写路径**放开根目录，`.versions/` 内部仍严格 |
+
+需要确认这条检查当初是为了防什么，再决定怎么改。
+
+### Q27. 模型根目录名与产品名不一致
+
+实际是 `%LOCALAPPDATA%\local.jim.aiclassroom\`（由 `identifier` 决定），文档早期写的是
+`%LOCALAPPDATA%\AI Classroom\`。
+
+**已按实际值修正文档**（`storage-directory-contract-2.1.md`）。
+
+如果希望目录名是产品名，需要改 `identifier` 并迁移现有用户数据——成本大于收益，建议保持。
+
 ### Q25. 历史 tag 是否补别名
 
 | 选项 | 说明 |

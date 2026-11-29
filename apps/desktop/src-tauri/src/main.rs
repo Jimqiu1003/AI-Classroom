@@ -38,6 +38,10 @@ fn push_history(item: &mut Value, event: Value) {
 }
 struct Store {
     root: PathBuf,
+    /// Shared by every classroom library, so switching libraries never costs
+    /// another full set of weights.
+    models: PathBuf,
+    model_message: Option<String>,
     db: Mutex<Connection>,
     gpu: Mutex<()>,
     cpu: Mutex<()>,
@@ -90,7 +94,7 @@ fn catalog(app: tauri::AppHandle, state: State<Store>) -> Result<Value> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)?;
     Ok(
-        json!({"root":state.root,"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION"),"storage":library::status(&app, &state.storage_message)}),
+        json!({"root":state.root,"model_store":json!({"root":state.models,"message":state.model_message}),"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION"),"storage":library::status(&app, &state.storage_message)}),
     )
 }
 #[tauri::command]
@@ -690,9 +694,13 @@ fn main() {
          library::recover(&cfg,error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
+ let (models,model_message)=models::resolve(app.path().app_local_data_dir()?.join("models"),&root);
+ if let Some(note)=&model_message{eprintln!("模型库：{note}");}
  let mut db = db;
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;
+ // 资料现在按内容寻址存放在 objects/ 下；assets/ 保留给旧库里的历史课堂。
+ scope.allow_directory(root.join("objects"),true)?;
  scope.allow_directory(root.join("assets"),true)?;
  let (queue, pending)=std::sync::mpsc::channel::<String>();
  let resumed = {
@@ -717,7 +725,7 @@ fn main() {
  if let Err(error) = classroom_storage::converge_stale_attempts(&mut db, 0) {
      eprintln!("云端请求记录收敛失败：{error}");
  }
-  app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
+  app.manage(Store{root,models,model_message,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
  Ok(())
  }).on_window_event(|window,event|{
      if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop{paths,..})=event{
