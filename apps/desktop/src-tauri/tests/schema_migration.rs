@@ -37,7 +37,7 @@ fn migrates_once_and_retains_a_readable_pre_migration_snapshot() {
     save(&db, &fixture).unwrap();
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
-    assert_eq!(version(&db), 4);
+    assert_eq!(version(&db), 5);
     assert_eq!(load(&db, id).unwrap(), fixture);
     let course: String = db
         .query_row("SELECT name FROM courses", [], |row| row.get(0))

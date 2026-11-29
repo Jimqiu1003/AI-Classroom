@@ -49,7 +49,7 @@ fn imports_owned_bytes_once_and_preserves_originals_on_duplicate_failure() {
     .unwrap();
     let lesson = load(&db, &id).unwrap();
     let path = PathBuf::from(lesson["assets"][0]["path"].as_str().unwrap());
-    assert!(path.starts_with(root.join("assets/audio")));
+    assert!(path.starts_with(root.join("objects/sha256")));
     assert_eq!(lesson["assets"][0]["storage"], "owned");
     assert_eq!(fs::read(&path).unwrap(), b"synthetic audio");
 
@@ -88,13 +88,18 @@ fn recovers_interrupted_publication_without_exposing_an_incomplete_lesson() {
     let lesson = load(&db, &id).unwrap();
     let completed = PathBuf::from(lesson["assets"][0]["path"].as_str().unwrap());
     let asset = Uuid::new_v4().to_string();
-    let published = completed.parent().unwrap().join(format!("{asset}.wav"));
-    let partial = completed
-        .parent()
-        .unwrap()
-        .join(format!("{asset}.wav.partial"));
-    fs::write(&published, b"unclaimed publication").unwrap();
-    fs::write(&partial, b"incomplete").unwrap();
+
+    // A process killed mid-import leaves its intent row plus the half-written copy in
+    // staging; that path is the only one still derivable from (asset, extension).
+    let staging = fixture.0.join("staging").join(format!("{asset}.wav.partial"));
+    fs::create_dir_all(staging.parent().unwrap()).unwrap();
+    fs::write(&staging, b"incomplete").unwrap();
+    // An import abandoned before content addressing left its file under
+    // assets/<kind>/<lesson>/; recovery still has to set that one aside.
+    let legacy = fixture.0.join(format!("assets/audio/{id}"));
+    fs::create_dir_all(&legacy).unwrap();
+    let legacy = legacy.join(format!("{asset}.wav"));
+    fs::write(&legacy, b"unclaimed publication").unwrap();
     db.execute(
         "INSERT INTO source_imports VALUES (?1,?2,?3,'wav')",
         params![Uuid::new_v4().to_string(), id, asset],
@@ -103,7 +108,9 @@ fn recovers_interrupted_publication_without_exposing_an_incomplete_lesson() {
 
     recover_source_imports(&fixture.0, &db).unwrap();
     recover_source_imports(&fixture.0, &db).unwrap();
-    assert!(!published.exists() && !partial.exists());
+    assert!(!staging.exists() && !legacy.exists());
+    // The published object stays: it is content-addressed and may already be claimed
+    // by another lesson, so recovery never quarantines it.
     assert_eq!(fs::read(completed).unwrap(), b"committed");
     assert_eq!(load(&db, &id).unwrap(), lesson);
     assert_eq!(
@@ -180,6 +187,7 @@ fn external_references_are_opt_in_and_refuse_changed_or_missing_originals() {
     let asset = &lesson["assets"][0];
     assert_eq!(asset["storage"], "external");
     assert!(!root.join("assets").exists());
+    assert!(!root.join("objects").exists());
     assert_eq!(
         classroom_storage::verify_external_source(asset).unwrap(),
         Some(selected.canonicalize().unwrap())
@@ -197,7 +205,7 @@ fn external_references_are_opt_in_and_refuse_changed_or_missing_originals() {
 }
 
 #[test]
-fn a_failed_batch_quarantines_the_file_published_before_the_failure() {
+fn a_failed_batch_keeps_the_published_object_and_sets_aside_the_partial() {
     let fixture = Scratch::new();
     let root = fixture.0.join("library");
     fs::create_dir(&root).unwrap();
@@ -221,22 +229,25 @@ fn a_failed_batch_quarantines_the_file_published_before_the_failure() {
     assert!(error.contains("文件为空"), "{error}");
     assert_eq!(count(&db, "SELECT COUNT(*) FROM lessons"), 0);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM source_imports"), 0);
-    // The published copy and the incomplete partial are set aside, never deleted,
-    // and neither is left inside the catalogue directory.
+    // The batch produced no lesson, so the object it published is unreferenced — but
+    // it is named after its content and may already be shared with another lesson, so
+    // recovery only sets aside the incomplete staging copy and leaves the object to
+    // garbage collection.
     let recovery = root.join(".source-recovery");
-    assert_eq!(fs::read_dir(&recovery).unwrap().count(), 2);
-    let audio = root.join("assets/audio");
-    if audio.is_dir() {
-        for lesson in fs::read_dir(&audio).unwrap() {
-            let lesson = lesson.unwrap();
-            assert_eq!(
-                fs::read_dir(lesson.path()).unwrap().count(),
-                0,
-                "{} must not keep a published or partial file",
-                lesson.path().display()
-            );
-        }
-    }
+    assert_eq!(fs::read_dir(&recovery).unwrap().count(), 1);
+    let objects: Vec<PathBuf> = fs::read_dir(root.join("objects/sha256"))
+        .unwrap()
+        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(objects.len(), 1, "the published object must survive for GC");
+    assert_eq!(fs::read(&objects[0]).unwrap(), b"first file");
+    let staging = root.join("staging");
+    assert_eq!(
+        fs::read_dir(&staging).map(|entries| entries.count()).unwrap_or(0),
+        0,
+        "no half-written copy may be left in staging"
+    );
     assert_eq!(fs::read(&good).unwrap(), b"first file");
     assert_eq!(fs::read(&empty).unwrap(), b"");
 }

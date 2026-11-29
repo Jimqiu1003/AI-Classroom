@@ -43,7 +43,10 @@ pub fn backup_library(db: &Connection, root: &Path, destination: &Path) -> Resul
             database_sha256: digest(&snapshot)?,
             files: BTreeMap::new(),
         };
-        for directory in ["assets", "derived"] {
+        // `objects` 是内容寻址后的素材主目录（source.rs 的 object_path）；
+        // `assets` 只为旧库兼容仍然备份——迁移 PR 之前两种布局会同时存在。
+        // `staging` 是写入中间态，不进备份。
+        for directory in ["assets", "objects", "derived"] {
             let source = root.join(directory);
             if source.try_exists().map_err(err)? {
                 collect_files(root, &source, &destination, &mut manifest.files)?;
@@ -194,7 +197,9 @@ fn managed_path(path: &Path) -> bool {
             .to_str()
             .is_some_and(|name| !name.contains(':') && !name.ends_with(['.', ' '])),
         _ => false,
-    }) && (path.starts_with("assets") || path.starts_with("derived"))
+    }) && (path.starts_with("assets")
+        || path.starts_with("objects")
+        || path.starts_with("derived"))
 }
 
 fn digest(path: &Path) -> Result<String> {
