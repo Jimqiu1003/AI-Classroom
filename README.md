@@ -124,7 +124,7 @@ npm --prefix apps/desktop ci
 
 ## 项目状态
 
-当前 `2.0-rc2`。**这是预发布版本**，还不是可以推荐给非技术用户的正式版。
+最新发布 `2.0-rc2`（可下载）；源码已进入 `2.1.0-rc.1` 开发，尚未发布。**这是预发布版本**，还不是可以推荐给非技术用户的正式版。
 
 已经完成：数据安全（导入失败不留残缺）、结果可追溯、云端请求不重复计费、任务不会无声卡死、Worker 失联可发现。
 
@@ -159,7 +159,7 @@ npm --prefix apps/desktop ci
 
 Import the audio (plus optional slides, PDFs or whiteboard photos). Everything — transcription, speaker diarization, alignment, note generation — runs **on your machine**. Each conclusion links back to the audio timestamp or the slide it came from, so AI output and the teacher's actual words stay distinguishable.
 
-**Status: `2.0-rc2`, pre-release.** The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, and a cloud request ledger that refuses to retry anything it cannot prove was never sent. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, and the installer is unsigned.
+**Latest release: `2.0-rc2`. Source is on `2.1.0-rc.1`, not yet published.** The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, and a cloud request ledger that refuses to retry anything it cannot prove was never sent. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, and the installer is unsigned.
 
 **Requirements**: Windows 11 x64, NVIDIA GPU (tested on 8 GB VRAM), ~14.5 GB for models and the Python environment.
 

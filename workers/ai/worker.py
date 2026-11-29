@@ -607,7 +607,7 @@ def watch_desktop():
 
 # Kept in step with the version in workers/ai/pyproject.toml: a run record names
 # the worker build that produced an artifact, so both must move together.
-WORKER_VERSION = "2.0.0rc2"
+WORKER_VERSION = "2.1.0-rc.1"
 
 IPC_VERSION = 2
 MAX_IPC_FRAME = 32 * 1024 * 1024

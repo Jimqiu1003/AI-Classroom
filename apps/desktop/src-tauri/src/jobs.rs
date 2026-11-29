@@ -921,8 +921,8 @@ mod tests {
 
     #[test]
     fn a_run_record_names_the_worker_build_that_produced_it() {
-        let record = run_metadata("2.0.0rc1", 1200, &json!("abc"), "qwen", json!("qwen3.5:4b"));
-        assert_eq!(record["worker_version"], json!("2.0.0rc1"));
+        let record = run_metadata("2.1.0-rc.1", 1200, &json!("abc"), "qwen", json!("qwen3.5:4b"));
+        assert_eq!(record["worker_version"], json!("2.1.0-rc.1"));
         assert_eq!(record["duration_ms"], json!(1200));
         assert_eq!(record["source_sha256"], json!("abc"));
         assert_eq!(record["asr"], json!("qwen"));
