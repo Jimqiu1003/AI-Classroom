@@ -171,14 +171,15 @@ fn a_fingerprint_separates_fields_and_notices_an_attached_image() {
 }
 
 #[test]
-fn a_version_three_library_reaches_v4_and_keeps_its_history_marked_succeeded() {
+fn a_version_three_library_reaches_the_current_schema_and_keeps_its_history_marked_succeeded() {
     let scratch = Scratch::new();
     let mut db = version_three();
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
     // A second call is a no-op, not a second migration.
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
 
-    assert_eq!(version(&db), 4);
+    // v3 的老库会一路升到当前版本，中途经过 v4 的 15 列改造。
+    assert_eq!(version(&db), 5);
     assert_eq!(columns(&db), MIGRATED_COLUMNS);
     let rows: Vec<(Option<String>, i64, String, String, Option<String>)> = db
         .prepare("SELECT attempt_id, attempt_no, state, stage, provider FROM cloud_requests ORDER BY rowid")
@@ -207,7 +208,7 @@ fn a_fresh_library_and_a_migrated_one_agree_on_the_fifteen_columns() {
     let mut migrated = version_three();
     migrate_library_schema(&mut migrated, Some(&scratch.0)).unwrap();
 
-    assert_eq!(version(&fresh), 4);
+    assert_eq!(version(&fresh), 5);
     assert_eq!(columns(&fresh), MIGRATED_COLUMNS);
     assert_eq!(columns(&fresh), columns(&migrated));
 }
@@ -432,4 +433,77 @@ fn the_unsettled_list_carries_both_in_flight_and_unprovable_attempts() {
         .unwrap()
         .iter()
         .all(|attempt| attempt.attempt_id.is_some()));
+}
+
+/// 用**真实课堂库的副本**验证 v4 → 5 迁移。
+///
+/// 默认跳过：它依赖一个外部文件，仓库里不该有用户数据。
+/// 手动运行：
+///   `CLASSROOM_MIGRATION_FIXTURE=<副本路径> cargo test -- --ignored real_v4`
+///
+/// 副本必须用 SQLite 的 backup API 生成。直接复制 `.db` 会漏掉 `-wal` 里尚未
+/// 合并的事务——第一次尝试时副本读出来是 `user_version = 0`，就是这个原因。
+#[test]
+#[ignore = "needs CLASSROOM_MIGRATION_FIXTURE pointing at a copy of a real v4 library"]
+fn a_real_v4_library_migrates_and_keeps_every_row() {
+    let path = std::env::var("CLASSROOM_MIGRATION_FIXTURE")
+        .expect("CLASSROOM_MIGRATION_FIXTURE 应指向一个真实 v4 库的副本");
+
+    // fixture 是只读输入。测试改的是它的一份副本——
+    // 早先这个测试直接迁移了传入的文件，第二次跑就报"版本已是 5"。
+    let scratch = Scratch::new();
+    let working = scratch.0.join("fixture.db");
+    // fixture 应当是一个没有 -wal 伴生文件的单文件库（用 SQLite 的 backup API 生成），
+    // 所以直接复制是安全的。如果它带着 WAL，这里会读不到最新状态——
+    // 第一次尝试时我就踩过这个坑。
+    std::fs::copy(&path, &working).expect("复制 fixture 到工作目录");
+    let mut db = Connection::open(&working).expect("打开工作副本");
+
+    let start = version(&db);
+    assert_eq!(start, 4, "fixture 应当是 v4，实际 {start}");
+
+    let before: Vec<(String, String)> = db
+        .prepare("SELECT id, data FROM lessons ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+
+    migrate_library_schema(&mut db, None).expect("迁移到 5");
+
+    assert_eq!(version(&db), 5);
+
+    let after: Vec<(String, String)> = db
+        .prepare("SELECT id, data FROM lessons ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+
+    assert_eq!(before.len(), after.len(), "课堂数量必须不变");
+    assert_eq!(before, after, "迁移不得改动任何旧行，一个字都不行");
+
+    // 新表就位，但一行数据都不写——PR A 只建表。
+    let libraries: i64 = db
+        .query_row("SELECT count(*) FROM libraries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(libraries, 0, "建表不应写入任何 Library 记录");
+
+    for name in ["objects", "assets", "transcript_segments", "note_revisions", "stage_attempts"] {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "缺少表 {name}");
+    }
+
+    let integrity: String = db
+        .pragma_query_value(None, "integrity_check", |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
 }

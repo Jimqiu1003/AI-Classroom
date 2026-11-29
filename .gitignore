@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 /apps/desktop/src-tauri/runtime/
 /apps/desktop/src-tauri/gen/
+# 库 crate 的 lock 不入库：它们只影响本地构建，且会随依赖解析漂移。
+# 二进制 crate（apps/desktop/src-tauri）的 lock 仍然提交。
+crates/*/Cargo.lock

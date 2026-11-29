@@ -112,12 +112,13 @@ fn open(root: PathBuf, initialize: bool) -> Result<Library> {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let mut db = Connection::open_with_flags(dir.join("classroom.db"), flags).map_err(err)?;
+    // pragma 必须在迁移**之前**生效：迁移要在 WAL 下跑，且需要外键约束真的开着。
+    classroom_storage::configure(&db)?;
     let snapshots = root.join("backups/schema");
     classroom_storage::migrate_library_schema(
         &mut db,
         (!initialize).then_some(snapshots.as_path()),
     )?;
-    db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
     classroom_storage::recover_source_imports(&root, &db)?;
     Ok(Library {
         root,
