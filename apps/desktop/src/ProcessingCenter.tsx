@@ -39,7 +39,7 @@ export function ProcessingCenter({
         ["需处理", waiting],
         ["最近完成", finished.slice(0, 10)],
       ].map(([label, list]) => (
-        <div key={label as string}>
+        <div key={label as string} className="queue-section">
           <h3>{label as string}</h3>
           {!(list as Lesson[]).length && <p className="empty-hint">暂无课堂</p>}
           {(list as Lesson[]).map((l) => (

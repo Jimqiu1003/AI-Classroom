@@ -378,6 +378,16 @@ article {
   color: var(--muted);
   font-size: 0.92rem;
 }
+/* 卡片内最后一个元素不留多余外边距：
+   否则卡片底部会凭空多出一条空白，看起来像没填满。 */
+.settings-group > *:last-child {
+  margin-bottom: 0;
+}
+/* 处理中心的三个分组之间要比组内更松，
+   否则「暂无课堂」刚写完，下一组的标题就贴上来了。 */
+.queue-section + .queue-section {
+  margin-top: 36px;
+}
 /* 辅助说明：退到次要层级，不与设置项争视线。 */
 .settings-hint {
   margin: 10px 0;
@@ -490,6 +500,24 @@ article {
     Georgia, "Noto Serif SC", serif;
   line-height: 1.78;
   letter-spacing: 0.001em;
+}
+
+/* 深色下衬线的笔画比无衬线细，纯白正文会显得「发飘」：
+   对比压一档（16.0:1 → 14.1:1，仍远超 AA）、字距松一点，
+   长段落读起来才不刺。 */
+:root[data-theme="dark"] .reading-column p,
+:root[data-theme="dark"] .study-note-text,
+:root[data-theme="dark"] .transcript-paragraph {
+  color: #e2e1dd;
+  letter-spacing: 0.012em;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .reading-column p,
+  :root:not([data-theme="light"]) .study-note-text,
+  :root:not([data-theme="light"]) .transcript-paragraph {
+    color: #e2e1dd;
+    letter-spacing: 0.012em;
+  }
 }
 .transcript-search {
   flex: 1 1 14ch;
