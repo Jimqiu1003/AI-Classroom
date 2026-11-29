@@ -10,8 +10,23 @@ use std::{
 use uuid::Uuid;
 
 pub enum Sources {
+    /// 完整复制进课堂库。
     Copy(Vec<PathBuf>),
+    /// 只记录外部路径，文件不进库（断链风险由调用方承担）。
     Reference(Vec<PathBuf>),
+    /// 优先硬链接：同卷零拷贝，且**删掉原文件不影响库内那份**——两者是同一个
+    /// inode，引用计数减到 1 之前数据都在。跨卷时自动回退为复制。
+    ///
+    /// 代价：原文件与库内副本是同一份数据，就地修改原文件会同时改掉库内版本。
+    /// 因此导入时记录了 sha256，读取时可据此发现变化。
+    Link(Vec<PathBuf>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Copy,
+    Reference,
+    Link,
 }
 
 pub fn import_files(
@@ -23,10 +38,12 @@ pub fn import_files(
     date: String,
     sources: Sources,
 ) -> Result<String> {
-    let (paths, reference) = match sources {
-        Sources::Copy(paths) => (paths, false),
-        Sources::Reference(paths) => (paths, true),
+    let (paths, mode) = match sources {
+        Sources::Copy(paths) => (paths, Mode::Copy),
+        Sources::Reference(paths) => (paths, Mode::Reference),
+        Sources::Link(paths) => (paths, Mode::Link),
     };
+    let reference = mode == Mode::Reference;
     let mut lesson = match id {
         Some(id) => {
             if db
@@ -82,6 +99,29 @@ pub fn import_files(
             let directory = owned_dir(root, category, &sid, true)?;
             let dest = directory.join(format!("{aid}.{extension}"));
             let partial = directory.join(format!("{aid}.{extension}.partial"));
+
+            // 硬链接路径：先算 hash（顺便拿到大小），再直接链接到源文件的 inode。
+            // 跨卷时 Windows 返回 ERROR_NOT_SAME_DEVICE(17)，落到下面的复制流程。
+            if mode == Mode::Link {
+                let (size, hash) = fingerprint(&source)?;
+                match fs::hard_link(source.as_path(), &dest) {
+                    Ok(()) => {
+                        append_asset(
+                            &mut lesson,
+                            json!({
+                                "id": aid, "name": name, "kind": category, "path": dest,
+                                "size": size, "sha256": hash, "storage": "linked",
+                            }),
+                        )?;
+                        continue;
+                    }
+                    Err(error) if error.raw_os_error() == Some(17) => {
+                        // 跨卷：无法硬链接，静默回退到复制。行为与 Sources::Copy 一致，
+                        // 代价是占用空间，不是正确性问题。
+                    }
+                    Err(error) => return Err(err(error)),
+                }
+            }
             db.execute(
                 "INSERT INTO source_imports(batch, lesson, asset, extension) VALUES (?1,?2,?3,?4)",
                 params![batch, sid, aid, extension],
@@ -310,4 +350,123 @@ pub fn restore_removed_lesson(db: &mut Connection, id: &str) -> Result<()> {
     tx.execute("DELETE FROM removed_lessons WHERE id=?1", [id])
         .map_err(err)?;
     tx.commit().map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("classroom-source-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    fn library(root: &Path) -> Connection {
+        let mut db = Connection::open(root.join("test.db")).expect("打开库");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("migrate");
+        db
+    }
+
+    fn lesson_assets(db: &Connection) -> Vec<Value> {
+        let raw: String = db
+            .query_row("SELECT data FROM lessons LIMIT 1", [], |row| row.get(0))
+            .expect("读取课堂");
+        let lesson: Value = serde_json::from_str(&raw).expect("解析课堂");
+        lesson["assets"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_link_import_marks_the_asset_linked_and_survives_deleting_the_source() {
+        let root = scratch();
+        let source = root.join("lecture.mp3");
+        let bytes = vec![7u8; 8192];
+        fs::write(&source, &bytes).expect("写入源文件");
+
+        let mut db = library(&root);
+        import_files(
+            &root,
+            &mut db,
+            None,
+            "C".into(),
+            "T".into(),
+            "2026-01-01".into(),
+            Sources::Link(vec![source.clone()]),
+        )
+        .expect("链接导入");
+
+        let assets = lesson_assets(&db);
+        assert_eq!(assets.len(), 1);
+        // 同卷必须真的链接成功；跨卷会回退成 "owned"，那是降级不是失败，
+        // 但在测试机的临时目录里两者同卷，所以这里应当严格是 linked。
+        assert_eq!(
+            assets[0]["storage"], "linked",
+            "同卷导入应当是硬链接，实际 {}",
+            assets[0]["storage"]
+        );
+
+        let stored = PathBuf::from(assets[0]["path"].as_str().expect("路径"));
+        assert!(stored.is_file(), "库内文件应当存在");
+        assert_eq!(fs::read(&stored).expect("读库内文件"), bytes);
+
+        // 关键行为：删掉原文件后，库内那份仍然可读——这正是硬链接相对"路径引用"
+        // 的优势，也是剪辑软件丢媒体的根因。
+        fs::remove_file(&source).expect("删除源文件");
+        assert!(stored.is_file(), "删源文件后库内副本必须仍在");
+        assert_eq!(fs::read(&stored).expect("再读库内文件").len(), 8192);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_copy_import_stays_owned_and_is_independent_of_the_source() {
+        let root = scratch();
+        let source = root.join("lecture.mp3");
+        fs::write(&source, vec![3u8; 4096]).expect("写入源文件");
+
+        let mut db = library(&root);
+        import_files(
+            &root,
+            &mut db,
+            None,
+            "C".into(),
+            "T".into(),
+            "2026-01-01".into(),
+            Sources::Copy(vec![source.clone()]),
+        )
+        .expect("复制导入");
+
+        let assets = lesson_assets(&db);
+        assert_eq!(assets[0]["storage"], "owned");
+
+        let stored = PathBuf::from(assets[0]["path"].as_str().expect("路径"));
+        // 复制不共享 inode：改源文件不会影响库内副本。
+        fs::write(&source, vec![9u8; 4096]).expect("改写源文件");
+        assert_eq!(fs::read(&stored).expect("读库内文件"), vec![3u8; 4096]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_emptied_file_is_refused_before_anything_is_written() {
+        let root = scratch();
+        let source = root.join("empty.mp3");
+        fs::write(&source, b"").expect("写入空文件");
+
+        let mut db = library(&root);
+        let outcome = import_files(
+            &root,
+            &mut db,
+            None,
+            "C".into(),
+            "T".into(),
+            "2026-01-01".into(),
+            Sources::Link(vec![source]),
+        );
+        assert!(outcome.is_err(), "空文件应当被拒绝");
+
+        fs::remove_dir_all(&root).ok();
+    }
 }

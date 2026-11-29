@@ -171,7 +171,9 @@ async fn import_lesson(
     if course.trim().is_empty() || title.trim().is_empty() {
         return Err("请填写课程与标题".into());
     }
-    let sources = if reference.unwrap_or(false) { Sources::Reference } else { Sources::Copy };
+    // 默认走硬链接：同卷零拷贝，且删掉原文件后库内副本仍在。
+    // 跨卷时 `import_files` 会自动回退为复制。
+    let sources = if reference.unwrap_or(false) { Sources::Reference } else { Sources::Link };
     let dropped = { std::mem::take(&mut *state.dropped.lock().map_err(err)?) };
     if !dropped.is_empty() {
         return import_files(
