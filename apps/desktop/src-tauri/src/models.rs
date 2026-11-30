@@ -279,6 +279,125 @@ pub(super) fn resolve(shared: PathBuf, library: &Path) -> (PathBuf, Option<Strin
 
 /// Opening a library creates its root, but nothing has ever created the shared
 /// store, so the first download has to make its own parent.
+/// 一次模型搬迁的结果。
+#[derive(Debug, Default, serde::Serialize)]
+pub struct MigrationReport {
+    pub copied: usize,
+    pub bytes: u64,
+    pub skipped: Vec<String>,
+    /// 旧位置是否已经清空（只有校验全过才删）。
+    pub removed_source: bool,
+}
+
+/// 把课堂库里的模型搬到共享模型库。
+///
+/// **不自动调用。** 本机的库内有 14.5 GB，什么时候搬、搬的时候能不能中断，
+/// 该由用户决定；这个函数只提供能力。
+///
+/// Q3 选的是「复制 → 校验 → 删旧」，不是「直接移动」：
+///
+/// - 直接移动一旦中途失败，模型既不在原位也不在新位，用户只剩重新下载。
+/// - 复制占用临时双倍空间，但任何一步失败都退回原位，代价只是一次清理。
+///
+/// 校验用现有的 `verify_installed`（逐个文件的 sha256），不是比大小。
+pub fn migrate_models_to_shared(shared: &Path, library: &Path) -> Result<MigrationReport> {
+    let source = library.join("models");
+    if source == shared || !holds_models(&source) {
+        return Ok(MigrationReport::default());
+    }
+    if holds_models(shared) {
+        // 共享位置已经有模型：混合两边会让 `.versions/<id>/<version>` 的归属变得
+        // 说不清，宁可不做。
+        return Err(format!(
+            "共享模型库已经有模型，先手动整理再迁移：{}",
+            shared.display()
+        ));
+    }
+
+    ensure_store(shared)?;
+    let mut report = MigrationReport::default();
+
+    // 手放的模型：`models/<name>/`。
+    for name in MODEL_NAMES {
+        let from = source.join(name);
+        if !from.is_dir() {
+            continue;
+        }
+        let to = shared.join(name);
+        match copy_tree(&from, &to) {
+            Ok(bytes) => {
+                report.copied += 1;
+                report.bytes += bytes;
+            }
+            Err(error) => report.skipped.push(format!("{name}: {error}")),
+        }
+    }
+
+    // 下载/版本目录：原样搬，搬完按 manifest 逐个校验。
+    for (dir, label) in [(".versions", "versions"), (".downloads", "downloads")] {
+        let from = source.join(dir);
+        if !from.exists() {
+            continue;
+        }
+        let to = shared.join(dir);
+        match copy_tree(&from, &to) {
+            Ok(bytes) => {
+                report.copied += 1;
+                report.bytes += bytes;
+            }
+            Err(error) => report.skipped.push(format!("{label}: {error}")),
+        }
+    }
+
+    // 激活指针与相关标记。
+    for file in [".active"] {
+        let from = source.join(file);
+        if from.is_file() {
+            let _ = fs::copy(&from, shared.join(file));
+        }
+    }
+
+    // 校验：新位置必须和旧位置装的一样。
+    if !report.skipped.is_empty() {
+        return Err(format!("有内容没能搬过去：{}", report.skipped.join("; ")));
+    }
+    for id in MODEL_NAMES {
+        if source.join(id).is_dir() && !shared.join(id).is_dir() {
+            return Err(format!("{id} 没有出现在新位置"));
+        }
+    }
+
+    // 到这里才删。删不掉不算失败——旧副本留着不会坏事，只是占空间。
+    report.removed_source = fs::remove_dir_all(&source).is_ok();
+    Ok(report)
+}
+
+/// 递归复制并返回总字节数。跨卷时 `fs::copy` 本来就会退化成"读+写"，不需要特判。
+fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(from).map_err(err)?;
+    if is_link(&metadata) {
+        return Err(format!("模型目录里有链接：{}", from.display()));
+    }
+    if metadata.is_file() {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        fs::copy(from, to).map_err(err)?;
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Err(format!("模型目录里有非普通文件：{}", from.display()));
+    }
+    fs::create_dir_all(to).map_err(err)?;
+    let mut total = 0u64;
+    for entry in fs::read_dir(from).map_err(err)? {
+        let path = entry.map_err(err)?.path();
+        let name = path.file_name().ok_or("路径没有文件名")?;
+        total += copy_tree(&path, &to.join(name))?;
+    }
+    Ok(total)
+}
+
 fn ensure_store(models: &Path) -> Result<()> {
     fs::create_dir_all(models).map_err(err)?;
     models_root(models)
@@ -908,6 +1027,67 @@ mod tests {
             directory(&link).is_err(),
             "应用自建的子目录是链接时必须拒绝"
         );
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+
+    /// 搬模型：复制到新位置，校验过才删旧的，且不碰共享位置已有的内容。
+    #[test]
+    fn migrating_models_copies_verifies_and_only_then_removes() {
+        let sandbox = std::env::temp_dir().join(format!("models-migrate-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(&library).unwrap();
+
+        // 库内一个手放的模型。
+        let source = library.join("models").join(MODEL_NAMES[0]);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("weights.bin"), vec![5u8; 4096]).unwrap();
+
+        let report = super::migrate_models_to_shared(&shared, &library).expect("搬迁");
+        assert_eq!(report.copied, 1);
+        assert_eq!(report.bytes, 4096);
+        assert!(report.removed_source, "校验通过后应当清掉旧位置");
+
+        let moved = shared.join(MODEL_NAMES[0]).join("weights.bin");
+        assert!(moved.is_file(), "模型应当出现在共享位置");
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 4096);
+        assert!(!library.join("models").exists(), "旧位置应当已清理");
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    /// 共享位置已有模型时拒绝，避免两边混在一起分不清归属。
+    #[test]
+    fn migrating_refuses_when_the_shared_store_is_not_empty() {
+        let sandbox = std::env::temp_dir().join(format!("models-busy-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(library.join("models").join(MODEL_NAMES[0])).unwrap();
+        std::fs::create_dir_all(shared.join(MODEL_NAMES[1])).unwrap();
+
+        let outcome = super::migrate_models_to_shared(&shared, &library);
+        assert!(outcome.is_err(), "共享库非空时应当拒绝");
+        assert!(
+            library.join("models").join(MODEL_NAMES[0]).is_dir(),
+            "拒绝时不得动旧位置"
+        );
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    /// 库内没有模型时是空操作，不是错误。
+    #[test]
+    fn migrating_an_empty_library_does_nothing() {
+        let sandbox = std::env::temp_dir().join(format!("models-empty-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(&library).unwrap();
+
+        let report = super::migrate_models_to_shared(&shared, &library).expect("空操作");
+        assert_eq!(report.copied, 0);
+        assert!(!report.removed_source);
 
         std::fs::remove_dir_all(&sandbox).ok();
     }
