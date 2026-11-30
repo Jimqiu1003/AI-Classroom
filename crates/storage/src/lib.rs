@@ -1,4 +1,5 @@
 mod artifact;
+mod assemble;
 mod attempt;
 mod backup;
 mod cache;
@@ -19,6 +20,7 @@ pub use attempt::{
     NewAttempt, CLOUD_STAGES,
 };
 pub use cache::{prune_stage_cache, read_stage_cache, stage_cache_key, write_stage_cache};
+pub use assemble::{assemble, compare, coverage, verify_library, Coverage, Origin};
 pub use backup::{create_database_snapshot, restore_database_snapshot};
 
 pub use library_backup::{backup_library, restore_library_backup};

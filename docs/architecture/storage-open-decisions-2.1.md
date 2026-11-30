@@ -264,6 +264,26 @@ git tag 若存在，必须等于 "v" + 产品版本
 
 **✅ 已实现**：`scripts/release/check-versions.ps1`，含正向与负向测试。人工 review 拦不住这类漂移——它已经发生过两次（`2.0.0rc2`、`V2.0-rc2`）。
 
+### Q28. `lesson_assets` 缺 `ordinal`，资料顺序无处保存
+
+**[事实]** `lessons.data` 的 `assets` 是**有序**数组，用户看到的就是导入顺序。
+Schema 5 的 `lesson_assets(lesson_id, asset_id, approved)` 没有序序列，`JOIN` 返回的
+顺序不保证。Phase 10 的双读比对因此报了 23 处差异——不是数据错，是顺序丢了。
+
+**当前处理**：`assemble` 用 legacy 里的 id 顺序排序。这在内核验证阶段可以接受，
+因为验证的前提就是手上还有 legacy。
+
+**真正修法**：给 `lesson_assets` 加 `ordinal INTEGER NOT NULL`，迁移时按 legacy 顺序
+写入。需要 Schema 6（或并入下一次 schema 变更）。
+
+| 选项 | 说明 |
+|---|---|
+| A | 现在加列，迁移重跑，`assemble` 不再依赖 legacy |
+| **B（建议）** | 并入 Contract 前的最后一次 schema 变更，与其它列一起改 |
+
+不做的后果：切换到关系读取后，资料列表顺序会变成数据库返回顺序——用户会觉得
+"资料顺序乱了"。
+
 ### Q26. 模型根是 junction 时无法下载/激活（既有缺陷）
 
 **[事实]** 本机 `C:\Users\Jim\Documents\录音\models` 是一个 **junction**，指向
