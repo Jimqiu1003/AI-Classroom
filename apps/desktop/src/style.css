@@ -951,3 +951,62 @@ figure img {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+
+/* 恢复条目里的"查看文件信息"折叠区。默认收起：多数时候用户只需要时长和两个按钮。 */
+.recovery-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.recovery-detail summary {
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+
+.recovery-detail summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.recovery-detail dl {
+  margin: 8px 0 0;
+  display: grid;
+  gap: 5px;
+}
+
+.recovery-detail dl > div {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 10px;
+}
+
+.recovery-detail dt {
+  color: var(--muted);
+}
+
+.recovery-detail dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.recovery-detail .mono {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+}
+
+/* 侧边栏上的待恢复标记：不弹窗、不抢焦点，只是让人注意到。 */
+.nav-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: var(--blue);
+  color: var(--canvas);
+  font-size: 10px;
+  line-height: 1.4;
+  vertical-align: 1px;
+}

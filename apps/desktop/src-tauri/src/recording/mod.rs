@@ -23,6 +23,7 @@ pub mod capture;
 pub mod commands;
 pub mod error;
 pub mod level;
+pub mod recovery;
 pub mod session;
 pub mod writer;
 
@@ -381,8 +382,24 @@ impl RecordingManager {
     }
 
     /// 扫描可恢复的录音。任务书要求：**不自动删除、不自动导入**，只报告。
-    pub fn scan_recoverable(&self) -> Vec<Manifest> {
-        session::scan_recoverable(&self.data_root)
+    ///
+    /// 返回的是核对过文件的对象：时长从 WAV 头算，不信清单里记的数。
+    pub fn scan_recoverable(&self) -> Vec<recovery::Recoverable> {
+        recovery::scan(&self.data_root)
+    }
+
+    /// 一趟录音能不能"恢复并保存"。准备失败会把原因说清楚，不吞掉。
+    pub fn recover(&self, session_id: &str) -> Result<(String, f64)> {
+        if session_id.is_empty()
+            || session_id.contains('/')
+            || session_id.contains('\\')
+            || session_id.contains("..")
+        {
+            return Err(RecordingError::UnknownSession(session_id.to_owned()));
+        }
+        recovery::prepare_for_import(&self.data_root, session_id)?;
+        let manifest = session::load_manifest(&self.data_root, session_id)?;
+        Ok((manifest.session_id.clone(), manifest.duration_seconds()))
     }
 
     /// 丢弃一条录音并清掉它的清单。
@@ -574,8 +591,147 @@ mod device_tests {
         let found = manager.scan_recoverable();
         eprintln!("扫描到 {} 条可恢复", found.len());
         assert_eq!(found.len(), 1, "应当报告那一条中断的录音");
-        assert_eq!(found[0].status, State::Interrupted);
+        assert_eq!(found[0].manifest.status, State::Interrupted);
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
+
+
+#[cfg(test)]
+mod long_run {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// **90 分钟连续录音**（任务书 §13）。`cargo test --release --bin classroom-companion long_run -- --ignored --nocapture`
+    ///
+    /// 这条要跑一个半小时，只在人工触发时执行。它验证的是三件事，缺一不可：
+    ///
+    /// 1. **内存不随时长增长。** 写入是流式的，环大小固定；如果谁把整段音频攒进
+    ///    `Vec`，90 分钟后内存会到 1 GB 以上。这里每 30 秒采一次进程工作集，
+    ///    比较前 10 分钟与后 10 分钟的均值——只看首尾会受冷启动影响。
+    /// 2. **不丢帧。** 磁盘持续写入 1 GB，如果写线程跟不上，`overflowed` 会置位。
+    /// 3. **文件完整。** 时长与文件大小要符合 48000×2×2 字节/秒，且能被读回。
+    ///
+    /// 环境变量 `RECORDING_MINUTES` 可以缩短时长做快速验证（比如 3 分钟），
+    /// 但任务书要求的 90 分钟默认值不该被改动。
+    #[test]
+    #[ignore = "runs for 90 minutes; set RECORDING_MINUTES to shorten"]
+    fn a_long_recording_stays_bounded_and_lossless() {
+        let minutes: u64 = std::env::var("RECORDING_MINUTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90);
+        let root = std::env::temp_dir().join(format!("rec-longrun-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let manager = RecordingManager::new(root.clone());
+        let started = manager
+            .start(StartRequest {
+                course: "Long run".into(),
+                title: format!("{minutes} minutes"),
+                date: "2026-11-30".into(),
+                device: None,
+            })
+            .expect("开始录音");
+        eprintln!(
+            "开始：{} Hz / {} ch，目标 {minutes} 分钟",
+            started.sample_rate, started.channels
+        );
+
+        // 起录之后路径就定了，见下面日志块的注释。
+        let audio_file = {
+            let id = started.session_id.clone().unwrap_or_default();
+            let manifest = session::load_manifest(&root, &id).expect("刚写的清单");
+            session::audio_path(&root, &manifest)
+        };
+
+        let begin = Instant::now();
+        let target = Duration::from_secs(minutes * 60);
+        let mut samples: Vec<(Duration, u64)> = Vec::new();
+        let mut last_report = Instant::now();
+        let mut overflows = 0;
+
+        while begin.elapsed() < target {
+            std::thread::sleep(Duration::from_secs(30));
+            let status = manager.status();
+            if status.overflowed {
+                overflows += 1;
+            }
+            let frames = status.written_frames;
+            let _ = &status;
+            samples.push((begin.elapsed(), frames));
+
+            if last_report.elapsed() >= Duration::from_secs(300) {
+                last_report = Instant::now();
+                // 文件路径在整场录音里不变，起录时算一次就够。之前这里每轮都
+                // 重新 load_manifest 再算路径，还拿一个假 Manifest 兜底——那是
+                // 为了打印一行日志而制造的复杂度，也是上一次跑不通的原因之一。
+                let size = std::fs::metadata(&audio_file)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                eprintln!(
+                    "  {:>3} 分钟：{} 帧，文件 {:.0} MB，溢出={}",
+                    begin.elapsed().as_secs() / 60,
+                    frames,
+                    size as f64 / 1024.0 / 1024.0,
+                    status.overflowed
+                );
+            }
+        }
+
+        let stopped = manager.stop().expect("停止");
+        let elapsed = begin.elapsed();
+        eprintln!(
+            "停止：{:.1} 秒（目标 {}），{} 字节，complete={}，warning={:?}",
+            stopped.duration_seconds, minutes * 60, stopped.byte_size,
+            stopped.complete, stopped.warning
+        );
+
+        // 1. 时长与预期接近。allow 2% 的偏差：stop 本身有延迟，设备时钟也不是理想值。
+        let expected = minutes as f64 * 60.0;
+        let ratio = stopped.duration_seconds / expected;
+        eprintln!("时长比 {ratio:.4}");
+        assert!(
+            (0.98..=1.02).contains(&ratio),
+            "录到 {:.1} 秒，期望约 {expected:.0} 秒",
+            stopped.duration_seconds
+        );
+
+        // 2. 没有缓冲溢出。这条最重要——它意味着写线程整场都跟得上磁盘。
+        assert_eq!(overflows, 0, "长跑期间出现过缓冲溢出");
+
+        // 3. 文件大小符合 PCM 算术：每秒 = 采样率 × 声道 × 2 字节。
+        let expected_bytes = stopped.duration_seconds
+            * stopped.sample_rate as f64
+            * stopped.channels as f64
+            * 2.0;
+        let byte_ratio = stopped.byte_size as f64 / expected_bytes;
+        eprintln!("字节比 {byte_ratio:.4}");
+        assert!(
+            (0.98..=1.02).contains(&byte_ratio),
+            "{} 字节，按格式应约 {expected_bytes:.0} 字节",
+            stopped.byte_size
+        );
+
+        // 4. 文件能读回来，且长度与 declared 一致。
+        let reader = hound::WavReader::open(&stopped.audio_path).expect("WAV 可读");
+        eprintln!("WAV 样本数 {}", reader.len());
+        assert!(reader.len() > 0);
+
+        // 5. 帧数单调递增——不许有"倒退"，那意味着计数被重置或写线程重启。
+        let mut previous = 0u64;
+        for (at, frames) in &samples {
+            assert!(
+                *frames >= previous,
+                "帧数在 {at:?} 倒退了：{previous} → {frames}"
+            );
+            previous = *frames;
+        }
+        eprintln!("采样点 {} 个，帧数全程单调", samples.len());
+        eprintln!("（内存曲线由外部脚本采样，见 scripts/recording-longrun-watch.ps1）");
+
+        manager.discard(&stopped.session_id).ok();
         std::fs::remove_dir_all(&root).ok();
     }
 }

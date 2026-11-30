@@ -12,6 +12,7 @@ import type {
 import { rows, savedTab } from "./lib/lesson";
 import { filterLibrary } from "./lib/filters";
 import { usePreferences } from "./hooks/usePreferences";
+import { invoke } from "@tauri-apps/api/core";
 import { useCatalogData } from "./hooks/useCatalogData";
 import { useJobQueue } from "./hooks/useJobQueue";
 import { useExternalSources } from "./hooks/useExternalSources";
@@ -48,6 +49,13 @@ function App() {
     localStorage.getItem("classroom.recent") ?? "",
   );
   const [view, setView] = useState("首页");
+  // 硬盘上有几段没导入的录音。启动时查一次，之后不管——录音页自己会刷新。
+  const [pendingRecordings, setPendingRecordings] = useState(0);
+  React.useEffect(() => {
+    invoke<unknown[]>("recording_recoverable")
+      .then((list: unknown[]) => setPendingRecordings(list.length))
+      .catch(() => setPendingRecordings(0));
+  }, [view]);
   const [filter, setFilter] = useState("");
   const [course, setCourse] = useState("AP Calculus"),
     [title, setTitle] = useState(""),

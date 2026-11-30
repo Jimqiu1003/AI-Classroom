@@ -53,9 +53,32 @@ pub fn recording_stop(store: tauri::State<Store>) -> CommandResult<StopResult> {
 }
 
 /// 启动时扫描到、或由前端主动查询的可恢复录音。
+///
+/// 返回的是核对过文件的条目：时长从 WAV 头算，不信清单里记的数。
 #[tauri::command]
-pub fn recording_recoverable(store: tauri::State<Store>) -> Vec<super::RecordingManifest> {
+pub fn recording_recoverable(store: tauri::State<Store>) -> Vec<super::recovery::Recoverable> {
     store.recording.scan_recoverable()
+}
+
+/// 把一条中断的录音整理成可导入状态：改正式扩展名、按文件修正清单。
+///
+/// 只是**准备**，不导入。用户看到时长与文件都正常之后，再走 `recording_import`。
+#[tauri::command]
+pub fn recording_recover(
+    store: tauri::State<Store>,
+    session_id: String,
+) -> CommandResult<RecoverOutcome> {
+    let (session_id, duration_seconds) = store.recording.recover(&session_id).map_err(text)?;
+    Ok(RecoverOutcome {
+        session_id,
+        duration_seconds,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub struct RecoverOutcome {
+    pub session_id: String,
+    pub duration_seconds: f64,
 }
 
 /// 丢弃一条没导入的录音。只删暂存目录里的文件，不碰课堂库。

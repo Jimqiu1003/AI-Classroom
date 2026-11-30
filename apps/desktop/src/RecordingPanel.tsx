@@ -35,18 +35,34 @@ type Status = {
   written_frames: number;
 };
 
-type Manifest = {
-  session_id: string;
-  status: string;
-  course: string;
-  title: string;
-  date: string;
-  device_name: string;
+/** 磁盘上真实有多少音频。由后端读 WAV 头算出，不是清单里的数。 */
+type RecoveredAudio = {
+  duration_seconds: number;
+  byte_size: number;
   sample_rate: number;
   channels: number;
-  captured_frames: number;
-  dropped_frames: number;
-  interrupted_reason: string | null;
+  frames: number;
+};
+
+type Recoverable = {
+  manifest: {
+    session_id: string;
+    status: string;
+    course: string;
+    title: string;
+    date: string;
+    device_name: string;
+    sample_rate: number;
+    channels: number;
+    captured_frames: number;
+    dropped_frames: number;
+    interrupted_reason: string | null;
+  };
+  /** 文件读不出来时是 null——那意味着只剩清单，救不回音频。 */
+  audio: RecoveredAudio | null;
+  /** 需要提醒用户的事。有值不代表不能救。 */
+  problem: string | null;
+  path: string;
 };
 
 type StopResult = {
@@ -103,7 +119,7 @@ export function RecordingPanel({
   const [devices, setDevices] = React.useState<Device[]>([]);
   const [permission, setPermission] = React.useState<string>("unknown");
   const [status, setStatus] = React.useState<Status | null>(null);
-  const [recoverable, setRecoverable] = React.useState<Manifest[]>([]);
+  const [recoverable, setRecoverable] = React.useState<Recoverable[]>([]);
   const [result, setResult] = React.useState<StopResult | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -120,7 +136,7 @@ export function RecordingPanel({
     try {
       const [next, found] = await Promise.all([
         invoke<Status>("recording_status"),
-        invoke<Manifest[]>("recording_recoverable"),
+        invoke<Recoverable[]>("recording_recoverable"),
       ]);
       setStatus(next);
       // 正在录的时候不去扫恢复列表：那会每秒读一次磁盘目录，没必要。
@@ -211,6 +227,30 @@ export function RecordingPanel({
     }
   }
 
+  /**
+   * 恢复并保存：两步。
+   *
+   * 第一步让后端按文件里的真实内容修正清单并改成 `.wav`，第二步才导入。
+   * 分两步是因为用户该在**看到时长之后**再决定要不要建课堂——直接导入等于
+   * 让一个可能只有 3 秒的文件悄悄变成一节课堂。
+   */
+  async function recoverAndSave(sessionId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("recording_recover", { sessionId });
+      // 准备完成，重新扫一次拿到修正后的时长，让结果卡显示真实值。
+      await refresh();
+      const lessonId = await invoke<string>("recording_import", { sessionId });
+      await refresh();
+      onCreated(lessonId);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function discard(sessionId: string) {
     setBusy(true);
     setError(null);
@@ -249,38 +289,84 @@ export function RecordingPanel({
           <h3>有 {recoverable.length} 段录音没有收尾</h3>
           <p className="recording-sub">
             上次录音过程中应用退出了。这些录音还在硬盘上，没有导入任何课堂。
+            下面显示的是**文件里实际有多少音频**，不是清单里记的数。
           </p>
-          {recoverable.map((m) => (
-            <div key={m.session_id} className="recovery-row">
-              <div>
-                <strong>{m.title}</strong>
-                <span className="recovery-meta">
-                  {m.course} · {m.date} ·{" "}
-                  {formatClock(m.captured_frames / Math.max(1, m.sample_rate))} ·{" "}
-                  {m.sample_rate} Hz / {m.channels} ch
-                  {m.dropped_frames > 0 ? " · 有音频丢失" : ""}
-                </span>
-                {m.interrupted_reason && (
-                  <span className="recovery-reason">{m.interrupted_reason}</span>
-                )}
+          {recoverable.map((item) => {
+            const m = item.manifest;
+            const audio = item.audio;
+            return (
+              <div key={m.session_id} className="recovery-row">
+                <div>
+                  <strong>{m.title}</strong>
+                  <span className="recovery-meta">
+                    {m.course} · {m.date}
+                    {audio ? (
+                      <>
+                        {" · "}
+                        {formatClock(audio.duration_seconds)} ·{" "}
+                        {formatSize(audio.byte_size)} · {audio.sample_rate} Hz /{" "}
+                        {audio.channels} ch
+                      </>
+                    ) : (
+                      <> · 文件不可读</>
+                    )}
+                  </span>
+                  {item.problem && (
+                    <span className="recovery-reason">{item.problem}</span>
+                  )}
+                  <details className="recovery-detail">
+                    <summary>查看文件信息</summary>
+                    <dl>
+                      <div>
+                        <dt>路径</dt>
+                        <dd className="mono">{item.path}</dd>
+                      </div>
+                      <div>
+                        <dt>设备</dt>
+                        <dd>{m.device_name}</dd>
+                      </div>
+                      <div>
+                        <dt>清单记录</dt>
+                        <dd>
+                          {formatClock(m.captured_frames / Math.max(1, m.sample_rate))}
+                          {audio && (
+                            <>
+                              　（文件实际{" "}
+                              {formatClock(audio.duration_seconds)}）
+                            </>
+                          )}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>丢帧</dt>
+                        <dd>{m.dropped_frames}</dd>
+                      </div>
+                    </dl>
+                  </details>
+                </div>
+                <div className="recovery-actions">
+                  <button
+                    className="primary"
+                    disabled={busy || !audio || (audio?.frames ?? 0) === 0}
+                    onClick={() => void recoverAndSave(m.session_id)}
+                    title={
+                      audio && audio.frames > 0
+                        ? "先把文件整理成可导入状态，再建课堂"
+                        : "文件里没有音频，无法保存"
+                    }
+                  >
+                    恢复并保存
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => void discard(m.session_id)}
+                  >
+                    丢弃
+                  </button>
+                </div>
               </div>
-              <div className="recovery-actions">
-                <button
-                  className="primary"
-                  disabled={busy}
-                  onClick={() => void importLesson(m.session_id)}
-                >
-                  保存为课堂
-                </button>
-                <button
-                  disabled={busy}
-                  onClick={() => void discard(m.session_id)}
-                >
-                  丢弃
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

@@ -5,10 +5,13 @@ export function Sidebar({
   view,
   runningCount,
   navigate,
+  pendingRecordings = 0,
 }: {
   view: string;
   runningCount: number;
   navigate: (next: string) => void;
+  /** 硬盘上有几段没导入的录音。有值时在"录音"旁边点一个标记。 */
+  pendingRecordings?: number;
 }) {
   return (
     <aside className="app-sidebar">
@@ -30,6 +33,9 @@ export function Sidebar({
             {v === "处理中心" && runningCount > 0
               ? " · " + runningCount
               : ""}
+            {v === "录音" && pendingRecordings > 0 ? (
+              <span className="nav-badge">{pendingRecordings}</span>
+            ) : null}
           </button>
         ))}
       </nav>
