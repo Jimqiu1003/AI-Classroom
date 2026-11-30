@@ -211,21 +211,35 @@ fn enabled(db: &Connection) -> Result<bool> {
 /// 三处来源缺一不可：只查 `assets.current_sha` 会把历史版本当成孤儿删掉。
 fn referenced_sha(db: &Connection) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
+    // 表名 + 列名成对写清楚。之前这里写的是 `SELECT sha256 FROM backup_objects`，
+    // 而那一列实际叫 `object_sha`；下面又把准备失败静默跳过，于是这条引用来源
+    // **从未生效**——备份里独有的对象会被当成孤儿。
     let sources = [
-        "SELECT current_sha FROM assets WHERE current_sha IS NOT NULL",
-        "SELECT object_sha FROM asset_versions",
-        "SELECT sha256 FROM backup_objects",
+        ("assets", "current_sha"),
+        ("asset_versions", "object_sha"),
+        ("backup_objects", "object_sha"),
     ];
-    for sql in sources {
-        // 表可能不存在（未迁移的库），忽略那一处而不是整体失败。
-        let Ok(mut stmt) = db.prepare(sql) else {
+    for (table, column) in sources {
+        // 只容忍「这张表还不存在」（未迁移的库）。表在但列写错，必须报出来，
+        // 不能当作"没有引用"——那正好会删掉还在用的对象。
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if !exists {
             continue;
-        };
-        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-            continue;
-        };
-        for value in rows.flatten() {
-            set.insert(value.to_ascii_lowercase());
+        }
+        let mut stmt = db
+            .prepare(&format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL"))
+            .map_err(|e| format!("读取 {table}.{column} 的引用失败：{e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(err)?;
+        for value in rows {
+            set.insert(value.map_err(err)?.to_ascii_lowercase());
         }
     }
     Ok(set)
