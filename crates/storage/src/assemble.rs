@@ -885,8 +885,8 @@ mod tests {
 #[cfg(test)]
 mod real_library {
     use super::*;
+    use crate::migrate::isolated_fixture;
     use crate::{migrate, schema};
-    use std::path::PathBuf;
 
     /// 用真实库副本验证：关系表能不能一字不差地还原每节课。
     ///
@@ -894,10 +894,7 @@ mod real_library {
     #[test]
     #[ignore = "needs CLASSROOM_MIGRATE_FIXTURE pointing at a prepared library copy"]
     fn every_lesson_in_a_real_library_round_trips() {
-        let root = PathBuf::from(
-            std::env::var("CLASSROOM_MIGRATE_FIXTURE")
-                .expect("CLASSROOM_MIGRATE_FIXTURE 应指向准备好的库副本"),
-        );
+        let root = isolated_fixture();
         let mut db = Connection::open(root.join("database/classroom.db")).expect("打开副本");
         schema::configure(&db).expect("configure");
         schema::migrate_library_schema(&mut db, None).expect("升到 schema 5");

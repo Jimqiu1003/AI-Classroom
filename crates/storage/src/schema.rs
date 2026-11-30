@@ -164,7 +164,12 @@ pub fn migrate_library_schema(
     }
     if version < 6 {
         // `ALTER TABLE ADD COLUMN` 没有 IF NOT EXISTS，只能先查再改。
-        // 这一步只加空列，不填数据——填数据是迁移 PR 的事。
+        // 这一步只加空列，不填数据——填数据是 `migrate_library` 的事。
+        //
+        // `lessons` 的完整列在 `schema_v5` 的建表语句里，但那张表在 v4 已存在，
+        // 所以建表被跳过（见 `schema_v5.rs` 顶部）。这里补上，让**只跑 Schema 迁移**
+        // 的库也有完整结构，而不必等数据迁移。
+        add_missing_columns(&tx, "lessons", super::migrate::LESSON_COLUMNS)?;
         add_missing_columns(&tx, "lessons", super::schema_v6::LESSON_COLUMNS_V6)?;
         add_missing_columns(
             &tx,

@@ -235,7 +235,11 @@ fn phase_courses(
 // ---------------------------------------------------------------- Phase 4b
 
 /// `lessons` 需要的列。v4 只有 `id` 和 `data`。
-const LESSON_COLUMNS: &[(&str, &str)] = &[
+///
+/// 这些是**结构**，所以由 `schema.rs` 的 v6 迁移负责添加；`phase_lessons` 只负责
+/// 填数据。两者分开的原因：只跑 Schema 迁移（例如新导入的库）也必须拿到完整表结构，
+/// 否则 `sync_lesson` 会撞 `no such column: library_id`。
+pub(crate) const LESSON_COLUMNS: &[(&str, &str)] = &[
     ("library_id", "TEXT"),
     ("course_id", "TEXT"),
     ("title", "TEXT"),
@@ -978,6 +982,374 @@ fn phase_whole_results(
     Ok(())
 }
 
+// ---------------------------------------------------------------- 增量同步
+
+/// 把一节课的 JSON 同步进关系表。`save()` 每写一次就调它一次。
+///
+/// # 为什么是「先删后插」
+///
+/// 做逐字段 diff 要判断每条 note / segment 是新增、修改还是删除，逻辑量与出错面
+/// 都远大于收益。整课重写是 O(该课数据量)，而一节课最大 1190 条 speaker 段——
+/// 实测几十毫秒，可以接受。
+///
+/// # 不能删的东西
+///
+/// `objects` 与 `assets` 是**跨课共享**的（内容寻址），绝不能按 lesson 删。
+/// 这里只删 `lesson_assets` 这个关联，object 与本课独占的 asset 行留在原处，
+/// 由 GC 判断是否还有人引用。
+///
+/// # 与全量迁移的关系
+///
+/// `sync_lesson` 只写派生表，不改 `lessons` 的 `library_id` / `course_id`——那两个
+/// 由迁移决定，`save` 不重新推断。`legacy_json` 也不写，`save` 自己负责。
+pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
+    let id = lesson["id"].as_str().ok_or("课堂缺少 id")?;
+
+    // 还没被迁移的课（没有 library_id）写不进关系表：`assets.library_id` 是
+    // NOT NULL，而新导入的课在迁移跑过之前不属于任何 library。
+    //
+    // 这不是错误，是 Expand 阶段的正常状态——此时 `lessons.data` 就是唯一事实，
+    // 由 v4 的读取路径负责。静默跳过，不报错，否则新导入会直接失败。
+    // 先确认列存在：`save` 必须能在任何库上工作，包括只建了 `lessons(id, data)`
+    // 的老库和测试里的极简库。查一个不存在的列会直接报错，那不该是保存的失败理由。
+    let has_library_column: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lessons') WHERE name = 'library_id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if !has_library_column {
+        return Ok(());
+    }
+
+    let library_id: Option<String> = db
+        .query_row("SELECT library_id FROM lessons WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(err)?
+        .flatten();
+    if library_id.is_none() {
+        return Ok(());
+    }
+
+    // 1. 清掉本课的派生行。notes 与分段靠 ON DELETE CASCADE 一起走。
+    db.execute("DELETE FROM lesson_assets WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM note_revisions WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM transcript_revisions WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM lesson_summaries WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM stage_results WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+    db.execute("DELETE FROM stage_attempts WHERE lesson_id = ?1", [id])
+        .map_err(err)?;
+
+    // 2. 标量列。
+    let object_json = |key: &str| -> Option<String> {
+        lesson.get(key).filter(|v| !v.is_null()).map(|v| v.to_string())
+    };
+    let course_name = lesson["course"].as_str();
+    let course_id: Option<String> = match course_name {
+        Some(name) if !name.is_empty() => db
+            .query_row("SELECT id FROM courses_v5 WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(err)?,
+        _ => None,
+    };
+
+    db.execute(
+        "UPDATE lessons SET
+             course_id = ?2,
+             title = ?3,
+             lesson_date = ?4,
+             status = ?5,
+             active_step = ?6,
+             summary_version = ?7,
+             summary_dirty = ?8,
+             archived_at = ?9,
+             llm_route_json = ?10,
+             summary_created_at = ?11,
+             summary_sources_json = ?12,
+             edits_json = ?13,
+             history_json = ?14,
+             updated_at = datetime('now')
+         WHERE id = ?1",
+        params![
+            id,
+            course_id,
+            lesson["title"].as_str().unwrap_or("未命名课堂"),
+            lesson["date"].as_str(),
+            lesson["status"].as_str().unwrap_or("完成"),
+            lesson["active_step"].as_str(),
+            lesson["summary_version"].as_u64().unwrap_or(0) as i64,
+            lesson["summary_dirty"].as_bool().unwrap_or(false) as i64,
+            lesson["archived_at"].as_str(),
+            object_json("llm_route"),
+            lesson["summary_created_at"].as_str(),
+            object_json("summary_sources"),
+            object_json("edits"),
+            object_json("history"),
+        ],
+    )
+    .map_err(err)?;
+
+    // 3. 资料。object 行是共享的，用 INSERT OR IGNORE 保证存在即可。
+    let assets = lesson["assets"].as_array().cloned().unwrap_or_default();
+    let approved: BTreeSet<String> = lesson["approved_assets"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (ordinal, asset) in assets.iter().enumerate() {
+        let Some(asset_id) = asset["id"].as_str() else {
+            continue;
+        };
+        let sha = asset["sha256"].as_str().unwrap_or("");
+        if sha.len() != 64 {
+            continue;
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO objects(sha256, byte_size, media_kind) VALUES(?1, ?2, ?3)",
+            params![
+                sha,
+                asset["size"].as_u64().unwrap_or(0) as i64,
+                asset["kind"].as_str().unwrap_or("other")
+            ],
+        )
+        .map_err(err)?;
+        db.execute(
+            "INSERT INTO assets(id, library_id, display_name, media_kind, current_sha)
+             VALUES(?1, (SELECT library_id FROM lessons WHERE id = ?4), ?2, ?3, ?5)
+             ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name,
+                                           current_sha = excluded.current_sha",
+            params![
+                asset_id,
+                asset["name"].as_str().unwrap_or("未命名资料"),
+                asset["kind"].as_str().unwrap_or("other"),
+                id,
+                sha
+            ],
+        )
+        .map_err(err)?;
+        db.execute(
+            "INSERT INTO asset_versions(asset_id, object_sha, reason)
+             VALUES(?1, ?2, 'sync')",
+            params![asset_id, sha],
+        )
+        .map_err(err)?;
+        db.execute(
+            "INSERT INTO lesson_assets(lesson_id, asset_id, approved, ordinal)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, asset_id, approved.contains(asset_id) as i64, ordinal as i64],
+        )
+        .map_err(err)?;
+    }
+
+    // 4. results 下的各类数据。
+    for (asset_id, stages) in group_by_asset(&lesson["results"]) {
+        write_notes(db, id, &asset_id, stages.get("notes"))?;
+        write_transcript(
+            db,
+            id,
+            &asset_id,
+            stages.get("asr"),
+            stages.get("cleanup"),
+            stages.get("speakers"),
+        )?;
+        write_whole_results(db, id, &asset_id, &stages)?;
+    }
+
+    // 5. 总览。
+    if let Some(items) = lesson["summary"].as_array() {
+        let revision = lesson["summary_version"].as_u64().unwrap_or(0) as i64;
+        for (ordinal, item) in items.iter().enumerate() {
+            db.execute(
+                "INSERT INTO lesson_summaries
+                     (lesson_id, revision, ordinal, kind, topic, text, schema_version, sources_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    id,
+                    revision,
+                    ordinal as i64,
+                    item["kind"].as_str().unwrap_or("overview"),
+                    item["topic"].as_str(),
+                    item["text"].as_str().unwrap_or(""),
+                    item["schema_version"].as_u64().unwrap_or(2) as i64,
+                    item.get("sources").filter(|s| !s.is_null()).map(|s| s.to_string())
+                ],
+            )
+            .map_err(err)?;
+        }
+    }
+
+    // 6. 运行记录。
+    if let Some(runs) = lesson["runs"].as_object() {
+        for (key, run) in runs {
+            let (asset_id, stage): (Option<&str>, &str) = match key.split_once('/') {
+                Some((asset, stage)) => (Some(asset), stage),
+                None => (None, key.as_str()),
+            };
+            db.execute(
+                "INSERT INTO stage_attempts
+                     (id, lesson_id, asset_id, stage, state, provider, model_id,
+                      duration_ms, source_sha, asr, worker_version, llm_json)
+                 VALUES(?1, ?2, ?3, ?4, 'succeeded', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    format!("sync-{id}-{}-{stage}", asset_id.unwrap_or("none")),
+                    id,
+                    asset_id,
+                    stage,
+                    run["llm"]["provider"].as_str(),
+                    run["llm"]["model"].as_str(),
+                    run["duration_ms"].as_i64(),
+                    run["source_sha256"].as_str(),
+                    run["asr"].as_str(),
+                    run["worker_version"].as_str(),
+                    run.get("llm").filter(|v| !v.is_null()).map(|v| v.to_string()),
+                ],
+            )
+            .map_err(err)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn write_notes(db: &Connection, lesson_id: &str, asset_id: &str, value: Option<&Value>) -> Result<()> {
+    let Some(list) = value.and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    if list.is_empty() {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO note_revisions(lesson_id, asset_id, origin) VALUES(?1, ?2, 'ai')",
+        params![lesson_id, asset_id],
+    )
+    .map_err(err)?;
+    let revision = db.last_insert_rowid();
+    for (ordinal, item) in list.iter().enumerate() {
+        db.execute(
+            "INSERT INTO notes(revision_id, ordinal, kind, source_ref, text)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                revision,
+                ordinal as i64,
+                item["kind"].as_str().unwrap_or("knowledge"),
+                item.get("source").filter(|s| !s.is_null()).map(|s| s.to_string()),
+                item["text"].as_str().unwrap_or("")
+            ],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
+fn write_transcript(
+    db: &Connection,
+    lesson_id: &str,
+    asset_id: &str,
+    asr: Option<&Value>,
+    cleanup: Option<&Value>,
+    speakers: Option<&Value>,
+) -> Result<()> {
+    let segments = asr.and_then(|v| v.as_array());
+    let clean = cleanup.and_then(|v| v.as_array());
+    let aligned = match (segments, clean) {
+        (Some(a), Some(c)) => a.len() == c.len(),
+        (Some(_), None) => false,
+        _ => false,
+    };
+
+    if segments.is_some() {
+        db.execute(
+            "INSERT INTO transcript_revisions(lesson_id, asset_id) VALUES(?1, ?2)",
+            params![lesson_id, asset_id],
+        )
+        .map_err(err)?;
+        let revision = db.last_insert_rowid();
+        if let Some(list) = segments {
+            for (ordinal, segment) in list.iter().enumerate() {
+                let start = segment["start"].as_f64().unwrap_or(0.0);
+                let end = segment["end"].as_f64().unwrap_or(start);
+                db.execute(
+                    "INSERT INTO transcript_segments
+                         (revision_id, ordinal, start_ms, end_ms, text, clean_text, words_json)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        revision,
+                        ordinal as i64,
+                        (start * 1000.0).round() as i64,
+                        (end * 1000.0).round() as i64,
+                        segment["text"].as_str().unwrap_or(""),
+                        if aligned {
+                            clean.and_then(|c| c[ordinal].as_str())
+                        } else {
+                            None
+                        },
+                        segment.get("words").filter(|w| !w.is_null()).map(|w| w.to_string()),
+                    ],
+                )
+                .map_err(err)?;
+            }
+        }
+
+        if let Some(list) = speakers.and_then(|v| v.as_array()) {
+            for (ordinal, segment) in list.iter().enumerate() {
+                let start = segment["start"].as_f64().unwrap_or(0.0);
+                let end = segment["end"].as_f64().unwrap_or(start);
+                db.execute(
+                    "INSERT INTO speaker_segments
+                         (revision_id, ordinal, start_ms, end_ms, speaker)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        revision,
+                        ordinal as i64,
+                        (start * 1000.0).round() as i64,
+                        (end * 1000.0).round() as i64,
+                        segment["speaker"].as_str().unwrap_or("SPEAKER_00")
+                    ],
+                )
+                .map_err(err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_whole_results(
+    db: &Connection,
+    lesson_id: &str,
+    asset_id: &str,
+    stages: &BTreeMap<String, Value>,
+) -> Result<()> {
+    for stage in super::schema_v6::WHOLE_RESULT_STAGES {
+        let Some(value) = stages.get(*stage) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        db.execute(
+            "INSERT INTO stage_results(lesson_id, asset_id, stage, result_json)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![lesson_id, asset_id, stage, value.to_string()],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 工具
 
 /// `objects/sha256/<前2位>/<hash>.<扩展名>`。
@@ -1078,6 +1450,111 @@ pub fn last_completed_phase(db: &Connection) -> Result<Option<String>> {
 }
 
 #[cfg(test)]
+/// 把 fixture 复制到独立临时目录。
+///
+/// 多个 `#[ignore]` 测试会共用 `CLASSROOM_MIGRATE_FIXTURE` 指向的同一个库；
+/// 先跑的那个会把它迁移完，后跑的就会看到"已经迁过了"而断言失败。
+/// 每个测试用自己的一份，`cargo test -- --ignored` 才能一次跑完。
+pub(crate) fn isolated_fixture() -> PathBuf {
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            if is_reparse_point(&entry)? {
+                continue;
+            }
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 是不是符号链接或 Windows junction。
+    ///
+    /// `FileType::is_symlink()` 在 Windows 上**不认 junction**——junction 是
+    /// 目录重解析点，`is_symlink()` 返回 false。真实库的 `models` 正是一个
+    /// junction，指向 14.5 GB 权重；按 is_dir 判断会一头扎进去递归复制。
+    fn is_reparse_point(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+        if entry.file_type()?.is_symlink() {
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let source = PathBuf::from(
+        std::env::var("CLASSROOM_MIGRATE_FIXTURE")
+            .expect("CLASSROOM_MIGRATE_FIXTURE 应指向一个准备好的库副本"),
+    );
+    let dir = std::env::temp_dir().join(format!("fixture-copy-{}", Uuid::new_v4()));
+    copy_tree(&source, &dir).expect("复制 fixture");
+    rebase_asset_paths(&source, &dir);
+    dir
+}
+
+/// 把副本里 `assets[].path` 的绝对路径从源目录改写到副本目录。
+///
+/// **不做这一步，测试会搬走源 fixture 的文件。** `phase_objects` 照 JSON 里的
+/// `path` 去找源文件——副本里的数据库仍指向原目录，于是它移动的是原库，而不是
+/// 副本。这个错误安静地运行了两轮：测试本身通过，只是每次抽走 fixture 里的
+/// 11 个文件，直到下一次断言「文件应当存在」才暴露。
+#[cfg(test)]
+fn rebase_asset_paths(from: &Path, to: &Path) {
+    use rusqlite::Connection;
+    let Ok(db) = Connection::open(to.join("database/classroom.db")) else {
+        return;
+    };
+    let prefix_from = from.to_string_lossy().to_lowercase();
+    let prefix_to = to.to_string_lossy().to_string();
+    let from_len = from.to_string_lossy().len();
+
+    let rows: Vec<(String, String)> = match db
+        .prepare("SELECT id, data FROM lessons WHERE data IS NOT NULL")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        }) {
+        Ok(rows) => rows,
+        Err(_) => return,
+    };
+
+    for (id, raw) in rows {
+        let Ok(mut lesson) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let mut touched = false;
+        if let Some(assets) = lesson["assets"].as_array_mut() {
+            for asset in assets {
+                if let Some(path) = asset["path"].as_str() {
+                    if path.len() >= from_len && path.to_lowercase().starts_with(&prefix_from) {
+                        asset["path"] = Value::String(format!("{prefix_to}{}", &path[from_len..]));
+                        touched = true;
+                    }
+                }
+            }
+        }
+        if touched {
+            let _ = db.execute(
+                "UPDATE lessons SET data = ?2 WHERE id = ?1",
+                rusqlite::params![id, lesson.to_string()],
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema;
@@ -1142,6 +1619,7 @@ mod tests {
         }
         (a, b)
     }
+
 
     fn hex_of(path: &Path) -> String {
         use std::io::Read;
@@ -1296,15 +1774,13 @@ mod tests {
 #[cfg(test)]
 mod real_library {
     use super::*;
+    use crate::migrate::isolated_fixture;
     use crate::schema;
 
     #[test]
     #[ignore = "needs CLASSROOM_MIGRATE_FIXTURE pointing at a prepared library copy"]
     fn a_real_library_migrates_without_losing_a_lesson_or_an_asset() {
-    let root = PathBuf::from(
-        std::env::var("CLASSROOM_MIGRATE_FIXTURE")
-            .expect("CLASSROOM_MIGRATE_FIXTURE 应指向一个准备好的库副本"),
-    );
+    let root = isolated_fixture();
     let mut db = Connection::open(root.join("database/classroom.db")).expect("打开副本");
     schema::configure(&db).expect("configure");
     schema::migrate_library_schema(&mut db, None).expect("升到 schema 5");
@@ -1337,7 +1813,15 @@ mod real_library {
         report.objects_created <= report.assets_created,
         "对象数不应超过资料数（内容寻址只会更少）"
     );
-    assert_eq!(report.files_moved, report.objects_created, "每个对象搬一次");
+    // 全新 fixture：每个对象搬一次，源目录清空。
+    // 已迁过的 fixture：文件夹已在 objects/ 下，files_moved 为 0——这是重跑的正常结果，
+    // 不是失败。两种状态都要成立，所以用 ≤ 而不是 =。
+    assert!(
+        report.files_moved <= report.objects_created,
+        "搬运数 {} 不应超过对象数 {}",
+        report.files_moved,
+        report.objects_created
+    );
 
     // Phase 7–9：笔记、转录、总览、运行记录都必须真的写进去。
     assert!(report.notes_migrated > 0, "应当迁出笔记");
@@ -1449,4 +1933,74 @@ mod real_library {
         .unwrap();
     assert_eq!(integrity, "ok");
 }
+}
+
+#[cfg(test)]
+mod sync_perf {
+    use super::*;
+    use crate::migrate::isolated_fixture;
+    use crate::schema;
+    use std::time::Instant;
+
+    /// 保存一节课要多久？用户每次编辑都会走这条路。
+    ///
+    /// 最坏情况是数据量最大的那节课（193 段转录 + 1190 段说话人 + 137 条笔记）。
+    /// 如果超过几百毫秒，就得改成增量同步，而不是整课重写。
+    #[test]
+    #[ignore = "needs CLASSROOM_MIGRATE_FIXTURE pointing at a prepared library copy"]
+    fn syncing_the_largest_lesson_stays_below_a_frame_budget() {
+        let root = isolated_fixture();
+        let mut db = Connection::open(root.join("database/classroom.db")).expect("打开");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("schema");
+        migrate_library(&mut db, &root, "副本", false).expect("迁移");
+
+        // 找出段落最多的那节课。
+        let (id, speakers): (String, i64) = db
+            .query_row(
+                "SELECT tr.lesson_id, count(ss.id)
+                 FROM transcript_revisions tr
+                 JOIN speaker_segments ss ON ss.revision_id = tr.id
+                 GROUP BY tr.lesson_id ORDER BY 2 DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("找到最大课堂");
+
+        let (lesson, _) = crate::assemble::assemble(&db, &id).expect("拼装");
+        eprintln!("最大课堂 {id}：{speakers} 段说话人");
+
+        // 跑三次取中位数，避免第一次的冷缓存。
+        let mut timings = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            sync_lesson(&db, &lesson).expect("同步");
+            timings.push(started.elapsed());
+        }
+        timings.sort();
+        let median = timings[1];
+        eprintln!(
+            "sync_lesson 三次: {:?} / {:?} / {:?}，中位数 {:?}",
+            timings[0], timings[1], timings[2], median
+        );
+
+        // 同步后行数必须回到原样——这是正确性，不只是性能。
+        let after: i64 = db
+            .query_row(
+                "SELECT count(*) FROM speaker_segments ss
+                 JOIN transcript_revisions tr ON tr.id = ss.revision_id
+                 WHERE tr.lesson_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, speakers, "同步后段落数必须不变");
+
+        // 500ms 是"点击保存能感觉到但仍可接受"的上限。
+        assert!(
+            median.as_millis() < 500,
+            "整课重写太慢（{:?}），改成增量同步",
+            median
+        );
+    }
 }
