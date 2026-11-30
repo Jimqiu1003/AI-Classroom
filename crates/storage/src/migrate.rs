@@ -43,6 +43,11 @@ pub struct MigrationReport {
     pub objects_created: usize,
     pub files_moved: usize,
     pub bytes_moved: u64,
+    pub notes_migrated: usize,
+    pub transcript_segments: usize,
+    pub speaker_segments: usize,
+    pub summaries: usize,
+    pub stage_runs: usize,
     /// 无法自动处理的情况。非空意味着迁移**不完整**，调用方要展示给用户。
     pub warnings: Vec<String>,
 }
@@ -55,6 +60,10 @@ enum Phase {
     Lessons,
     Assets,
     Objects,
+    Notes,
+    Transcript,
+    Summary,
+    Runs,
 }
 
 impl Phase {
@@ -65,6 +74,10 @@ impl Phase {
             Phase::Lessons => "phase-4-lessons",
             Phase::Assets => "phase-5-assets",
             Phase::Objects => "phase-6-objects",
+            Phase::Notes => "phase-7-notes",
+            Phase::Transcript => "phase-7-transcript",
+            Phase::Summary => "phase-7-summary",
+            Phase::Runs => "phase-8-runs",
         }
     }
 }
@@ -92,6 +105,10 @@ pub fn migrate_library(
         phase_lessons(db, &library_id, dry_run, &mut report)?;
         phase_assets(db, &library_id, dry_run, &mut report)?;
         phase_objects(db, root, &library_id, dry_run, &mut report)?;
+        phase_notes(db, dry_run, &mut report)?;
+        phase_transcript(db, dry_run, &mut report)?;
+        phase_summary(db, dry_run, &mut report)?;
+        phase_runs(db, dry_run, &mut report)?;
         Ok(())
     })();
 
@@ -516,6 +533,340 @@ fn phase_objects(
     Ok(())
 }
 
+// ---------------------------------------------------------------- Phase 7
+
+/// 每节课的完整 JSON。`column` 的取法与 `asset_rows` 相同：
+/// 正常迁移读 `legacy_json`；dry run 时它还没被 Phase 4 填充，要读原始的 `data`。
+fn results_by_lesson(db: &Connection, column: &str) -> Result<Vec<(String, Value)>> {
+    debug_assert!(column == "data" || column == "legacy_json");
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT id, {column} FROM lessons WHERE {column} IS NOT NULL ORDER BY id"
+        ))
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, raw)| serde_json::from_str::<Value>(&raw).ok().map(|v| (id, v)))
+        .collect())
+}
+
+/// `{"<asset>/<stage>": ...}` → `{asset: {stage: ...}}`
+fn group_by_asset(results: &Value) -> BTreeMap<String, BTreeMap<String, Value>> {
+    let mut grouped: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    if let Some(map) = results.as_object() {
+        for (key, value) in map {
+            if let Some((asset, stage)) = key.split_once('/') {
+                grouped
+                    .entry(asset.to_owned())
+                    .or_default()
+                    .insert(stage.to_owned(), value.clone());
+            }
+        }
+    }
+    grouped
+}
+
+/// 笔记：每个 (课堂, 资料) 一次生成 = 一个 `note_revisions`，条目进 `notes`。
+fn phase_notes(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> Result<()> {
+    let column = if dry_run { "data" } else { "legacy_json" };
+    for (lesson_id, parsed) in results_by_lesson(db, column)? {
+        for (asset_id, stages) in group_by_asset(&parsed["results"]) {
+            let Some(list) = stages.get("notes").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            report.notes_migrated += list.len();
+            if dry_run {
+                continue;
+            }
+
+            // 可重入：这一对已经有 revision 就跳过。
+            let existing: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM note_revisions WHERE lesson_id=?1 AND asset_id=?2)",
+                    params![lesson_id, asset_id],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            if existing {
+                continue;
+            }
+
+            db.execute(
+                "INSERT INTO note_revisions(lesson_id, asset_id, origin) VALUES(?1, ?2, 'ai')",
+                params![lesson_id, asset_id],
+            )
+            .map_err(err)?;
+            let revision = db.last_insert_rowid();
+
+            for (ordinal, item) in list.iter().enumerate() {
+                db.execute(
+                    "INSERT INTO notes(revision_id, ordinal, kind, source_ref, text)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        revision,
+                        ordinal as i64,
+                        item["kind"].as_str().unwrap_or("knowledge"),
+                        item.get("source").filter(|s| !s.is_null()).map(|s| s.to_string()),
+                        item["text"].as_str().unwrap_or("")
+                    ],
+                )
+                .map_err(err)?;
+            }
+        }
+    }
+    if !dry_run {
+        checkpoint(db, Phase::Notes, &report.notes_migrated.to_string())?;
+    }
+    Ok(())
+}
+
+/// 转录：`asr` → `transcript_segments`，`cleanup` 按**索引**回填 `clean_text`，
+/// `speakers` → `speaker_segments`。
+///
+/// `cleanup` 是无 id 的纯字符串数组，只靠位置与 `asr` 对应。长度不等时报警告
+/// 而不是静默截断——那会让后续的文本与时间戳错位。
+fn phase_transcript(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> Result<()> {
+    let column = if dry_run { "data" } else { "legacy_json" };
+    for (lesson_id, parsed) in results_by_lesson(db, column)? {
+        for (asset_id, stages) in group_by_asset(&parsed["results"]) {
+            let Some(asr) = stages.get("asr").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let cleanup = stages
+                .get("cleanup")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !cleanup.is_empty() && cleanup.len() != asr.len() {
+                report.warnings.push(format!(
+                    "课堂 {lesson_id} 的资料 {asset_id}：cleanup {} 条与 asr {} 段长度不一致，未回填 clean_text",
+                    cleanup.len(),
+                    asr.len()
+                ));
+            }
+            let aligned = cleanup.len() == asr.len();
+
+            report.transcript_segments += asr.len();
+            if let Some(speakers) = stages.get("speakers").and_then(|v| v.as_array()) {
+                report.speaker_segments += speakers.len();
+            }
+            if dry_run {
+                continue;
+            }
+
+            let existing: Option<i64> = db
+                .query_row(
+                    "SELECT id FROM transcript_revisions WHERE lesson_id=?1 AND asset_id=?2 LIMIT 1",
+                    params![lesson_id, asset_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            let revision = match existing {
+                Some(id) => id,
+                None => {
+                    db.execute(
+                        "INSERT INTO transcript_revisions(lesson_id, asset_id) VALUES(?1, ?2)",
+                        params![lesson_id, asset_id],
+                    )
+                    .map_err(err)?;
+                    db.last_insert_rowid()
+                }
+            };
+
+            let already: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM transcript_segments WHERE revision_id=?1",
+                    [revision],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            if already == 0 {
+                for (ordinal, segment) in asr.iter().enumerate() {
+                    let start = segment["start"].as_f64().unwrap_or(0.0);
+                    let end = segment["end"].as_f64().unwrap_or(start);
+                    let clean = if aligned {
+                        cleanup[ordinal].as_str()
+                    } else {
+                        None
+                    };
+                    db.execute(
+                        "INSERT INTO transcript_segments
+                             (revision_id, ordinal, start_ms, end_ms, text, clean_text, words_json)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            revision,
+                            ordinal as i64,
+                            (start * 1000.0).round() as i64,
+                            (end * 1000.0).round() as i64,
+                            segment["text"].as_str().unwrap_or(""),
+                            clean,
+                            segment
+                                .get("words")
+                                .filter(|w| !w.is_null())
+                                .map(|w| w.to_string())
+                        ],
+                    )
+                    .map_err(err)?;
+                }
+            }
+
+            let speakers_already: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM speaker_segments WHERE revision_id=?1",
+                    [revision],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            if speakers_already == 0 {
+                if let Some(speakers) = stages.get("speakers").and_then(|v| v.as_array()) {
+                    for (ordinal, segment) in speakers.iter().enumerate() {
+                        let start = segment["start"].as_f64().unwrap_or(0.0);
+                        let end = segment["end"].as_f64().unwrap_or(start);
+                        db.execute(
+                            "INSERT INTO speaker_segments
+                                 (revision_id, ordinal, start_ms, end_ms, speaker)
+                             VALUES(?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                revision,
+                                ordinal as i64,
+                                (start * 1000.0).round() as i64,
+                                (end * 1000.0).round() as i64,
+                                segment["speaker"].as_str().unwrap_or("SPEAKER_00")
+                            ],
+                        )
+                        .map_err(err)?;
+                    }
+                }
+            }
+        }
+    }
+    if !dry_run {
+        checkpoint(
+            db,
+            Phase::Transcript,
+            &format!(
+                "{} segments / {} speakers",
+                report.transcript_segments, report.speaker_segments
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// 课堂总览。`summary_version` 是笔记结构版本，与 `user_version` 无关。
+fn phase_summary(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> Result<()> {
+    let column = if dry_run { "data" } else { "legacy_json" };
+    for (lesson_id, parsed) in results_by_lesson(db, column)? {
+        let Some(items) = parsed["summary"].as_array() else {
+            continue;
+        };
+        report.summaries += items.len();
+        if dry_run || items.is_empty() {
+            continue;
+        }
+
+        let already: i64 = db
+            .query_row(
+                "SELECT count(*) FROM lesson_summaries WHERE lesson_id=?1",
+                [&lesson_id],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if already > 0 {
+            continue;
+        }
+
+        let revision = parsed["summary_version"].as_u64().unwrap_or(0) as i64;
+        for (ordinal, item) in items.iter().enumerate() {
+            db.execute(
+                "INSERT INTO lesson_summaries
+                     (lesson_id, revision, ordinal, kind, topic, text, schema_version, sources_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    lesson_id,
+                    revision,
+                    ordinal as i64,
+                    item["kind"].as_str().unwrap_or("overview"),
+                    item["topic"].as_str(),
+                    item["text"].as_str().unwrap_or(""),
+                    item["schema_version"].as_u64().unwrap_or(2) as i64,
+                    item.get("sources").map(|s| s.to_string())
+                ],
+            )
+            .map_err(err)?;
+        }
+    }
+    if !dry_run {
+        checkpoint(db, Phase::Summary, &report.summaries.to_string())?;
+    }
+    Ok(())
+}
+
+/// 每个 stage 的运行元数据。v4 的键是 `<asset>/<stage>`，值是模型、耗时、输入 hash。
+fn phase_runs(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> Result<()> {
+    let column = if dry_run { "data" } else { "legacy_json" };
+    for (lesson_id, parsed) in results_by_lesson(db, column)? {
+        let Some(runs) = parsed["runs"].as_object() else {
+            continue;
+        };
+        report.stage_runs += runs.len();
+        if dry_run {
+            continue;
+        }
+
+        for (key, run) in runs {
+            let (asset_id, stage): (Option<&str>, &str) = match key.split_once('/') {
+                Some((asset, stage)) => (Some(asset), stage),
+                None => (None, key.as_str()),
+            };
+            let attempt_id = format!("migrated-{lesson_id}-{}-{stage}", asset_id.unwrap_or("none"));
+            let exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM stage_attempts WHERE id=?1)",
+                    [&attempt_id],
+                    |row| row.get(0),
+                )
+                .map_err(err)?;
+            if exists {
+                continue;
+            }
+            db.execute(
+                "INSERT INTO stage_attempts
+                     (id, lesson_id, asset_id, stage, state, provider, model_id,
+                      duration_ms, source_sha, started_at)
+                 VALUES(?1, ?2, ?3, ?4, 'succeeded', ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    attempt_id,
+                    lesson_id,
+                    asset_id,
+                    stage,
+                    run["llm"]["provider"].as_str(),
+                    run["llm"]["model"].as_str(),
+                    run["duration_ms"].as_i64(),
+                    run["source_sha256"].as_str(),
+                    run["started_at"].as_str()
+                ],
+            )
+            .map_err(err)?;
+        }
+    }
+    if !dry_run {
+        checkpoint(db, Phase::Runs, &report.stage_runs.to_string())?;
+    }
+    Ok(())
+}
+
 /// 递归统计普通文件数量。目录不存在返回 0。
 fn count_files(dir: &Path) -> usize {
     match fs::read_dir(dir) {
@@ -896,6 +1247,51 @@ mod real_library {
         "对象数不应超过资料数（内容寻址只会更少）"
     );
     assert_eq!(report.files_moved, report.objects_created, "每个对象搬一次");
+
+    // Phase 7–9：笔记、转录、总览、运行记录都必须真的写进去。
+    assert!(report.notes_migrated > 0, "应当迁出笔记");
+    assert!(report.transcript_segments > 0, "应当迁出转录段落");
+    assert!(report.speaker_segments > 0, "应当迁出说话人段落");
+    assert!(report.summaries > 0, "应当迁出课堂总览");
+    assert!(report.stage_runs > 0, "应当迁出 stage 运行记录");
+
+    let notes: i64 = db
+        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(notes as usize, report.notes_migrated);
+
+    let segments: i64 = db
+        .query_row("SELECT count(*) FROM transcript_segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(segments as usize, report.transcript_segments);
+
+    let speakers: i64 = db
+        .query_row("SELECT count(*) FROM speaker_segments", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(speakers as usize, report.speaker_segments);
+
+    // cleanup 是纯字符串数组，只能按位置对齐。真实库里 4 节课全部对齐，
+    // 所以每一段都应当有 clean_text。若这里下降，说明某节课的长度不一致。
+    let filled: i64 = db
+        .query_row(
+            "SELECT count(*) FROM transcript_segments WHERE clean_text IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        filled, segments,
+        "cleanup 应当完整回填；有缺口说明长度对不上，检查 warnings"
+    );
+
+    // 时间戳单位是毫秒。若误把秒写进来，最大值会小于音频时长（分钟量级）。
+    let max_end: i64 = db
+        .query_row("SELECT max(end_ms) FROM transcript_segments", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        max_end > 60_000,
+        "end_ms 看起来不是毫秒（最大值 {max_end}），检查是否漏乘 1000"
+    );
     // 真实库里 assets/ 可能残留不属于任何课堂的重复副本——
     // 那是预期内的，迁移不删它们。除此之外不应有别的警告。
     let unexpected: Vec<&String> = report
