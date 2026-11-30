@@ -38,6 +38,10 @@ fn push_history(item: &mut Value, event: Value) {
 }
 struct Store {
     root: PathBuf,
+    /// Shared by every classroom library, so switching libraries never costs
+    /// another full set of weights.
+    models: PathBuf,
+    model_message: Option<String>,
     db: Mutex<Connection>,
     gpu: Mutex<()>,
     cpu: Mutex<()>,
@@ -90,7 +94,7 @@ fn catalog(app: tauri::AppHandle, state: State<Store>) -> Result<Value> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)?;
     Ok(
-        json!({"root":state.root,"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION"),"storage":library::status(&app, &state.storage_message)}),
+        json!({"root":state.root,"model_store":json!({"root":state.models,"message":state.model_message}),"lessons":lessons,"courses":names,"version":env!("CARGO_PKG_VERSION"),"storage":library::status(&app, &state.storage_message)}),
     )
 }
 #[tauri::command]
@@ -171,7 +175,9 @@ async fn import_lesson(
     if course.trim().is_empty() || title.trim().is_empty() {
         return Err("请填写课程与标题".into());
     }
-    let sources = if reference.unwrap_or(false) { Sources::Reference } else { Sources::Copy };
+    // 默认走硬链接：同卷零拷贝，且删掉原文件后库内副本仍在。
+    // 跨卷时 `import_files` 会自动回退为复制。
+    let sources = if reference.unwrap_or(false) { Sources::Reference } else { Sources::Link };
     let dropped = { std::mem::take(&mut *state.dropped.lock().map_err(err)?) };
     if !dropped.is_empty() {
         return import_files(
@@ -681,16 +687,21 @@ fn main() {
         if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.set_focus();}
     })).setup(|app|{
  let cfg=app.path().app_config_dir()?;
- let library=library::start(&cfg,app.path().app_local_data_dir()?)
+ let data_root=app.path().app_local_data_dir()?;
+ let library=library::start(&cfg,data_root.clone(),data_root)
      .or_else(|error| if std::env::var_os("CLASSROOM_DATA").is_some() {
          Err(error)
      } else {
-         library::recover(&cfg,error)
+         library::recover(&cfg, &app.path().app_local_data_dir().map_err(|e| e.to_string())?, error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
+ let (models,model_message)=models::resolve(app.path().app_local_data_dir()?.join("models"),&root);
+ if let Some(note)=&model_message{eprintln!("模型库：{note}");}
  let mut db = db;
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;
+ // 资料现在按内容寻址存放在 objects/ 下；assets/ 保留给旧库里的历史课堂。
+ scope.allow_directory(root.join("objects"),true)?;
  scope.allow_directory(root.join("assets"),true)?;
  let (queue, pending)=std::sync::mpsc::channel::<String>();
  let resumed = {
@@ -715,7 +726,7 @@ fn main() {
  if let Err(error) = classroom_storage::converge_stale_attempts(&mut db, 0) {
      eprintln!("云端请求记录收敛失败：{error}");
  }
-  app.manage(Store{root,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
+  app.manage(Store{root,models,model_message,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
  Ok(())
  }).on_window_event(|window,event|{
      if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop{paths,..})=event{

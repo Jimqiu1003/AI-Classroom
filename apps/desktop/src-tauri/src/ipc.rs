@@ -344,8 +344,8 @@ mod tests {
     #[test]
     fn a_worker_that_reports_a_version_hands_that_version_to_the_desktop() {
         let response =
-            json!({"type":"hello","version": VERSION,"worker_version":"2.0.0rc1","note_schema":2});
-        assert_eq!(negotiated_version(&response).unwrap(), "2.0.0rc1");
+            json!({"type":"hello","version": VERSION,"worker_version":"2.1.0-rc.1","note_schema":2});
+        assert_eq!(negotiated_version(&response).unwrap(), "2.1.0-rc.1");
     }
 
     #[test]

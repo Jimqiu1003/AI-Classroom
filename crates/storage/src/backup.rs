@@ -33,6 +33,28 @@ pub fn create_database_snapshot(source: &Connection, directory: &Path) -> Result
     Ok(published)
 }
 
+/// 把数据库复制到**指定文件路径**，目标目录可以已经存在。
+///
+/// `create_database_snapshot` 要求目标目录是新的——它服务的是「备份到一个新目录」。
+/// 但把库内数据库搬到全局位置时，目标是 `AppData` 里一个固定文件名，目录早就有了。
+/// 两者的安全要求一样：先写 `.partial`、校验通过、再原子改名。
+pub fn copy_database_to(source: &Connection, target: &Path) -> Result<()> {
+    if !source.is_autocommit() {
+        return Err("Finish the source transaction before taking a snapshot".into());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(err)?;
+    }
+    let partial = target.with_extension("db.partial");
+    let _ = fs::remove_file(&partial);
+    let result = copy_verified(source, &partial)
+        .and_then(|()| fs::rename(&partial, target).map_err(err));
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
 /// Restore a published snapshot into a new directory, leaving the input intact.
 pub fn restore_database_snapshot(snapshot: &Path, directory: &Path) -> Result<PathBuf> {
     if snapshot

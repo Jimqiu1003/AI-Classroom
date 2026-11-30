@@ -15,6 +15,24 @@ spec.loader.exec_module(worker)
 
 class WorkerContract(unittest.TestCase):
 
+    def test_weights_come_from_the_shared_store_the_request_names(self):
+        """The desktop shares one model store across libraries; a request without
+        the key still names the old in-library location."""
+        self.assertEqual(worker.model_store({"root": "library", "models": "shared"}),
+                         Path("shared"))
+        self.assertEqual(worker.model_store({"root": "library"}), Path("library") / "models")
+
+    def test_an_activated_version_resolves_inside_the_shared_store(self):
+        with tempfile.TemporaryDirectory() as temp:
+            models = Path(temp) / "models"
+            (models / ".active").mkdir(parents=True)
+            (models / ".active" / "faster-whisper-large-v3.json").write_text(
+                json.dumps({"version": "2.0"}), encoding="utf-8")
+            self.assertEqual(
+                worker.model_folder(models, "faster-whisper-large-v3"),
+                models / ".versions" / "faster-whisper-large-v3" / "2.0",
+            )
+
     def test_starter_cpu_profile_uses_local_english_model_without_gpu(self):
         from types import SimpleNamespace
         word = SimpleNamespace(start=0.1, end=0.4, word="hello")

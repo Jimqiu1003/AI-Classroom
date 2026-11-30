@@ -3,6 +3,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -43,15 +44,19 @@ pub fn backup_library(db: &Connection, root: &Path, destination: &Path) -> Resul
             database_sha256: digest(&snapshot)?,
             files: BTreeMap::new(),
         };
-        for directory in ["assets", "derived"] {
+        // `objects` 是内容寻址后的素材主目录（source.rs 的 object_path）；
+        // `assets` 只为旧库兼容仍然备份——迁移 PR 之前两种布局会同时存在。
+        // `staging` 是写入中间态，不进备份。
+        for directory in ["assets", "objects", "derived"] {
             let source = root.join(directory);
             if source.try_exists().map_err(err)? {
                 collect_files(root, &source, &destination, &mut manifest.files)?;
             }
         }
-        let db =
+        // 快照只读；登记备份要写回**外层**的 `db`，所以这里换个名字，别遮蔽它。
+        let snapshot_db =
             Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
-        for (_, mut lesson) in lessons(&db)? {
+        for (_, mut lesson) in lessons(&snapshot_db)? {
             relocate(&mut lesson, &manifest, &destination)?;
         }
         let marker = destination.join("manifest.partial");
@@ -59,7 +64,52 @@ pub fn backup_library(db: &Connection, root: &Path, destination: &Path) -> Resul
         serde_json::to_writer_pretty(&mut file, &manifest).map_err(err)?;
         file.sync_all().map_err(err)?;
         drop(file);
-        fs::rename(marker, destination.join(MANIFEST)).map_err(err)
+        fs::rename(marker, destination.join(MANIFEST)).map_err(err)?;
+
+        // 登记到 `backup_sets` / `backup_objects`。
+        //
+        // 这不只是账本：`gc.rs` 的引用判定会查 `backup_objects`。没登记的备份里
+        // 可能含有库里已不再引用、但仍需要靠备份恢复的对象，GC 会把它当孤儿删掉。
+        // 所以这一步失败应当让备份失败，而不是吞掉。
+        record_backup(db, &manifest, &destination)?;
+
+        // 决策 2 的 Q23：额外放两份数据库在 `database/` 下。
+        //
+        // - `global.db`：全局快照。恢复之后还能看到这个库在整体里的位置。
+        // - `library.db`：按 `library_id` 导出的子集，可以单独还原成一个能用的库。
+        //
+        // **旧的 `snapshot/classroom.db` 保留不动**。它已经被恢复路径验证过，
+        // 为了目录结构整齐去改一条已经跑通的恢复流程，风险大于收益。这里只新增。
+        let databases = destination.join("database");
+        fs::create_dir_all(&databases).map_err(err)?;
+        super::backup::copy_database_to(db, &databases.join("global.db"))?;
+
+        let library_id: Option<String> = db
+            .query_row(
+                "SELECT id FROM libraries WHERE root_path = ?1",
+                [manifest.source_root.to_string_lossy().to_string()],
+                |row| row.get(0),
+            )
+            .ok();
+        // 只有迁移过的库才有子集可导：`courses.library_id` 之类的列是迁移加上的，
+        // 旧库既没有这些列也没有 `library_id` 归属。跳过而不是让备份失败——
+        // 备份本身对旧库仍然有效。
+        let migrated: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('courses') WHERE name = 'library_id')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if let (true, Some(library_id)) = (migrated, library_id) {
+            super::subset::export_library_subset(
+                db,
+                &library_id,
+                &databases.join("library.db"),
+            )?;
+        }
+
+        Ok(())
     })
 }
 
@@ -113,6 +163,75 @@ pub fn restore_library_backup(backup: &Path, destination: &Path) -> Result<()> {
         db.close().map_err(|(_, e)| err(e))?;
         fs::rename(staging, destination.join("database")).map_err(err)
     })
+}
+
+/// 把一次成功的备份登记进 `backup_sets` / `backup_objects`。
+///
+/// `manifest.files` 的值就是每个文件的 sha256，所以对象清单不用重新计算。
+/// 只登记 `objects/` 下的文件——`assets/` 是旧布局，那些 hash 不是对象标识。
+fn record_backup(db: &Connection, manifest: &Manifest, destination: &Path) -> Result<()> {
+    // 老库（Schema 5 之前）没有这两张表。备份本身对它们仍然有效，只是没有账本——
+    // 不能因此让备份失败。
+    let has_ledger: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backup_sets')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if !has_ledger {
+        return Ok(());
+    }
+
+    let backup_id = Uuid::new_v4().to_string();
+
+    // 这次备份属于哪个库：按 `source_root` 反查。查不到就留空（允许备份一个还没
+    // 登记的库，例如刚迁移完还没跑 Phase 3 的）。
+    let library_id: Option<String> = db
+        .query_row(
+            "SELECT id FROM libraries WHERE root_path = ?1",
+            [manifest.source_root.to_string_lossy().to_string()],
+            |row| row.get(0),
+        )
+        .ok();
+
+    let byte_size: i64 = manifest
+        .files
+        .keys()
+        .filter_map(|relative| fs::metadata(destination.join(relative)).ok())
+        .map(|meta| meta.len() as i64)
+        .sum();
+
+    db.execute(
+        "INSERT INTO backup_sets
+             (id, library_id, path, scope, state, manifest_json, byte_size, verified_at)
+         VALUES(?1, ?2, ?3, 'full', 'verified', ?4, ?5, datetime('now'))",
+        rusqlite::params![
+            backup_id,
+            library_id,
+            destination.to_string_lossy().to_string(),
+            serde_json::to_string(manifest).map_err(err)?,
+            byte_size,
+        ],
+    )
+    .map_err(err)?;
+
+    for (relative, sha) in &manifest.files {
+        // 只认 `objects/sha256/...`；`assets/` 下的 hash 属于旧布局，不是对象标识。
+        if !relative.starts_with("objects") || sha.len() != 64 {
+            continue;
+        }
+        let size = fs::metadata(destination.join(relative))
+            .map(|meta| meta.len() as i64)
+            .unwrap_or(0);
+        db.execute(
+            "INSERT OR IGNORE INTO backup_objects(backup_id, object_sha, byte_size)
+             VALUES(?1, ?2, ?3)",
+            rusqlite::params![backup_id, sha, size],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
 }
 
 fn new_target(path: &Path) -> Result<PathBuf> {
@@ -194,7 +313,9 @@ fn managed_path(path: &Path) -> bool {
             .to_str()
             .is_some_and(|name| !name.contains(':') && !name.ends_with(['.', ' '])),
         _ => false,
-    }) && (path.starts_with("assets") || path.starts_with("derived"))
+    }) && (path.starts_with("assets")
+        || path.starts_with("objects")
+        || path.starts_with("derived"))
 }
 
 fn digest(path: &Path) -> Result<String> {
@@ -282,4 +403,100 @@ fn relocate(lesson: &mut Value, manifest: &Manifest, root: &Path) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod backup_ledger {
+    use super::*;
+    use crate::{gc, schema};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("backup-ledger-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("临时目录");
+        dir
+    }
+
+    /// 备份必须把对象登记进 `backup_objects`，否则 GC 会删掉只存在于备份里的对象。
+    ///
+    /// 这条是账本真正的用途：`gc::referenced_sha` 查三处——`assets.current_sha`、
+    /// `asset_versions.object_sha`、`backup_objects.sha256`。少一处，那个来源的对象
+    /// 就会被当成孤儿。
+    #[test]
+    fn a_backup_records_its_objects_and_that_protects_them_from_gc() {
+        let root = scratch();
+        let library_root = root.join("library");
+        fs::create_dir_all(&library_root).unwrap();
+
+        let mut db = Connection::open(library_root.join("classroom.db")).unwrap();
+        schema::configure(&db).unwrap();
+        schema::migrate_library_schema(&mut db, None).unwrap();
+
+        // 造一个对象 + 一个引用它的资料。
+        //
+        // 文件名必须是**内容的真实 hash**——内容寻址的整个前提就是这个。
+        // 第一次写这个测试时我随手用了 `"9".repeat(64)` 当文件名，而 `manifest`
+        // 记的是内容 hash，两边对不上，于是 GC 仍把它当孤儿：测试暴露的是我的数据，
+        // 不是代码。
+        use sha2::{Digest, Sha256};
+        let content = vec![7u8; 256];
+        let sha = format!("{:x}", Sha256::digest(&content));
+        let object = library_root.join("objects/sha256").join(&sha[..2]).join(format!("{sha}.mp3"));
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, &content).unwrap();
+
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L',?1)",
+                   [library_root.to_string_lossy().to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO objects(sha256,byte_size,media_kind) VALUES(?1,256,'audio')", [&sha],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO assets(id,library_id,display_name,media_kind,current_sha)
+             VALUES('A1','lib','a.mp3','audio',?1)", [&sha],
+        ).unwrap();
+
+        // 备份到库外。
+        let destination = root.join("backup-1");
+        backup_library(&db, &library_root, &destination).expect("备份");
+
+        let sets: i64 = db.query_row("SELECT count(*) FROM backup_sets", [], |r| r.get(0)).unwrap();
+        assert_eq!(sets, 1, "应当登记一次备份");
+        let objects: i64 = db.query_row("SELECT count(*) FROM backup_objects", [], |r| r.get(0)).unwrap();
+        assert_eq!(objects, 1, "备份里的对象应当被登记");
+
+        // 现在把库里的引用全删掉——模拟「资料都清理了，但备份还在」。
+        db.execute("DELETE FROM assets", []).unwrap();
+        db.execute("DELETE FROM asset_versions", []).unwrap();
+
+        // GC 不该把它当孤儿：backup_objects 仍然记着它。
+        let report = gc::scan(&library_root, &db, false).expect("scan");
+        assert!(
+            report.orphans.is_empty(),
+            "备份里有的对象不是孤儿，实际检出 {:?}",
+            report.orphans
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_backup_ledger_survives_a_second_backup() {
+        let root = scratch();
+        let library_root = root.join("library");
+        fs::create_dir_all(&library_root).unwrap();
+        let mut db = Connection::open(library_root.join("classroom.db")).unwrap();
+        schema::configure(&db).unwrap();
+        schema::migrate_library_schema(&mut db, None).unwrap();
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L',?1)",
+                   [library_root.to_string_lossy().to_string()]).unwrap();
+
+        backup_library(&db, &library_root, &root.join("b1")).expect("第一次");
+        backup_library(&db, &library_root, &root.join("b2")).expect("第二次");
+
+        let sets: i64 = db.query_row("SELECT count(*) FROM backup_sets", [], |r| r.get(0)).unwrap();
+        assert_eq!(sets, 2, "两次备份各登记一行");
+
+        fs::remove_dir_all(&root).ok();
+    }
 }

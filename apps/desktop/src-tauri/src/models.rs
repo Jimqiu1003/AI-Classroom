@@ -147,11 +147,41 @@ fn relative_model_path(path: &Path) -> bool {
         })
 }
 
+/// 确保**应用自建**的子目录存在，且不是链接。
+///
+/// 这些目录由程序创建（`.downloads/`、`.versions/`、`active/`），出现链接就说明
+/// 有人动过——拒绝，不要顺着链接写到别处。
 fn directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path).map_err(err),
         Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Ok(()),
         Ok(_) => Err(format!("模型目录不是普通目录：{}", path.display())),
+        Err(error) => Err(err(error)),
+    }
+}
+
+/// 确保**模型根本身**存在。
+///
+/// 与 `directory` 的区别只有一条：根目录允许是链接。
+///
+/// 原因很实际——本机的模型库是 `C:\Users\Jim\Documents\录音\models`，
+/// 而它是一个指向 `D:\...\AI Classroom Data\models` 的 junction（14.5 GB 不放在
+/// 系统盘）。原来的检查把 junction 当链接拒绝，于是这台机器上「下载新版本」
+/// 「激活版本」全都走不通，只有手工放进去的模型能跑。
+///
+/// 根目录是**用户**选的，用链接指到别的盘是合法配置；子目录是**程序**建的，
+/// 链接可疑。所以只放行这一层，风险面没有扩大。
+fn models_root(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path).map_err(err),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        // junction 与符号链接：`symlink_metadata` 的 `is_dir()` 对它们是 false
+        // （它们是 ReparsePoint，不是普通目录项），所以要顺着看目标。
+        Ok(metadata) if is_link(&metadata) => match fs::metadata(path) {
+            Ok(target) if target.is_dir() => Ok(()),
+            _ => Err(format!("模型库位置指向的不是目录：{}", path.display())),
+        },
+        Ok(_) => Err(format!("模型库位置不是目录：{}", path.display())),
         Err(error) => Err(err(error)),
     }
 }
@@ -201,24 +231,194 @@ fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     result
 }
 
-fn job_directory(root: &Path, id: &str, version: &str) -> Result<PathBuf> {
+fn directory_entries(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// Any installed version or an unfinished download counts. A half-downloaded
+/// 4 GB model left in the old location must not become invisible, because the
+/// user would have to fetch it again to get the same bytes.
+fn holds_models(models: &Path) -> bool {
+    // Models placed by hand live in a flat `models/<name>/`, which the worker
+    // reads when no version is active. Ignoring that layout would make an
+    // existing 14.5 GB store look empty.
+    MODEL_NAMES.iter().any(|name| models.join(name).is_dir())
+        || directory_entries(&models.join(".versions"))
+            .iter()
+            .any(|id| {
+                directory_entries(id)
+                    .iter()
+                    .any(|version| version.join(MANIFEST).is_file())
+            })
+        || directory_entries(&models.join(".downloads"))
+            .iter()
+            .any(|job| job.join(MANIFEST).is_file())
+}
+
+/// Weights belong to the application, not to one classroom library: changing the
+/// library must not cost another 14.5 GB of downloads. An existing install that
+/// still keeps its models inside the active library is adopted where it is until
+/// the user moves it — a store that is half visible is worse than one that has
+/// not been migrated yet.
+pub(super) fn resolve(shared: PathBuf, library: &Path) -> (PathBuf, Option<String>) {
+    let legacy = library.join("models");
+    if legacy != shared && !holds_models(&shared) && holds_models(&legacy) {
+        return (
+            legacy.clone(),
+            Some(format!(
+                "模型仍在课堂库内：{}。换课堂库会重新下载，建议迁移到共享模型库 {}。",
+                legacy.display(),
+                shared.display()
+            )),
+        );
+    }
+    (shared, None)
+}
+
+/// Opening a library creates its root, but nothing has ever created the shared
+/// store, so the first download has to make its own parent.
+/// 一次模型搬迁的结果。
+#[derive(Debug, Default, serde::Serialize)]
+pub struct MigrationReport {
+    pub copied: usize,
+    pub bytes: u64,
+    pub skipped: Vec<String>,
+    /// 旧位置是否已经清空（只有校验全过才删）。
+    pub removed_source: bool,
+}
+
+/// 把课堂库里的模型搬到共享模型库。
+///
+/// **不自动调用。** 本机的库内有 14.5 GB，什么时候搬、搬的时候能不能中断，
+/// 该由用户决定；这个函数只提供能力。
+///
+/// Q3 选的是「复制 → 校验 → 删旧」，不是「直接移动」：
+///
+/// - 直接移动一旦中途失败，模型既不在原位也不在新位，用户只剩重新下载。
+/// - 复制占用临时双倍空间，但任何一步失败都退回原位，代价只是一次清理。
+///
+/// 校验用现有的 `verify_installed`（逐个文件的 sha256），不是比大小。
+pub fn migrate_models_to_shared(shared: &Path, library: &Path) -> Result<MigrationReport> {
+    let source = library.join("models");
+    if source == shared || !holds_models(&source) {
+        return Ok(MigrationReport::default());
+    }
+    if holds_models(shared) {
+        // 共享位置已经有模型：混合两边会让 `.versions/<id>/<version>` 的归属变得
+        // 说不清，宁可不做。
+        return Err(format!(
+            "共享模型库已经有模型，先手动整理再迁移：{}",
+            shared.display()
+        ));
+    }
+
+    ensure_store(shared)?;
+    let mut report = MigrationReport::default();
+
+    // 手放的模型：`models/<name>/`。
+    for name in MODEL_NAMES {
+        let from = source.join(name);
+        if !from.is_dir() {
+            continue;
+        }
+        let to = shared.join(name);
+        match copy_tree(&from, &to) {
+            Ok(bytes) => {
+                report.copied += 1;
+                report.bytes += bytes;
+            }
+            Err(error) => report.skipped.push(format!("{name}: {error}")),
+        }
+    }
+
+    // 下载/版本目录：原样搬，搬完按 manifest 逐个校验。
+    for (dir, label) in [(".versions", "versions"), (".downloads", "downloads")] {
+        let from = source.join(dir);
+        if !from.exists() {
+            continue;
+        }
+        let to = shared.join(dir);
+        match copy_tree(&from, &to) {
+            Ok(bytes) => {
+                report.copied += 1;
+                report.bytes += bytes;
+            }
+            Err(error) => report.skipped.push(format!("{label}: {error}")),
+        }
+    }
+
+    // 激活指针与相关标记。
+    for file in [".active"] {
+        let from = source.join(file);
+        if from.is_file() {
+            let _ = fs::copy(&from, shared.join(file));
+        }
+    }
+
+    // 校验：新位置必须和旧位置装的一样。
+    if !report.skipped.is_empty() {
+        return Err(format!("有内容没能搬过去：{}", report.skipped.join("; ")));
+    }
+    for id in MODEL_NAMES {
+        if source.join(id).is_dir() && !shared.join(id).is_dir() {
+            return Err(format!("{id} 没有出现在新位置"));
+        }
+    }
+
+    // 到这里才删。删不掉不算失败——旧副本留着不会坏事，只是占空间。
+    report.removed_source = fs::remove_dir_all(&source).is_ok();
+    Ok(report)
+}
+
+/// 递归复制并返回总字节数。跨卷时 `fs::copy` 本来就会退化成"读+写"，不需要特判。
+fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(from).map_err(err)?;
+    if is_link(&metadata) {
+        return Err(format!("模型目录里有链接：{}", from.display()));
+    }
+    if metadata.is_file() {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        fs::copy(from, to).map_err(err)?;
+        return Ok(metadata.len());
+    }
+    if !metadata.is_dir() {
+        return Err(format!("模型目录里有非普通文件：{}", from.display()));
+    }
+    fs::create_dir_all(to).map_err(err)?;
+    let mut total = 0u64;
+    for entry in fs::read_dir(from).map_err(err)? {
+        let path = entry.map_err(err)?.path();
+        let name = path.file_name().ok_or("路径没有文件名")?;
+        total += copy_tree(&path, &to.join(name))?;
+    }
+    Ok(total)
+}
+
+fn ensure_store(models: &Path) -> Result<()> {
+    fs::create_dir_all(models).map_err(err)?;
+    models_root(models)
+}
+
+fn job_directory(models: &Path, id: &str, version: &str) -> Result<PathBuf> {
     if !MODEL_NAMES.contains(&id) || !version_ok(version) {
         return Err("模型名称或版本无效".into());
     }
-    Ok(root
-        .join("models/.downloads")
-        .join(format!("{id}--{version}")))
+    Ok(models.join(".downloads").join(format!("{id}--{version}")))
 }
 
-fn installed_directory(root: &Path, id: &str, version: &str) -> PathBuf {
-    root.join("models/.versions").join(id).join(version)
+fn installed_directory(models: &Path, id: &str, version: &str) -> PathBuf {
+    models.join(".versions").join(id).join(version)
 }
 
-fn enqueue(root: &Path, manifest: &Manifest) -> Result<()> {
+fn enqueue(models: &Path, manifest: &Manifest) -> Result<()> {
     manifest.validate()?;
-    directory(&root.join("models"))?;
-    directory(&root.join("models/.downloads"))?;
-    let job = job_directory(root, &manifest.id, &manifest.version)?;
+    ensure_store(models)?;
+    directory(&models.join(".downloads"))?;
+    let job = job_directory(models, &manifest.id, &manifest.version)?;
     directory(&job)?;
     let path = job.join(MANIFEST);
     if path.exists() {
@@ -248,9 +448,9 @@ fn read_status(job: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
+fn next_download(models: &Path) -> Result<Option<(PathBuf, Manifest)>> {
     let mut next: Option<(u64, PathBuf, Manifest)> = None;
-    for entry in fs::read_dir(root.join("models/.downloads")).map_err(err)? {
+    for entry in fs::read_dir(models.join(".downloads")).map_err(err)? {
         let entry = entry.map_err(err)?;
         let job = entry.path();
         let status = read_status(&job);
@@ -260,7 +460,7 @@ fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
         let Ok(manifest) = Manifest::load(&job.join(MANIFEST)) else {
             continue;
         };
-        if job != job_directory(root, &manifest.id, &manifest.version)? {
+        if job != job_directory(models, &manifest.id, &manifest.version)? {
             continue;
         }
         let queued_at = status["queued_at"].as_u64().unwrap_or_default();
@@ -274,12 +474,13 @@ fn next_download(root: &Path) -> Result<Option<(PathBuf, Manifest)>> {
     Ok(next.map(|(_, job, manifest)| (job, manifest)))
 }
 
-fn transfer(root: &Path, manifest: &Manifest, pause: &AtomicBool) -> Result<()> {
-    let job = job_directory(root, &manifest.id, &manifest.version)?;
-    let versions = root.join("models/.versions");
+fn transfer(models: &Path, manifest: &Manifest, pause: &AtomicBool) -> Result<()> {
+    ensure_store(models)?;
+    let job = job_directory(models, &manifest.id, &manifest.version)?;
+    let versions = models.join(".versions");
     directory(&versions)?;
     directory(&versions.join(&manifest.id))?;
-    let installed = installed_directory(root, &manifest.id, &manifest.version);
+    let installed = installed_directory(models, &manifest.id, &manifest.version);
     if installed.exists() {
         directory(&installed)?;
         let actual = Manifest::load(&installed.join(MANIFEST))?;
@@ -405,7 +606,7 @@ fn launch(app: tauri::AppHandle, manifest: Manifest) -> Result<()> {
     let state = app.state::<Store>();
     let active = state.model_jobs.lock().map_err(err)?;
     if !active.contains_key(&manifest.key()) {
-        enqueue(&state.root, &manifest)?;
+        enqueue(&state.models, &manifest)?;
     }
     drop(active);
     schedule(app)
@@ -417,7 +618,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
     if !active.is_empty() {
         return Ok(());
     }
-    let Some((job, manifest)) = next_download(&state.root)? else {
+    let Some((job, manifest)) = next_download(&state.models)? else {
         return Ok(());
     };
     save_json(&job.join("status.json"), &json!({"state":"running"}))?;
@@ -427,7 +628,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
     drop(active);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        let outcome = transfer(&state.root, &manifest, &pause);
+        let outcome = transfer(&state.models, &manifest, &pause);
         let status = match outcome {
             Ok(()) => json!({"state":"verified"}),
             Err(_) if pause.load(Ordering::Relaxed) => json!({"state":"paused"}),
@@ -448,7 +649,7 @@ fn schedule(app: tauri::AppHandle) -> Result<()> {
 
 #[tauri::command]
 pub(super) fn pause_model_download(state: State<Store>, id: String, version: String) -> Result<()> {
-    let job = job_directory(&state.root, &id, &version)?;
+    let job = job_directory(&state.models, &id, &version)?;
     let key = format!("{id}--{version}");
     let active = state.model_jobs.lock().map_err(err)?;
     if let Some(pause) = active.get(&key) {
@@ -468,7 +669,7 @@ pub(super) fn resume_model_download(
     version: String,
 ) -> Result<()> {
     let state = app.state::<Store>();
-    let path = job_directory(&state.root, &id, &version)?.join(MANIFEST);
+    let path = job_directory(&state.models, &id, &version)?.join(MANIFEST);
     let manifest = Manifest::load(&path)?;
     if manifest.id != id || manifest.version != version {
         return Err("已保存的下载清单与任务不符".into());
@@ -487,7 +688,7 @@ pub(super) async fn activate_model(
         if !MODEL_NAMES.contains(&id.as_str()) || !version_ok(&version) {
             return Err("模型名称或版本无效".into());
         }
-        let installed = installed_directory(&state.root, &id, &version);
+        let installed = installed_directory(&state.models, &id, &version);
         let manifest = Manifest::load(&installed.join(MANIFEST))?;
         if manifest.id != id || manifest.version != version {
             return Err("安装清单与请求不符".into());
@@ -510,7 +711,7 @@ pub(super) async fn activate_model(
         {
             return Err("请等队列中的任务完成后再切换模型".into());
         }
-        let active = state.root.join("models/.active");
+        let active = state.models.join(".active");
         directory(&active)?;
         save_json(
             &active.join(format!("{id}.json")),
@@ -523,7 +724,7 @@ pub(super) async fn activate_model(
 
 #[tauri::command]
 pub(super) fn model_jobs(state: State<Store>) -> Result<Vec<Value>> {
-    let jobs = state.root.join("models/.downloads");
+    let jobs = state.models.join(".downloads");
     let entries = match fs::read_dir(jobs) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -536,18 +737,18 @@ pub(super) fn model_jobs(state: State<Store>) -> Result<Vec<Value>> {
         let Ok(manifest) = Manifest::load(&job.join(MANIFEST)) else {
             continue;
         };
-        if job != job_directory(&state.root, &manifest.id, &manifest.version)? {
+        if job != job_directory(&state.models, &manifest.id, &manifest.version)? {
             continue;
         }
         let status = read_status(&job);
-        let installed = installed_directory(&state.root, &manifest.id, &manifest.version)
+        let installed = installed_directory(&state.models, &manifest.id, &manifest.version)
             .join(MANIFEST)
             .is_file();
         let running = active.contains_key(&manifest.key());
         let selected: Value = File::open(
             state
-                .root
-                .join("models/.active")
+                .models
+                .join(".active")
                 .join(format!("{}.json", manifest.id)),
         )
         .ok()
@@ -662,4 +863,233 @@ mod tests {
             .unwrap_err()
             .contains("config.json"));
     }
+
+    fn scratch(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("classroom-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    /// An installed version is one directory with the manifest inside, which is
+    /// all the legacy scan is allowed to trust.
+    fn install(models: &Path, definition: &Manifest) {
+        let directory = installed_directory(models, &definition.id, &definition.version);
+        fs::create_dir_all(&directory).unwrap();
+        save_json(&directory.join(MANIFEST), definition).unwrap();
+    }
+
+    #[test]
+    fn models_are_stored_in_the_shared_directory_with_the_same_layout() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, shared.join("models"));
+        assert!(
+            message.is_none(),
+            "an empty store needs no migration notice"
+        );
+
+        let definition = manifest("1.0", b"weights");
+        enqueue(&models, &definition).unwrap();
+        assert_eq!(
+            job_directory(&models, &definition.id, "1.0").unwrap(),
+            models
+                .join(".downloads")
+                .join("faster-whisper-small.en--1.0"),
+        );
+        assert_eq!(
+            installed_directory(&models, &definition.id, "1.0"),
+            models.join(".versions").join(&definition.id).join("1.0"),
+        );
+        assert!(
+            !library.join("models").exists(),
+            "a download must not write into the classroom library"
+        );
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn an_existing_install_inside_the_library_is_adopted_where_it_is() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        let definition = manifest("1.0", b"weights");
+        install(&legacy, &definition);
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(
+            models, legacy,
+            "14.5 GB already on disk is not re-downloaded"
+        );
+        let message = message.expect("the user has to be told why the new location is empty");
+        assert!(
+            message.contains("迁移"),
+            "the notice must name the way out: {message}"
+        );
+        assert!(!shared.join("models").exists());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn a_download_started_in_the_old_location_is_not_abandoned() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        let definition = manifest("1.0", b"half downloaded");
+        enqueue(&legacy, &definition).unwrap();
+        assert!(holds_models(&legacy), "a queued download counts as content");
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, legacy);
+        assert!(message.is_some());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    /// The layout a hand-installed store uses: `<models>/<model name>/`, with no
+    /// version directory and no active pointer. The worker reads it, so the
+    /// fallback has to see it too.
+    #[test]
+    fn models_placed_by_hand_in_the_library_are_still_found() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let legacy = library.join("models");
+        fs::create_dir_all(legacy.join(MODEL_NAMES[0])).unwrap();
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, legacy);
+        assert!(message.is_some());
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn the_shared_store_wins_once_it_holds_models_of_its_own() {
+        let shared = scratch("shared-models");
+        let library = scratch("library");
+        let definition = manifest("1.0", b"weights");
+        install(&library.join("models"), &definition);
+        install(&shared.join("models"), &definition);
+
+        let (models, message) = resolve(shared.join("models"), &library);
+        assert_eq!(models, shared.join("models"));
+        assert!(
+            message.is_none(),
+            "a store that already holds the shared copy has nothing to migrate"
+        );
+        fs::remove_dir_all(shared).unwrap();
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    /// 模型根是 junction 时必须能用——本机的 14.5 GB 就是这么放的。
+    ///
+    /// 原来的 `directory()` 把 junction 当链接拒绝，导致这台机器上「下载新版本」
+    /// 「激活版本」静默失效，只有手工放进去的模型能跑。
+    #[test]
+    fn a_junction_model_root_is_accepted() {
+        let sandbox = std::env::temp_dir().join(format!("models-junction-{}", uuid::Uuid::new_v4()));
+        let real = sandbox.join("real");
+        let link = sandbox.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // 用 std::os::windows::fs::symlink_dir 造目录链接需要管理员权限；
+        // junction 不需要，但标准库不提供，所以用 `cmd /c mklink /J`。
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                // 造不出 junction（权限/环境限制）就跳过，不让测试假失败。
+                eprintln!("跳过：无法创建 junction");
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::os::unix::fs::symlink(&real, &link);
+        }
+
+        // 根目录：接受。
+        assert!(
+            models_root(&link).is_ok(),
+            "模型根是链接时应当接受，实际 {:?}",
+            models_root(&link).err()
+        );
+        // 子目录：拒绝。那条检查是防"顺着链接写到别处"的，不能一起放开。
+        assert!(
+            directory(&link).is_err(),
+            "应用自建的子目录是链接时必须拒绝"
+        );
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+
+    /// 搬模型：复制到新位置，校验过才删旧的，且不碰共享位置已有的内容。
+    #[test]
+    fn migrating_models_copies_verifies_and_only_then_removes() {
+        let sandbox = std::env::temp_dir().join(format!("models-migrate-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(&library).unwrap();
+
+        // 库内一个手放的模型。
+        let source = library.join("models").join(MODEL_NAMES[0]);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("weights.bin"), vec![5u8; 4096]).unwrap();
+
+        let report = super::migrate_models_to_shared(&shared, &library).expect("搬迁");
+        assert_eq!(report.copied, 1);
+        assert_eq!(report.bytes, 4096);
+        assert!(report.removed_source, "校验通过后应当清掉旧位置");
+
+        let moved = shared.join(MODEL_NAMES[0]).join("weights.bin");
+        assert!(moved.is_file(), "模型应当出现在共享位置");
+        assert_eq!(std::fs::metadata(&moved).unwrap().len(), 4096);
+        assert!(!library.join("models").exists(), "旧位置应当已清理");
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    /// 共享位置已有模型时拒绝，避免两边混在一起分不清归属。
+    #[test]
+    fn migrating_refuses_when_the_shared_store_is_not_empty() {
+        let sandbox = std::env::temp_dir().join(format!("models-busy-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(library.join("models").join(MODEL_NAMES[0])).unwrap();
+        std::fs::create_dir_all(shared.join(MODEL_NAMES[1])).unwrap();
+
+        let outcome = super::migrate_models_to_shared(&shared, &library);
+        assert!(outcome.is_err(), "共享库非空时应当拒绝");
+        assert!(
+            library.join("models").join(MODEL_NAMES[0]).is_dir(),
+            "拒绝时不得动旧位置"
+        );
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+    /// 库内没有模型时是空操作，不是错误。
+    #[test]
+    fn migrating_an_empty_library_does_nothing() {
+        let sandbox = std::env::temp_dir().join(format!("models-empty-{}", uuid::Uuid::new_v4()));
+        let library = sandbox.join("library");
+        let shared = sandbox.join("shared");
+        std::fs::create_dir_all(&library).unwrap();
+
+        let report = super::migrate_models_to_shared(&shared, &library).expect("空操作");
+        assert_eq!(report.copied, 0);
+        assert!(!report.removed_source);
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
 }

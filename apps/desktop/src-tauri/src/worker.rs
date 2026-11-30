@@ -40,7 +40,10 @@ pub(super) struct WorkerFailure {
 impl From<WorkerFailure> for String {
     fn from(failure: WorkerFailure) -> Self {
         if failure.class.terminal_state() == CloudAttemptState::Unknown {
-            format!("{}（云端请求状态未知，可能已计费；请到云端请求记录中确认）", failure.message)
+            format!(
+                "{}（云端请求状态未知，可能已计费；请到云端请求记录中确认）",
+                failure.message
+            )
         } else {
             failure.message
         }
@@ -167,15 +170,20 @@ impl<'a> Worker<'a> {
         request: &Value,
         attempt_id: Option<&str>,
     ) -> std::result::Result<Value, WorkerFailure> {
+        // The worker resolves weights from the shared model store, not from
+        // whichever classroom library the request happens to name.
+        let request = &with_model_store(self.app, request);
         if let Some(control) = &self.control {
             control.check().map_err(WorkerFailure::pre_send)?;
         }
         if !self.legacy && self.session.is_none() {
-            let mut python = command(self.app, self.profile.as_deref()).map_err(WorkerFailure::pre_send)?;
-            let mut session =
-                Session::spawn(&mut python).map_err(WorkerFailure::pre_send)?;
+            let mut python =
+                command(self.app, self.profile.as_deref()).map_err(WorkerFailure::pre_send)?;
+            let mut session = Session::spawn(&mut python).map_err(WorkerFailure::pre_send)?;
             if let Some(control) = &self.control {
-                session.attach_to(control).map_err(WorkerFailure::pre_send)?;
+                session
+                    .attach_to(control)
+                    .map_err(WorkerFailure::pre_send)?;
             }
             let stderr = session
                 .take_stderr()
@@ -274,34 +282,42 @@ impl<'a> Worker<'a> {
             // The one-shot worker ran and then died: it may have acted on the
             // request before exiting, so this is not a safe retry.
             let tail: Vec<char> = stderr.chars().rev().take(1800).collect();
-            return Err(WorkerFailure::worker_lost(tail.into_iter().rev().collect::<String>()));
+            return Err(WorkerFailure::worker_lost(
+                tail.into_iter().rev().collect::<String>(),
+            ));
         }
         written.map_err(WorkerFailure::pre_send)?;
         serde_json::from_slice(&out.stdout).map_err(|error| WorkerFailure::unusable(err(error)))
     }
 }
 
+/// The inference environment is installed next to the weights, so it follows the
+/// model store. An environment left behind in the old in-library location still
+/// runs: a migration that moved the weights must not take the runtime with it.
+fn environment(state: &Store, name: &str) -> Option<PathBuf> {
+    [
+        state.models.join(name),
+        state.root.join("models").join(name),
+    ]
+    .into_iter()
+    .map(|environment| environment.join("Scripts/python.exe"))
+    .find(|python| python.is_file())
+}
+
 fn command(app: &tauri::AppHandle, profile: Option<&str>) -> Result<Command> {
     let resources = app.path().resource_dir().map_err(err)?;
     let state = app.state::<Store>();
-    let full = state.root.join("models/worker-env/Scripts/python.exe");
-    let starter = state.root.join("models/starter-env/Scripts/python.exe");
     let configured = std::env::var("CLASSROOM_ASR").ok();
     let selected = profile.or(configured.as_deref());
-    let local = if selected == Some("starter") && starter.is_file() {
-        starter
+    let local = if selected == Some("starter") {
+        environment(&state, "starter-env")
     } else {
-        full
-    };
+        None
+    }
+    .or_else(|| environment(&state, "worker-env"));
     let python = std::env::var_os("CLASSROOM_PYTHON")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if local.is_file() {
-                local
-            } else {
-                resources.join("runtime/python.exe")
-            }
-        });
+        .unwrap_or_else(|| local.unwrap_or_else(|| resources.join("runtime/python.exe")));
     let mut command = Command::new(python);
     command
         .arg("-B")
@@ -319,6 +335,16 @@ fn command(app: &tauri::AppHandle, profile: Option<&str>) -> Result<Command> {
         command.env("CLASSROOM_ASR", profile);
     }
     Ok(command)
+}
+
+/// A request that names a classroom library also needs the shared model store:
+/// weights live there, while the library still owns caches and derived files.
+fn with_model_store(app: &tauri::AppHandle, request: &Value) -> Value {
+    let mut request = request.clone();
+    if request.is_object() && request.get("root").is_some() {
+        request["models"] = json!(app.state::<Store>().models);
+    }
+    request
 }
 
 fn drain_stderr(
@@ -383,7 +409,6 @@ fn update_progress(app: &tauri::AppHandle, progress: &Mutex<Progress>, event: Va
         live.insert(lesson, value);
     }
 }
-
 
 #[cfg(test)]
 mod tests {

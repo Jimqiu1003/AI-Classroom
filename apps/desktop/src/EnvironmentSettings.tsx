@@ -1,13 +1,16 @@
 import React from "react";
 import { ModelCenter } from "./ModelCenter";
+import type { Catalog } from "./types";
 import type { Preferences } from "./hooks/usePreferences";
 import type { SettingsState } from "./hooks/useSettingsData";
 
 /** 「本地模型与运行环境」：处理配置与诊断明细。 */
 export function EnvironmentSettings({
+  data,
   prefs,
   settings,
 }: {
+  data: Catalog;
   prefs: Preferences;
   settings: SettingsState;
 }) {
@@ -15,7 +18,7 @@ export function EnvironmentSettings({
   return (
     <div className="settings-group">
       <h3>本地模型与运行环境</h3>
-      <ModelCenter />
+      <ModelCenter modelStore={data.model_store} />
       <label>
         新任务的处理配置
         <select
