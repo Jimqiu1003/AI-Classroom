@@ -320,4 +320,44 @@ mod tests {
         assert_eq!(first, second);
         std::fs::remove_dir_all(&base).ok();
     }
+    /// 拿一份手工构造的真实场景跑一遍，确认三种矛盾的诊断都对。
+    ///
+    /// 目录由外部脚本生成（正常中断 / 清单比文件新 / 只剩清单），所以这条
+    /// 测试在目录不存在时跳过——它不是 CI 的常规项，是排查时的手检工具。
+    #[test]
+    fn the_three_contradictions_are_all_diagnosed() {
+        let demo = std::env::temp_dir().join("rec-recovery-demo");
+        if !demo.is_dir() {
+            eprintln!("跳过：{demo:?} 不存在");
+            return;
+        }
+        let found = scan(&demo);
+        eprintln!("扫描到 {} 条", found.len());
+        for item in &found {
+            eprintln!(
+                "  {:28} audio={:?} can_save={} problem={:?}",
+                item.manifest.title,
+                item.audio.map(|a| format!("{:.1}s", a.duration_seconds)),
+                item.can_save(),
+                item.problem
+            );
+        }
+        assert_eq!(found.len(), 3, "应当扫到三条");
+        // 第一条：文件与清单一致，能保存。
+        let ok = found.iter().find(|f| f.manifest.title.contains("Unit 3")).unwrap();
+        assert!(ok.can_save(), "正常中断那条应当可保存");
+        // 第二条：清单说 30 秒，文件 20 秒，要报出来。
+        let gap = found.iter().find(|f| f.manifest.title.contains("不一致")).unwrap();
+        assert!(gap.can_save(), "有音频就还能救");
+        assert!(
+            gap.problem.as_deref().unwrap_or("").contains("清单"),
+            "应当点出清单与文件不符：{:?}",
+            gap.problem
+        );
+        // 第三条：只剩清单。
+        let lost = found.iter().find(|f| f.manifest.title.contains("丢失")).unwrap();
+        assert!(!lost.can_save(), "没有文件就不该给保存按钮");
+        assert!(lost.problem.as_deref().unwrap_or("").contains("不在"));
+    }
+
 }
