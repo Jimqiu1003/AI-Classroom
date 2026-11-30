@@ -134,8 +134,7 @@ fn phase_library(
     dry_run: bool,
     _report: &mut MigrationReport,
 ) -> Result<String> {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let root_text = canonical.to_string_lossy().to_string();
+    let root_text = normalized_root(root);
 
     let existing: Option<String> = db
         .query_row(
@@ -172,8 +171,7 @@ fn phase_library(
 ///
 /// 可重入：同一 `root_path` 只产生一行。
 pub fn ensure_library(db: &Connection, root: &Path, name: &str) -> Result<String> {
-    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let root_text = canonical.to_string_lossy().to_string();
+    let root_text = normalized_root(root);
 
     if let Some(id) = db
         .query_row(
@@ -218,6 +216,17 @@ fn phase_removed(db: &Connection, library_id: &str, dry_run: bool) -> Result<usi
         )
         .map_err(err)?;
     Ok(changed)
+}
+
+/// 把库根规范成可以直接比较、也能给人看的字符串。
+///
+/// `canonicalize()` 在 Windows 上返回 `\\?\C:\...` 长路径前缀。同一个目录，
+/// 一次带前缀一次不带，字符串就永远不相等——`libraries.root_path` 的匹配会失效，
+/// 于是同一个库被登记两遍。这里去掉前缀，统一成普通绝对路径。
+fn normalized_root(root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let text = canonical.to_string_lossy().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
 // ---------------------------------------------------------------- Phase 4a

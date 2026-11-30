@@ -25,7 +25,7 @@ pub use attempt::{
 pub use cache::{prune_stage_cache, read_stage_cache, stage_cache_key, write_stage_cache};
 pub use assemble::{assemble, compare, coverage, verify_library, Coverage, Origin};
 pub use gc::{collect as collect_orphans, scan as scan_orphans, GcReport, Orphan};
-pub use backup::{create_database_snapshot, restore_database_snapshot};
+pub use backup::{copy_database_to, create_database_snapshot, restore_database_snapshot};
 
 pub use library_backup::{backup_library, restore_library_backup};
 pub use manual::{save_manual_notes, save_manual_segment};

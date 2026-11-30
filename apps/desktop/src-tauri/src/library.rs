@@ -69,24 +69,35 @@ fn remove_pending(file: &Path) -> Result<()> {
     }
 }
 
-fn inspect(root: &Path) -> Result<LibraryKind> {
+/// 判断一个目录是「已登记的课堂库」还是「空目录」。
+///
+/// 决策 1 之后数据库是全局的，`root` 只承载对象文件，所以不能再靠
+/// `<root>/database/classroom.db` 判断——那个文件已经不存在了。
+///
+/// 现在的依据是 `libraries` 表：登记过的 `root_path` 才算已有库。
+/// 这样「同一个目录被登记过」与「应用认为它是库」是同一件事，不会分叉。
+fn inspect(db: &Connection, root: &Path) -> Result<LibraryKind> {
     if !root.is_absolute() || !root.is_dir() {
         return Err("请选择一个已存在的文件夹".into());
     }
-    let database = root.join("database/classroom.db");
-    if database.is_file() {
-        let db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("无法读取现有课堂库：{e}"))?;
-        db.prepare("SELECT id, data FROM lessons LIMIT 1")
-            .map_err(|e| format!("无法识别课堂数据库：{e}"))?
-            .exists([])
-            .map_err(err)?;
-        OpenOptions::new()
-            .write(true)
-            .open(database)
-            .map_err(|e| format!("现有课堂库不可写：{e}"))?;
+
+    let root_text = normalized_root_of(root);
+    let registered: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM libraries WHERE root_path = ?1)",
+            [&root_text],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if registered {
+        // 登记过就要求它可写——不可写时要给出比「打不开」更具体的说法。
+        if fs::metadata(root).map_err(err)?.permissions().readonly() {
+            return Err("现有课堂库不可写".into());
+        }
         return Ok(LibraryKind::Existing);
     }
+
+    // 未登记：只有完全空的目录才能当新库。已有内容却未登记，说明用户选错了。
     if fs::read_dir(root)
         .map_err(err)?
         .next()
@@ -102,36 +113,134 @@ fn inspect(root: &Path) -> Result<LibraryKind> {
     Ok(LibraryKind::Empty)
 }
 
-fn open(root: PathBuf, initialize: bool) -> Result<Library> {
-    let dir = root.join("database");
-    if initialize {
-        fs::create_dir_all(&dir).map_err(err)?;
-    }
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-    if initialize {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
-    let mut db = Connection::open_with_flags(dir.join("classroom.db"), flags).map_err(err)?;
-    // pragma 必须在迁移**之前**生效：迁移要在 WAL 下跑，且需要外键约束真的开着。
-    classroom_storage::configure(&db)?;
-    let snapshots = root.join("backups/schema");
-    classroom_storage::migrate_library_schema(
-        &mut db,
-        (!initialize).then_some(snapshots.as_path()),
-    )?;
-    classroom_storage::recover_source_imports(&root, &db)?;
-    Ok(Library {
-        root,
-        db,
-        message: None,
-    })
+/// 与 `migrate::normalized_root` 同义：去掉 Windows 的 `\\?\` 长路径前缀。
+///
+/// 复制到这里是为了不把 storage crate 的内部函数暴露成公开 API——它只影响
+/// `root_path` 的字符串比较，不值得跨越 crate 边界。
+fn normalized_root_of(root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let text = canonical.to_string_lossy().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
-fn open_existing(root: PathBuf) -> Result<Library> {
-    if inspect(&root)? != LibraryKind::Existing {
+/// 这个目录是否已经在 `libraries` 里登记过。
+fn is_registered(db: &Connection, root: &Path) -> bool {
+    let text = normalized_root_of(root);
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM libraries WHERE root_path = ?1)",
+        [&text],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// 全局数据库的位置（ADR 决策 1：固定在这里，不跟随任何 Library）。
+///
+/// 放在 **Local** App Data，不是 Roaming。Roaming 会被域控与漫游配置同步，
+/// 一个带 WAL 的数据库放进去，多台机器上会各自拿到不同的副本——那不是备份，
+/// 那是分叉。`app_config_dir()` 是 Roaming，所以这里刻意不复用它。
+fn global_database(data_dir: &Path) -> PathBuf {
+    data_dir.join("classroom.db")
+}
+
+/// 打开（必要时创建）**全局**数据库。决策 1 之后这是唯一的数据库。
+///
+/// `first_open_root` 只用于一次性搬迁：这一步发生在还不知道用户要打开哪个库之前，
+/// 所以用默认库根作为搬迁来源。
+fn open_global_db(
+    config: &Path,
+    data_dir: &Path,
+    first_open_root: &Path,
+) -> Result<(Connection, Option<String>)> {
+    let global = global_database(data_dir);
+    let mut message = None;
+
+    // SQLite 不会替我们建父目录，即使是 CREATE 模式。
+    fs::create_dir_all(data_dir).map_err(err)?;
+
+    // 决策 1 之前，数据库住在 `<库根>/database/classroom.db`。首次在新位置打开时
+    // 把它搬过来一次。旧副本**不删**——它是这次搬迁的回滚依据。
+    if !global.is_file() {
+        match adopt(data_dir, first_open_root) {
+            Ok(Some(note)) => message = Some(note),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!("把课堂库的数据库搬到全局位置失败：{error}"));
+            }
+        }
+    }
+
+    let creating = !global.is_file();
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    if creating {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let mut db = Connection::open_with_flags(&global, flags).map_err(err)?;
+    // pragma 必须在迁移**之前**生效：迁移要在 WAL 下跑，且需要外键约束真的开着。
+    classroom_storage::configure(&db)?;
+    let snapshots = config.join("backups/schema");
+    classroom_storage::migrate_library_schema(&mut db, (!creating).then_some(snapshots.as_path()))?;
+    Ok((db, message))
+}
+
+/// 把已打开的全局数据库绑定到一个库根。
+fn open(config: &Path, data_dir: &Path, root: PathBuf, initialize: bool) -> Result<Library> {
+    let (db, message) = open_global_db(config, data_dir, &root)?;
+    attach(db, message, root, initialize)
+}
+
+/// 绑定库根到已打开的数据库：登记归属、恢复中断的导入。
+fn attach(
+    mut db: Connection,
+    message: Option<String>,
+    root: PathBuf,
+    initialize: bool,
+) -> Result<Library> {
+    // 新建库时目录可能还不存在。数据库是全局的，不会再顺手把库根建出来，
+    // 所以这一步要显式做——否则 `ensure_library` 拿到的路径无法规范化，
+    // `libraries.root_path` 会与之后每次打开时算出的值不一致。
+    if initialize {
+        fs::create_dir_all(&root).map_err(err)?;
+    }
+    classroom_storage::ensure_library(&db, &root, "课堂库")?;
+    classroom_storage::recover_source_imports(&root, &db)?;
+    Ok(Library { root, db, message })
+}
+
+/// 把 `<库根>/database/classroom.db` 搬到 `<config>/classroom.db`。
+///
+/// 用 `copy_database_to`（先写 `.partial`、校验、原子改名）而不是复制文件——直接
+/// 复制 `.db` 会漏掉 WAL 里尚未合并的事务，这个坑在迁移测试里已经踩过一次。
+///
+/// 返回 `Some(说明)` 表示真的搬了；`None` 表示无需搬（新库，或全局已有）。
+fn adopt(data_dir: &Path, root: &Path) -> Result<Option<String>> {
+    let legacy = root.join("database/classroom.db");
+    if !legacy.is_file() {
+        return Ok(None);
+    }
+    let global = global_database(data_dir);
+    if global.is_file() {
+        return Ok(None);
+    }
+
+    let source = Connection::open_with_flags(&legacy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(err)?;
+    classroom_storage::copy_database_to(&source, &global)?;
+    drop(source);
+
+    Ok(Some(format!(
+        "课堂库的数据库已搬到全局位置：{}。旧副本仍留在 {}，确认无误后可自行删除。",
+        global.display(),
+        legacy.display()
+    )))
+}
+
+fn open_existing(config: &Path, data_dir: &Path, root: PathBuf) -> Result<Library> {
+    let (db, message) = open_global_db(config, data_dir, &root)?;
+    if inspect(&db, &root)? != LibraryKind::Existing {
         return Err("上次使用的课堂库不存在".into());
     }
-    open(root, false)
+    attach(db, message, root, false)
 }
 
 /// A schema-migrated library with no lessons is not an error, but it is also not the
@@ -147,14 +256,16 @@ fn library_is_empty(db: &Connection) -> bool {
 
 fn activate(
     config: &Path,
+    data_dir: &Path,
     target: PathBuf,
     initialize: bool,
     previous: Option<&Path>,
 ) -> Result<Library> {
-    if initialize != (inspect(&target)? == LibraryKind::Empty) {
+    let (db, message) = open_global_db(config, data_dir, &target)?;
+    if initialize != (inspect(&db, &target)? == LibraryKind::Empty) {
         return Err("目标目录已变化，需要重新确认".into());
     }
-    let library = open(target, initialize)?;
+    let library = attach(db, message, target, initialize)?;
     if let Some(previous) = previous {
         if previous != library.root {
             write_path(&config.join("previous-location.json"), previous)?;
@@ -164,50 +275,55 @@ fn activate(
     Ok(library)
 }
 
-pub(super) fn start(config: &Path, default: PathBuf) -> Result<Library> {
+pub(super) fn start(config: &Path, data_dir: PathBuf, default: PathBuf) -> Result<Library> {
     if let Some(override_path) = std::env::var_os("CLASSROOM_DATA") {
         let root = PathBuf::from(override_path);
-        let create = !root.join("database/classroom.db").is_file();
-        return open(root, create);
+        // `CLASSROOM_DATA` 是**显式覆盖**，两件事一起做：
+        //
+        // 1. 数据库也隔离到覆盖目录下。决策 1 之后数据库是全局的，如果只覆盖库根，
+        //    测试会连上真实用户的库——E2E 第一次跑就看到了 4 节真实课堂而不是 0 节。
+        // 2. 不再判断目录像不像库。临时目录里放着测试音频，「未登记必须是空目录」
+        //    会把它拒掉；那条规则是给用户在文件选择框里选目录时用的。
+        let isolated_data = root.join(".classroom-data");
+        let (db, message) = open_global_db(config, &isolated_data, &root)?;
+        let create = !is_registered(&db, &root);
+        return attach(db, message, root, create);
     }
-    start_configured(config, default)
+    start_configured(config, &data_dir, default)
 }
 
-fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
+fn start_configured(config: &Path, data_dir: &Path, default: PathBuf) -> Result<Library> {
     let active = config.join("location.json");
     let pending = config.join("pending-location.json");
     let previous = config.join("previous-location.json");
     let configured = read_path(&active);
+
+    // 「这个目录是不是库」的依据从「库内有数据库文件」换成了「`libraries` 表里登记过」。
+    // 决策 1 之后前者永远为假——数据库已经在全局位置了。
+    let (probe_db, _) = open_global_db(config, data_dir, &default)?;
+    let registered = |path: &Path| -> bool { is_registered(&probe_db, path) };
     let last_root = configured
         .as_ref()
         .ok()
         .and_then(|x| x.as_deref())
-        .filter(|path| path.join("database/classroom.db").is_file())
-        .or_else(|| {
-            default
-                .join("database/classroom.db")
-                .is_file()
-                .then_some(default.as_path())
-        });
+        .filter(|path| registered(path))
+        .or_else(|| registered(&default).then_some(default.as_path()));
+    drop(probe_db);
 
     // Tasks queued after confirmation belong to the current library. Resume
     // those jobs before activating the pending target on a later restart.
     if pending.is_file() {
         if let Some(root) = last_root {
-            let read = Connection::open_with_flags(
-                root.join("database/classroom.db"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            );
-            if let Ok(db) = read {
-                let waiting = db.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |row| {
-                    row.get::<_, bool>(0)
-                });
-                if matches!(waiting, Ok(true)) {
-                    drop(db);
-                    let mut library = open_existing(root.to_owned())?;
-                    library.message = Some("原课堂库还有待处理任务，已推迟切换".into());
-                    return Ok(library);
-                }
+            // jobs 现在在全局库里，不再是每个库自己的数据库。
+            let (check_db, _) = open_global_db(config, data_dir, &default)?;
+            let waiting = check_db.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |row| {
+                row.get::<_, bool>(0)
+            });
+            drop(check_db);
+            if matches!(waiting, Ok(true)) {
+                let mut library = open_existing(config, data_dir, root.to_owned())?;
+                library.message = Some("原课堂库还有待处理任务，已推迟切换".into());
+                return Ok(library);
             }
         }
     }
@@ -215,7 +331,7 @@ fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
         Ok(Some(target)) => match (|| {
             let path = target["path"].as_str().ok_or("待切换路径无效")?;
             let initialize = target["initialize"].as_bool().ok_or("待切换类型无效")?;
-            activate(config, PathBuf::from(path), initialize, last_root)
+            activate(config, data_dir, PathBuf::from(path), initialize, last_root)
         })() {
             Ok(mut library) => {
                 library.message = Some(match remove_pending(&pending) {
@@ -237,16 +353,16 @@ fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
     };
 
     let current = match configured {
-        Ok(Some(root)) => open_existing(root),
+        Ok(Some(root)) => open_existing(config, data_dir, root),
         Ok(None) if issue.is_none() => {
             let create = !default.join("database/classroom.db").exists();
             if create {
-                open(default.clone(), true)
+                open(config, &default, default.clone(), true)
             } else {
-                open_existing(default.clone())
+                open_existing(config, data_dir, default.clone())
             }
         }
-        Ok(None) => open_existing(default.clone()),
+        Ok(None) => open_existing(config, data_dir, default.clone()),
         Err(e) => Err(format!("当前课堂库配置无法读取：{e}")),
     };
     match current {
@@ -268,7 +384,7 @@ fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
         }
         Err(error) => {
             if let Some(root) = read_path(&previous).ok().flatten() {
-                if let Ok(mut library) = open_existing(root) {
+                if let Ok(mut library) = open_existing(config, data_dir, root) {
                     write_path(&active, &library.root)?;
                     library.message =
                         Some(format!("原目标打不开，已回到上一个可用课堂库：{error}"));
@@ -280,7 +396,7 @@ fn start_configured(config: &Path, default: PathBuf) -> Result<Library> {
     }
 }
 
-pub(super) fn recover(config: &Path, error: String) -> Result<Library> {
+pub(super) fn recover(config: &Path, data_dir: &Path, error: String) -> Result<Library> {
     let mut reason = error;
     loop {
         let proceed = rfd::MessageDialog::new()
@@ -294,8 +410,8 @@ pub(super) fn recover(config: &Path, error: String) -> Result<Library> {
         let folder = rfd::FileDialog::new()
             .pick_folder()
             .ok_or("已取消课堂库恢复")?;
-        match inspect(&folder) {
-            Ok(LibraryKind::Existing) => match activate(config, folder, false, None) {
+        match inspect(&open_global_db(config, data_dir, &folder)?.0, &folder) {
+            Ok(LibraryKind::Existing) => match activate(config, data_dir, folder, false, None) {
                 Ok(mut library) => {
                     remove_pending(&config.join("pending-location.json"))?;
                     library.message = Some("已打开恢复时选择的课堂库".into());
@@ -328,8 +444,12 @@ pub(super) fn status(app: &tauri::AppHandle, message: &Option<String>) -> Value 
 }
 
 #[tauri::command]
-pub(super) fn inspect_data(path: PathBuf) -> Result<Value> {
-    let kind = match inspect(&path)? {
+pub(super) fn inspect_data(app: tauri::AppHandle, path: PathBuf) -> Result<Value> {
+    // 判断依据是 `libraries` 表，所以要先把全局库打开。
+    let config = config_dir(&app)?;
+    let data_dir = app.path().app_local_data_dir().map_err(err)?;
+    let (db, _) = open_global_db(&config, &data_dir, &path)?;
+    let kind = match inspect(&db, &path)? {
         LibraryKind::Existing => "existing",
         LibraryKind::Empty => "empty",
     };
@@ -355,7 +475,7 @@ pub(super) fn stage_data(
     {
         return Err("请等课堂处理完成后再切换数据目录".into());
     }
-    let kind = inspect(&path)?;
+    let kind = inspect(&db, &path)?;
     if initialize != (kind == LibraryKind::Empty) {
         return Err("目标目录已变化，请重新检查并确认".into());
     }
@@ -441,6 +561,15 @@ pub(super) async fn restore_data() -> Result<Option<PathBuf>> {
 mod tests {
     use super::*;
 
+    /// 用 fixture 自己的全局库判断某个目录是什么。
+    ///
+    /// 不能用内存库：`inspect` 的依据是 `libraries` 表，而登记发生在 fixture 的
+    /// 全局库里。用另一个库去看，什么都看不到。
+    fn inspect_via(config: &Path, data_dir: &Path, root: &Path) -> Result<LibraryKind> {
+        let (db, _) = open_global_db(config, data_dir, root)?;
+        inspect(&db, root)
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -461,11 +590,25 @@ mod tests {
     #[test]
     fn preflight_does_not_create_a_database_in_empty_or_media_folder() {
         let fixture = Fixture::new();
-        assert_eq!(inspect(&fixture.0).unwrap(), LibraryKind::Empty);
-        assert!(!fixture.0.join("database").exists());
-        fs::write(fixture.0.join("audio.wav"), b"fixture").unwrap();
-        assert!(inspect(&fixture.0).is_err());
-        assert!(!fixture.0.join("database").exists());
+        let config = fixture.0.join("config");
+        let data = fixture.0.join("data");
+        // 必须用一个**独立**的空目录：`config` 与 `data` 会被 `open_global_db` 建出来，
+        // 拿 `fixture.0` 本身当"空目录"时它已经不空了。
+        let empty = fixture.0.join("empty");
+        fs::create_dir(&empty).unwrap();
+
+        assert_eq!(inspect_via(&config, &data, &empty).unwrap(), LibraryKind::Empty);
+        assert!(
+            !empty.join("database").exists(),
+            "检查不得在目标目录里留数据库"
+        );
+
+        fs::write(empty.join("audio.wav"), b"fixture").unwrap();
+        assert!(
+            inspect_via(&config, &data, &empty).is_err(),
+            "有内容却未登记的目录应当被拒绝"
+        );
+        assert!(!empty.join("database").exists());
     }
 
     #[test]
@@ -475,16 +618,18 @@ mod tests {
         let active = fixture.0.join("active");
         let candidate = fixture.0.join("candidate");
         fs::create_dir(&candidate).unwrap();
-        drop(open(active.clone(), true).unwrap());
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        drop(open(&config, &data_dir, active.clone(), true).unwrap());
         write_path(&config.join("location.json"), &active).unwrap();
-        assert!(activate(&config, candidate.clone(), false, Some(&active)).is_err());
+        assert!(activate(&config, &data_dir, candidate.clone(), false, Some(&active)).is_err());
         assert_eq!(
             read_path(&config.join("location.json")).unwrap(),
             Some(active.clone())
         );
         assert!(!candidate.join("database").exists());
-        drop(activate(&config, candidate.clone(), true, Some(&active)).unwrap());
-        assert_eq!(inspect(&candidate).unwrap(), LibraryKind::Existing);
+        drop(activate(&config, &data_dir, candidate.clone(), true, Some(&active)).unwrap());
+        assert_eq!(inspect_via(&config, &data_dir, &candidate).unwrap(), LibraryKind::Existing);
         assert_eq!(
             read_path(&config.join("previous-location.json")).unwrap(),
             Some(active)
@@ -498,7 +643,9 @@ mod tests {
         let active = fixture.0.join("active");
         let requested = fixture.0.join("missing");
         let default = fixture.0.join("default");
-        let library = open(active.clone(), true).unwrap();
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let library = open(&config, &data_dir, active.clone(), true).unwrap();
         library
             .db
             .execute("INSERT INTO courses(name) VALUES ('AP Calculus')", [])
@@ -507,7 +654,7 @@ mod tests {
         write_path(&config.join("location.json"), &active).unwrap();
         let pending = config.join("pending-location.json");
         write_json(&pending, &json!({"path": requested, "initialize": false})).unwrap();
-        let reopened = start_configured(&config, default.clone()).unwrap();
+        let reopened = start_configured(&config, &data_dir, default.clone()).unwrap();
         assert_eq!(reopened.root, active);
         assert!(reopened
             .message
@@ -530,10 +677,12 @@ mod tests {
         let config = fixture.0.join("config");
         let active = fixture.0.join("missing");
         let previous = fixture.0.join("previous");
-        drop(open(previous.clone(), true).unwrap());
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        drop(open(&config, &data_dir, previous.clone(), true).unwrap());
         write_path(&config.join("location.json"), &active).unwrap();
         write_path(&config.join("previous-location.json"), &previous).unwrap();
-        let reopened = start_configured(&config, fixture.0.join("default")).unwrap();
+        let reopened = start_configured(&config, &data_dir, fixture.0.join("default")).unwrap();
         assert_eq!(reopened.root, previous);
         assert_eq!(
             read_path(&config.join("location.json")).unwrap(),
@@ -548,7 +697,9 @@ mod tests {
         let active = fixture.0.join("active");
         let target = fixture.0.join("target");
         fs::create_dir(&target).unwrap();
-        let library = open(active.clone(), true).unwrap();
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let library = open(&config, &data_dir, active.clone(), true).unwrap();
         library
             .db
             .execute("INSERT INTO jobs(lesson) VALUES ('waiting')", [])
@@ -558,14 +709,14 @@ mod tests {
         let pending = config.join("pending-location.json");
         write_json(&pending, &json!({"path": target, "initialize": true})).unwrap();
 
-        let current = start_configured(&config, fixture.0.join("default")).unwrap();
+        let current = start_configured(&config, &data_dir, fixture.0.join("default")).unwrap();
         assert_eq!(current.root, active);
         assert!(pending.is_file());
         assert!(!target.join("database/classroom.db").exists());
 
         current.db.execute("DELETE FROM jobs", []).unwrap();
         drop(current);
-        let next = start_configured(&config, fixture.0.join("default")).unwrap();
+        let next = start_configured(&config, &data_dir, fixture.0.join("default")).unwrap();
         assert_eq!(next.root, target);
         assert!(!pending.exists());
         assert_eq!(
@@ -581,9 +732,11 @@ mod tests {
         let default = fixture.0.join("default");
         // A previous run left an initialised but empty library behind while the real
         // classroom lives elsewhere; location.json is gone.
-        drop(open(default.clone(), true).unwrap());
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        drop(open(&config, &data_dir, default.clone(), true).unwrap());
 
-        let library = start_configured(&config, default.clone()).unwrap();
+        let library = start_configured(&config, &data_dir, default.clone()).unwrap();
 
         assert_eq!(library.root, default);
         let message = library
@@ -598,7 +751,9 @@ mod tests {
         let fixture = Fixture::new();
         let config = fixture.0.join("config");
         let active = fixture.0.join("active");
-        let library = open(active.clone(), true).unwrap();
+        let data_dir = fixture.0.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let library = open(&config, &data_dir, active.clone(), true).unwrap();
         library
             .db
             .execute(
@@ -612,7 +767,7 @@ mod tests {
         drop(library);
         write_path(&config.join("location.json"), &active).unwrap();
 
-        let reopened = start_configured(&config, fixture.0.join("default")).unwrap();
+        let reopened = start_configured(&config, &data_dir, fixture.0.join("default")).unwrap();
 
         assert_eq!(reopened.root, active);
         assert!(reopened

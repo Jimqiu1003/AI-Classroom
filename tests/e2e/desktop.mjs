@@ -457,7 +457,7 @@ row["results"][aid+"/asr"]=[{"start":0,"end":0.4,"text":"submit questions one to
     {"start":0.8,"end":1,"text":"reminder submit questions one to three"}]
 row["results"][aid+"/speakers"]=[{"start":0,"end":1,"speaker":"SPEAKER_00"}]
 db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.commit()`,
-    path.join(dir, "database", "classroom.db"),
+    path.join(dir, ".classroom-data", "classroom.db"),
     lesson.id,
     fixtureSource,
   ]);
@@ -705,7 +705,7 @@ row=json.loads(db.execute("select data from lessons where id=?",(sid,)).fetchone
 row.pop("summary_version",None)
 row["summary"]=[{"text":"Legacy summary remains readable","sources":[aid+"/1"]}]
 db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.commit()`,
-    path.join(dir, "database", "classroom.db"),
+    path.join(dir, ".classroom-data", "classroom.db"),
     lesson.id,
     fixtureSource,
   ]);

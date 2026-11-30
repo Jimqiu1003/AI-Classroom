@@ -687,11 +687,12 @@ fn main() {
         if let Some(w)=app.get_webview_window("main"){let _=w.show();let _=w.set_focus();}
     })).setup(|app|{
  let cfg=app.path().app_config_dir()?;
- let library=library::start(&cfg,app.path().app_local_data_dir()?)
+ let data_root=app.path().app_local_data_dir()?;
+ let library=library::start(&cfg,data_root.clone(),data_root)
      .or_else(|error| if std::env::var_os("CLASSROOM_DATA").is_some() {
          Err(error)
      } else {
-         library::recover(&cfg,error)
+         library::recover(&cfg, &app.path().app_local_data_dir().map_err(|e| e.to_string())?, error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
  let (models,model_message)=models::resolve(app.path().app_local_data_dir()?.join("models"),&root);
