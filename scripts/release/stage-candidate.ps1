@@ -49,12 +49,21 @@ try {
         throw 'The candidate changed while staging.'
     }
     $exe = Join-Path $payload 'classroom-companion.exe'
-    $child = Start-Process -FilePath $exe -ArgumentList ('--candidate-health-check {0} "{1}"' -f $stagedCandidate.DataSchema, $snapshot.FullName) -WindowStyle Hidden -PassThru
+    # 健康检查失败时它会在 stderr 写一句具体原因。不重定向就会丢掉——只报一个退出码，
+    # CI 上等于什么也没说。写到临时文件再读回来。
+    $healthLog = Join-Path $staging 'health-check.log'
+    $child = Start-Process -FilePath $exe -ArgumentList ('--candidate-health-check {0} "{1}"' -f $stagedCandidate.DataSchema, $snapshot.FullName) -WindowStyle Hidden -PassThru -RedirectStandardError $healthLog
     if (!$child.WaitForExit(120000)) {
         if (!$child.HasExited) { $child.Kill() }
         throw 'The candidate health check timed out.'
     }
-    if ($child.ExitCode -ne 0) { throw "Candidate health check failed with exit $($child.ExitCode)." }
+    if ($child.ExitCode -ne 0) {
+        $detail = if (Test-Path -LiteralPath $healthLog) {
+            (Get-Content -LiteralPath $healthLog -Raw).Trim()
+        } else { '' }
+        if ($detail) { throw "Candidate health check failed with exit $($child.ExitCode): $detail" }
+        throw "Candidate health check failed with exit $($child.ExitCode)."
+    }
     $receipt = [ordered]@{
         version=$stagedCandidate.Version; source_sha=$stagedCandidate.SourceSha; base_sha=$stagedCandidate.BaseSha
         data_schema=$stagedCandidate.DataSchema; staged_at=[DateTimeOffset]::UtcNow.ToString('o')

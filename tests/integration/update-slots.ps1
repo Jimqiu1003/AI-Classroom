@@ -140,7 +140,10 @@ function Test-ManagedWindow([string]$directory) {
         }
         if ($launcher -and !$launcher.WaitForExit(10000)) { $launcher.Kill() }
     }
-    if ($launcher.ExitCode -ne 0) { throw 'The launcher observed a desktop startup failure.' }
+    if ($launcher.ExitCode -ne 0) {
+        $detail = Get-Content -LiteralPath $launcherLog -Raw -ErrorAction SilentlyContinue
+        throw "The launcher observed a desktop startup failure (exit $($launcher.ExitCode)). $detail"
+    }
 }
 
 try {

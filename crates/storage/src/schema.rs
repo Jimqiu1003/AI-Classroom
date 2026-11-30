@@ -11,7 +11,7 @@ use uuid::Uuid;
 ///    `stage_attempts` 缺的三个字段。见 `schema_v6.rs`。
 /// 7：`removed_lessons.library_id`。同时把 `jobs` 与 `artifacts` 的**不改**理由
 ///    写进代码，避免"没做"和"决定不做"混为一谈。见 `schema_v7.rs`。
-const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 7;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);

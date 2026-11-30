@@ -128,8 +128,15 @@ try {
         $oldLibrary = $env:CLASSROOM_DATA
         try {
             $env:CLASSROOM_DATA = $state.library
-            $process = Start-Process -FilePath $current.executable -PassThru -Wait
-            if ($process.ExitCode -ne 0) { throw "AI Classroom Companion exited with status $($process.ExitCode)." }
+            # 捕获 stderr：companion 失败时会写一句具体原因，不 redirected 就只剩退出码。
+            $companionLog = Join-Path ([IO.Path]::GetTempPath()) ('classroom-companion-' + [guid]::NewGuid().ToString('N') + '.log')
+            $process = Start-Process -FilePath $current.executable -PassThru -Wait -RedirectStandardError $companionLog
+            if ($process.ExitCode -ne 0) {
+                $detail = Get-Content -LiteralPath $companionLog -Raw -ErrorAction SilentlyContinue
+                if ($detail) { throw "AI Classroom Companion exited with status $($process.ExitCode): $detail" }
+                throw "AI Classroom Companion exited with status $($process.ExitCode)."
+            }
+            Remove-Item -LiteralPath $companionLog -Force -ErrorAction SilentlyContinue
         } finally { $env:CLASSROOM_DATA = $oldLibrary }
         return
     }

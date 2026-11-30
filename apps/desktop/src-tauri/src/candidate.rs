@@ -102,6 +102,16 @@ fn check_snapshot(snapshot: &Path, expected_schema: u32) -> Result<()> {
             return Err("The SQLite snapshot is busy or incomplete".into());
         }
     }
+    // 迁移**前**的版本必须正好是清单声明的那一版——这证明快照确实是它说的东西。
+    let original: u32 = memory
+        .pragma_query_value(None, "user_version", |record| record.get(0))
+        .map_err(err)?;
+    if original != expected_schema {
+        return Err(format!(
+            "Candidate snapshot is schema {original} but the manifest declares {expected_schema}"
+        ));
+    }
+
     let before: i64 = memory
         .query_row("SELECT COUNT(*) FROM lessons", [], |record| record.get(0))
         .map_err(err)?;
@@ -115,8 +125,16 @@ fn check_snapshot(snapshot: &Path, expected_schema: u32) -> Result<()> {
     let migrated_schema: u32 = memory
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(err)?;
-    if before != after || integrity != "ok" || migrated_schema != expected_schema {
-        return Err("Candidate database migration failed its integrity check".into());
+    // 迁移**后**必须收敛到当前版本，而不是清单声明的源版本。原来这里比的是
+    // `expected_schema`，于是从 Schema 5 起这个断言必然失败：迁移把库带到 7，
+    // 而清单说的是 4。它检查的那件事（"能不能升到我们能跑的版本"）和
+    // 「快照是不是它说的那一版」是两件事，现在分开验。
+    if before != after || integrity != "ok" || migrated_schema != classroom_storage::SCHEMA_VERSION {
+        return Err(format!(
+            "Candidate database migration failed its integrity check \
+             (rows {before}->{after}, integrity {integrity}, schema {migrated_schema} vs current {})",
+            classroom_storage::SCHEMA_VERSION
+        ));
     }
     Ok(())
 }

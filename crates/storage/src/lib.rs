@@ -34,7 +34,7 @@ pub use migrate::{
     ensure_library, last_completed_phase, migrate_library, sync_lesson, MigrationReport,
 };
 pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
-pub use schema::{configure, migrate_library_schema};
+pub use schema::{SCHEMA_VERSION, configure, migrate_library_schema};
 // 读取路径开关：Phase 11 要求可随时切回 JSON。
 pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
 pub use subset::{export_library_subset, subset_is_sound, subset_lesson_count, SubsetReport};
