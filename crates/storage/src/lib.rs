@@ -4,6 +4,7 @@ mod backup;
 mod cache;
 mod library_backup;
 mod manual;
+mod migrate;
 mod queue;
 mod schema;
 mod schema_v5;
@@ -22,6 +23,7 @@ pub use backup::{create_database_snapshot, restore_database_snapshot};
 
 pub use library_backup::{backup_library, restore_library_backup};
 pub use manual::{save_manual_notes, save_manual_segment};
+pub use migrate::{last_completed_phase, migrate_library, MigrationReport};
 pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
 pub use schema::{configure, migrate_library_schema};
 pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
