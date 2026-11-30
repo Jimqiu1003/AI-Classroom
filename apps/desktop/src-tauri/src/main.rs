@@ -717,6 +717,39 @@ fn main() {
      }
  }
  let mut db = db;
+ // 数据迁移：结构已经到当前版本，但 `lessons.data` 里那些内容还没进关系表。
+ //
+ // 判断依据是 `legacy_json`——它是 Phase 4 填的，为 NULL 就说明这节课没迁。
+ // 没有这一步，升级后的库看起来正常（`load` 会回退读 `data`），但 FTS 搜索、
+ // 孤儿回收、按库导出子集全都没有数据可用。
+ //
+ // 同步做而不是扔到后台：迁移中途的库两条读路径会给出不同结果，用户这时点开
+ // 一节课应当看到确定的答案。代价是首次启动慢一些（要移动素材文件），这是
+ // 一次性成本。
+ {
+     let pending: i64 = db
+         .query_row("SELECT count(*) FROM lessons WHERE legacy_json IS NULL", [], |row| row.get(0))
+         .unwrap_or(0);
+     if pending > 0 {
+         eprintln!("发现 {} 节未迁移的课堂，开始把数据搬进关系表…", pending);
+         match classroom_storage::migrate_library(&mut db, &root, "课堂库", false) {
+             Ok(report) => {
+                 eprintln!(
+                     "数据迁移完成：课堂 {} / 素材 {} / 对象 {} / 笔记 {} / 转录段 {} / 说话人段 {}",
+                     report.lessons_expanded, report.assets_created, report.objects_created,
+                     report.notes_migrated, report.transcript_segments, report.speaker_segments
+                 );
+                 for warning in &report.warnings {
+                     eprintln!("  注意：{warning}");
+                 }
+             }
+             // 迁移失败不回滚结构迁移：库仍然是可打开的（读 `data` 那条路还在），
+             // 只是新能力用不上。把原因说清楚，不要静默。
+             Err(error) => eprintln!("数据迁移失败，课堂仍可读取但新功能不可用：{error}"),
+         }
+     }
+ }
+
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;
  // 资料现在按内容寻址存放在 objects/ 下；assets/ 保留给旧库里的历史课堂。

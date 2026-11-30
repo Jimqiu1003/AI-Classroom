@@ -199,7 +199,13 @@ pub fn dereference(path: &Path) -> Option<PathBuf> {
         return path.is_dir().then(|| path.to_owned());
     }
     // junction 与符号链接：`canonicalize` 会跟到最终目标。
-    fs::canonicalize(path).ok().filter(|real| real.is_dir())
+    let real = fs::canonicalize(path).ok().filter(|real| real.is_dir())?;
+    // `canonicalize` 在 Windows 上返回 `\\?\C:\...` 长路径前缀。同一个目录，带前缀
+    // 和不带前缀是**不同的字符串**，登记进 `storage.models.root` 之后，下一次与
+    // `app_local_data_dir()` 拼出来的路径比较永远不相等，worker 也可能不认。
+    // 去掉它，统一成普通绝对路径。
+    let text = real.to_string_lossy().to_string();
+    Some(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)))
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -1147,6 +1153,13 @@ mod tests {
             "junction 应当解析到它真正指向的目录"
         );
         assert!(resolved.join("weights.bin").is_file(), "解析结果应当能读到文件");
+        // `canonicalize` 会带 `\\?\` 长路径前缀。带前缀和不带前缀是不同字符串，
+        // 登记进设置后与 `app_local_data_dir()` 拼出来的路径永远比不相等。
+        let text = resolved.to_string_lossy();
+        assert!(
+            !text.starts_with(r"\\?\"),
+            "解析结果不应带 Windows 长路径前缀，实际 {text}"
+        );
 
         // 普通目录原样返回；不存在的路径返回 None 而不是猜一个。
         assert!(super::dereference(&real).is_some());

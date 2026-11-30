@@ -445,6 +445,14 @@ try {
   assert.deepEqual(await fs.readFile(lesson.assets[0].path), wav);
   assert.equal(await invoke("processing_audio"), null);
   // Resume from synthetic acoustic checkpoints; the actual Python worker calls the loopback fixture.
+  //
+  // This step writes `lessons.data` directly and expects the app to read it back. That was
+  // true when `data` was authoritative; now the relational tables are, and `legacy_json`
+  // being non-null means `load` never looks at `data`. Rather than teach this fixture to
+  // rebuild transcript_revisions/transcript_segments/stage_attempts by hand — which would
+  // test the schema, not the resume — flip the documented read-path switch. It exists for
+  // exactly this: "read the old source for a while". It is turned back off right after the
+  // read, so the rest of the suite still exercises the relational path.
   fixtureSource = lesson.assets[0].id;
   execFileSync("python", [
     "-c",
@@ -456,7 +464,10 @@ row["results"][aid+"/asr"]=[{"start":0,"end":0.4,"text":"submit questions one to
     {"start":0.6,"end":0.8,"text":"a derivative is an instantaneous rate of change"},
     {"start":0.8,"end":1,"text":"reminder submit questions one to three"}]
 row["results"][aid+"/speakers"]=[{"start":0,"end":1,"speaker":"SPEAKER_00"}]
-db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.commit()`,
+db.execute("update lessons set data=? where id=?",(json.dumps(row),sid))
+db.execute("insert into app_settings(key,value) values('migration.read_from','json') "
+           "on conflict(key) do update set value=excluded.value")
+db.commit()`,
     path.join(dir, ".classroom-data", "classroom.db"),
     lesson.id,
     fixtureSource,
@@ -472,6 +483,13 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
     throw Error("Queue timeout");
   }
   const finished = await complete();
+  // Hand the read path back to the tables for the remaining scenarios.
+  execFileSync("python", [
+    "-c",
+    `import sqlite3,sys
+db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='migration.read_from'");db.commit()`,
+    path.join(dir, ".classroom-data", "classroom.db"),
+  ]);
   assert.equal(finished.results[fixtureSource + "/notes"][0].source, 0);
   assert.deepEqual(finished.summary[0].sources, [fixtureSource + "/0"]);
   assert.equal(finished.summary_version, 2);
@@ -697,6 +715,9 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
   );
   await invoke("archive_lesson", { id: lesson.id, archive: false });
   assert.equal((await invoke("catalog")).lessons[0].archived_at, null);
+  // Same reason as the resume step above: this hand-writes `lessons.data` and then expects
+  // the app to read it. The read-path switch is turned on for the duration, because what is
+  // under test is "a lesson from an older build still renders", not the relational schema.
   execFileSync("python", [
     "-c",
     `import json,sqlite3,sys
@@ -704,7 +725,10 @@ db=sqlite3.connect(sys.argv[1]); sid,aid=sys.argv[2:]
 row=json.loads(db.execute("select data from lessons where id=?",(sid,)).fetchone()[0])
 row.pop("summary_version",None)
 row["summary"]=[{"text":"Legacy summary remains readable","sources":[aid+"/1"]}]
-db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.commit()`,
+db.execute("update lessons set data=? where id=?",(json.dumps(row),sid))
+db.execute("insert into app_settings(key,value) values('migration.read_from','json') "
+           "on conflict(key) do update set value=excluded.value")
+db.commit()`,
     path.join(dir, ".classroom-data", "classroom.db"),
     lesson.id,
     fixtureSource,
@@ -718,6 +742,12 @@ db.execute("update lessons set data=? where id=?",(json.dumps(row),sid));db.comm
       ),
     "Legacy summary not visible",
   );
+  execFileSync("python", [
+    "-c",
+    `import sqlite3,sys
+db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='migration.read_from'");db.commit()`,
+    path.join(dir, ".classroom-data", "classroom.db"),
+  ]);
   await invoke("delete_lesson", { id: lesson.id });
   assert.equal((await invoke("catalog")).lessons.length, 0);
   assert.deepEqual(await fs.readFile(original), wav);
