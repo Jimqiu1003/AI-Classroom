@@ -26,6 +26,9 @@ pub mod level;
 pub mod session;
 pub mod writer;
 
+#[cfg(test)]
+mod import_tests;
+
 use error::{RecordingError, Result};
 use level::LevelMeter;
 use session::{Manifest, State};
@@ -331,6 +334,28 @@ impl RecordingManager {
 
         // 4. 校验：文件真的能被当作 WAV 读回来，且声道数对得上。
         let validated = validate_wav(&audio, active.format);
+
+        // 4.5 校验通过才改成正式扩展名。`.wav.partial` 不是音频：
+        // `classroom_storage::kind()` 按扩展名判断，`.partial` 会被当成未知文件，
+        // 于是 `import_files` 报「新课堂需要至少一份音频」——而这正是任务书
+        // 第 9 节第 5 步「原子重命名为 .wav」要解决的问题。
+        // 校验没过就不改名：让恢复界面能一眼看出这是没完成的东西。
+        let audio = if validated.is_ok() {
+            let published = audio.with_extension("wav");
+            match std::fs::rename(&audio, &published) {
+                Ok(()) => {
+                    active.manifest.audio_file = published
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| active.manifest.audio_file.clone());
+                    published
+                }
+                // 改名失败不算致命：文件还在，导入会报更具体的原因。
+                Err(_) => audio,
+            }
+        } else {
+            audio
+        };
 
         active.manifest.captured_frames = stats.samples_written / active.format.channels.max(1) as u64;
         active.manifest.dropped_frames = library_dropped + if library_overflow { 1 } else { 0 };
