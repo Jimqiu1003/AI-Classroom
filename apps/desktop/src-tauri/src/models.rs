@@ -186,6 +186,22 @@ fn models_root(path: &Path) -> Result<()> {
     }
 }
 
+/// 把模型根解析成**真实路径**：junction / 符号链接都会指向它实际所在的位置。
+///
+/// 用途是"零拷贝迁移"。本机的库内 `models` 是一个指向 D 盘的 junction，里面
+/// 躺着 14.5 GB 权重。要让它变成共享模型库，不需要复制任何东西——只要记住它
+/// 真正指向哪里，下次 `resolve` 就会把那里当作共享位置。
+///
+/// 复制方案（`migrate_models_to_shared`）仍然保留，用于真正需要换位置的时候。
+pub fn dereference(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !is_link(&metadata) {
+        return path.is_dir().then(|| path.to_owned());
+    }
+    // junction 与符号链接：`canonicalize` 会跟到最终目标。
+    fs::canonicalize(path).ok().filter(|real| real.is_dir())
+}
+
 fn is_link(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & 0x400 != 0
 }
@@ -1088,6 +1104,53 @@ mod tests {
         let report = super::migrate_models_to_shared(&shared, &library).expect("空操作");
         assert_eq!(report.copied, 0);
         assert!(!report.removed_source);
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
+
+    /// 解 junction：这台机器的库内 `models` 就是指到 D 盘的 junction。
+    /// 零拷贝迁移全靠它——记住真实位置，不复制任何字节。
+    #[test]
+    fn dereferencing_finds_where_a_junction_really_points() {
+        let sandbox = std::env::temp_dir().join(format!("models-deref-{}", uuid::Uuid::new_v4()));
+        let real = sandbox.join("real");
+        let link = sandbox.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("weights.bin"), b"x").unwrap();
+
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!("跳过：无法创建 junction");
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::os::unix::fs::symlink(&real, &link);
+        }
+
+        let resolved = super::dereference(&link).expect("应当能解析");
+        assert_eq!(
+            resolved.canonicalize().unwrap(),
+            real.canonicalize().unwrap(),
+            "junction 应当解析到它真正指向的目录"
+        );
+        assert!(resolved.join("weights.bin").is_file(), "解析结果应当能读到文件");
+
+        // 普通目录原样返回；不存在的路径返回 None 而不是猜一个。
+        assert!(super::dereference(&real).is_some());
+        assert!(super::dereference(&sandbox.join("missing")).is_none());
 
         std::fs::remove_dir_all(&sandbox).ok();
     }

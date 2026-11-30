@@ -695,8 +695,27 @@ fn main() {
          library::recover(&cfg, &app.path().app_local_data_dir().map_err(|e| e.to_string())?, error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
- let (models,model_message)=models::resolve(app.path().app_local_data_dir()?.join("models"),&root);
+ // 模型根可配（`storage.models.root`）：权重是 10 GB 级别的数据，通常在非系统盘。
+ // 本机 14.5 GB 在 D 盘，而 `app_local_data_dir()` 在 C 盘，默认值对它是错的。
+ let model_default=app.path().app_local_data_dir()?.join("models");
+ let model_shared=classroom_storage::model_root(&db,&model_default);
+ let (models,model_message)=models::resolve(model_shared,&root);
  if let Some(note)=&model_message{eprintln!("模型库：{note}");}
+ // 库内有模型而共享位置为空：把库内 `models` **真正所在**的位置登记成共享根。
+ //
+ // 这是零拷贝那条路。本机的库内 `models` 是 junction，指向 D 盘的 14.5 GB；
+ // 复制到 C 盘既慢又占系统盘，而共享模型库要的本来就只是"一个稳定位置"。
+ // 登记它，下次 `resolve` 直接命中共享分支，库内那个 junction 变成可有可无。
+ //
+ // 只在两个条件同时成立时写：`resolve` 走了回退（说明共享位置是空的），
+ // 且回退值确实落在库内。其余情况不动配置。
+ if model_message.is_some() && models.starts_with(&root) {
+     if let Some(real)=models::dereference(&models){
+         if real!=model_default&&classroom_storage::set_setting(&db,"storage.models.root",&real.to_string_lossy()).is_ok(){
+             eprintln!("模型库已登记为共享根：{}（未复制任何文件）",real.display());
+         }
+     }
+ }
  let mut db = db;
  let scope=app.asset_protocol_scope();
  scope.allow_directory(root.join("derived/visual-analysis"),true)?;

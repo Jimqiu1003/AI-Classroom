@@ -298,9 +298,26 @@ fn start_configured(config: &Path, data_dir: &Path, default: PathBuf) -> Result<
     let previous = config.join("previous-location.json");
     let configured = read_path(&active);
 
+    // 搬迁来源是**上次用的那个库根**，不是 `default`。
+    //
+    // 第一次写这段时传了 `default`（`app_local_data_dir()`），于是 `adopt` 去
+    // `<AppData>/database/classroom.db` 找东西——那里什么都没有，全局库被当成新建，
+    // 用户的 5 节课连同 `libraries` 一行都没搬过来。真实库根记在 `location.json` 里。
+    let adopt_from = configured
+        .as_ref()
+        .ok()
+        .and_then(|value| value.clone())
+        .unwrap_or_else(|| default.clone());
+
     // 「这个目录是不是库」的依据从「库内有数据库文件」换成了「`libraries` 表里登记过」。
     // 决策 1 之后前者永远为假——数据库已经在全局位置了。
-    let (probe_db, _) = open_global_db(config, data_dir, &default)?;
+    let (probe_db, adopt_note) = open_global_db(config, data_dir, &adopt_from)?;
+    // 刚把一个库内数据库搬进全局位置：那个库根现在就是权威数据的来源，得在这里
+    // 认领它。否则下面的 `inspect` 会按"未登记 + 目录非空"拒绝它——搬是搬了，
+    // 但程序不认识这个库，用户还是打不开。`adopt` 只管搬文件，登记是它之外的事。
+    if adopt_note.is_some() {
+        classroom_storage::ensure_library(&probe_db, &adopt_from, "课堂库")?;
+    }
     let registered = |path: &Path| -> bool { is_registered(&probe_db, path) };
     let last_root = configured
         .as_ref()
@@ -775,4 +792,75 @@ mod tests {
             .as_deref()
             .is_none_or(|message| !message.contains("没有任何课堂记录")));
     }
+
+    /// 搬迁来源必须是**上次用的那个库根**，不是 `default`。
+    ///
+    /// 这里锁的是一个真实踩到的 bug：第一版 `start_configured` 把 `default`
+    /// （`app_local_data_dir()`）传给 `adopt`，于是程序去 `<AppData>/database/classroom.db`
+    /// 找东西——那里什么都没有，全局库被当成新建，用户的 5 节课连同 `libraries`
+    /// 一行都没搬过来。真实库根记在 `location.json` 里。
+    #[test]
+    fn adopting_reads_the_database_from_the_configured_library() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("config");
+        let data_dir = fixture.0.join("data");
+        let real = fixture.0.join("real-library");
+        let empty_default = fixture.0.join("empty-default");
+        std::fs::create_dir_all(real.join("database")).unwrap();
+        std::fs::create_dir_all(&empty_default).unwrap();
+
+        // 真实库：Schema 4 的**完整**表集，带一节课。
+        //
+        // 只建 `lessons` 不够：`user_version = 4` 会让迁移跳过 `version < 2` 那一步，
+        // 于是 `source_imports` 之类不会被补建，`recover_source_imports` 就会失败在
+        // `no such table`。真实的 v4 库是 v1 一路升上来的，表是齐的——测试要模拟的
+        // 是那个，不是一个人为的最小库。
+        {
+            let db = Connection::open(real.join("database/classroom.db")).unwrap();
+            db.execute_batch(
+                "PRAGMA user_version = 4;
+                 CREATE TABLE lessons (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                 CREATE TABLE jobs (lesson TEXT PRIMARY KEY);
+                 CREATE TABLE courses (name TEXT PRIMARY KEY);
+                 CREATE TABLE source_imports (batch TEXT, lesson TEXT, asset TEXT PRIMARY KEY, extension TEXT);
+                 CREATE TABLE removed_lessons (id TEXT PRIMARY KEY, data TEXT, removed_at TEXT);
+                 CREATE TABLE job_queue_order (lesson TEXT PRIMARY KEY, priority INTEGER, queued_at INTEGER);
+                 CREATE TABLE cloud_requests (
+                     sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT, usage TEXT,
+                     text_chars INTEGER, images INTEGER, attempt_id TEXT, retry_of TEXT,
+                     attempt_no INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'succeeded',
+                     stage TEXT NOT NULL DEFAULT 'tutor', provider TEXT, request_fingerprint TEXT,
+                     error_class TEXT, error_http INTEGER, finished_at TEXT);
+                 INSERT INTO lessons VALUES('kept','{\"id\":\"kept\",\"title\":\"保留的课\"}');",
+            )
+            .unwrap();
+        }
+        // `location.json` 指向它。
+        std::fs::create_dir_all(&config).unwrap();
+        write_path(&config.join("location.json"), &real).unwrap();
+
+        let library = start_configured(&config, &data_dir, empty_default.clone()).expect("启动");
+
+        // 全局库里必须有那节课——搬的是 location.json 指向的库，不是 default。
+        let lessons: i64 = library
+            .db
+            .query_row("SELECT count(*) FROM lessons", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lessons, 1, "应当从 location.json 指向的库搬进全局位置");
+        let title: String = library
+            .db
+            .query_row("SELECT data FROM lessons WHERE id='kept'", [], |r| r.get(0))
+            .unwrap();
+        assert!(title.contains("保留的课"), "搬过来的应当是那一节课本身");
+
+        // 旧副本保留，作为回滚依据。
+        assert!(
+            real.join("database/classroom.db").is_file(),
+            "搬迁不得删除库内旧数据库"
+        );
+        assert_eq!(library.root, real, "绑定的库根应当是 location.json 指向的那个");
+
+        std::fs::remove_dir_all(&fixture.0).ok();
+    }
+
 }
