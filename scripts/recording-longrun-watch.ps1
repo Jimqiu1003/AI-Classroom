@@ -21,9 +21,12 @@ $start = Get-Date
 
 $samples = @()
 while ((Get-Date) -lt $deadline) {
-    # 长跑测试的进程名是 classroom-companion（cargo test 会拉起测试二进制，
-    # 但 --bin 测试的实际进程名是 classroom-companion）。
-    $procs = Get-Process -Name 'classroom-companion' -ErrorAction SilentlyContinue
+    # **必须匹配下划线。** cargo 的 `--bin` 测试进程名是
+    # `classroom_companion-<hash>`（Rust 包名用下划线），而正式应用是
+    # `classroom-companion`（连字符）。按连字符匹配会一直测到用户正在用的那个
+    # 应用，看起来"内存很稳"但其实根本没在测录音。
+    $procs = Get-Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessName -like 'classroom_companion-*' }
     foreach ($p in $procs) {
         $elapsed = [int]((Get-Date) - $start).TotalSeconds
         $ws = [math]::Round($p.WorkingSet64 / 1MB, 1)
