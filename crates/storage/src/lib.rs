@@ -46,7 +46,7 @@ pub use workflow::{
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -105,6 +105,46 @@ pub fn set_read_mode(db: &Connection, mode: ReadMode) -> Result<()> {
     Ok(())
 }
 
+/// 读一条应用设置。缺失、表不存在、值非法都返回 `None`。
+///
+/// `app_settings` 是 Schema 5 才有的表，老库上查它会失败——那些调用点要的是
+/// "没有设置"这个答案，不是错误。
+pub fn setting(db: &Connection, key: &str) -> Option<String> {
+    db.query_row("SELECT value FROM app_settings WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// 写一条应用设置。
+pub fn set_setting(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO app_settings(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// 模型库的位置。
+///
+/// `storage.models.root` 有值时以它为准，否则用 `default`（`app_local_data_dir()/models`）。
+///
+/// 为什么必须可配：权重是 10 GB 级别的数据，用户通常会把它放在非系统盘。本机就是
+/// 这样——14.5 GB 在 D 盘，而 `app_local_data_dir()` 在 C 盘。默认值对这台机器是
+/// 错的，而"把 14.5 GB 复制到系统盘"不是修法。
+///
+/// 值为空字符串等同于未设置——那是一个用户能想到的"取消"写法。
+pub fn model_root(db: &Connection, default: &Path) -> PathBuf {
+    match setting(db, "storage.models.root").as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => default.to_owned(),
+    }
+}
+
 pub fn load(db: &Connection, id: &str) -> Result<Value> {
     // 特性开关优先：显式要求读 JSON 时，无论表里有什么都读 data。
     if read_mode(db) == ReadMode::Json {
@@ -159,12 +199,22 @@ pub fn load(db: &Connection, id: &str) -> Result<Value> {
 /// 顺序是先写 `data` 再同步表。同步失败会随事务一起回滚，所以两者不会分叉。
 ///
 /// 代价：每次保存都要重写该课的派生行。实测最大的一节课（2490 段说话人）
-/// 约 160ms。若将来变大到影响手感，改成增量同步——`sync_lesson` 的文档里
-/// 写明了为什么现在是整课重写。
+/// 约 28ms，整个保存在一个事务里。若将来变大到影响手感，改成增量同步——
+/// `sync_lesson` 的文档里写明了为什么现在是整课重写。
 pub fn save(db: &Connection, lesson: &Value) -> Result<()> {
+    let tx = db.unchecked_transaction().map_err(err)?;
+    write_lesson(&tx, lesson)?;
+    tx.commit().map_err(err)
+}
+
+/// 写一节课的两半，**调用方负责事务**。
+///
+/// `save` 只是它外面包了一层事务。分开的理由很实际：`import_files` 已经在一个
+/// 跨"写入-发布-清理意图"的事务里，那里再调 `save` 会得到
+/// "cannot start a transaction within a transaction"。
+pub fn write_lesson(db: &Connection, lesson: &Value) -> Result<()> {
     db.execute("INSERT INTO lessons(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![lesson["id"].as_str(),lesson.to_string()]).map_err(err)?;
-    migrate::sync_lesson(db, lesson)?;
-    Ok(())
+    migrate::sync_lesson(db, lesson)
 }
 pub fn kind(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -348,4 +398,133 @@ mod read_mode {
 
         fs::remove_dir_all(&root).ok();
     }
+
+#[cfg(test)]
+mod save_atomicity {
+    use super::*;
+    use crate::schema;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn migrated() -> Connection {
+        let mut db = Connection::open_in_memory().expect("打开");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("schema");
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L','C:/lib')", [])
+            .unwrap();
+        db
+    }
+
+    /// `save` 的文档说「同步失败会随事务一起回滚，所以两者不会分叉」。
+    ///
+    /// 这句话要么是真的，要么注释在骗人。做法是构造一个 `data` 写得进、关系表写不进的
+    /// 课，然后看 `data` 到底有没有留下——留下就意味着分叉：读路径会读到关系表里的旧值，
+    /// 而回滚路径（`data`）读到新值，两条路给出不同的课堂。
+    #[test]
+    fn a_failed_sync_does_not_leave_the_json_behind() {
+        let db = migrated();
+        let id = format!("lesson-{}", Uuid::new_v4());
+
+        // 先存一个正常版本，作为"旧数据"。
+        //
+        // 必须先认领归属：`sync_lesson` 见到 `library_id` 为空就提前返回（Expand 阶段的
+        // 正常状态），那样它什么也不写，也就谈不上失败。第一次写这个测试时正踩在这里——
+        // 断言 `outcome.is_err()` 得到的却是 Ok，因为 `sync_lesson` 根本没走进去。
+        let good = json!({"id": id, "title": "before", "assets": [], "notes": {}});
+        save(&db, &good).expect("首次保存");
+        db.execute("UPDATE lessons SET library_id = 'lib' WHERE id = ?1", [&id])
+            .unwrap();
+
+        // 让 sync 确定失败：删掉它要写的一张表。`data` 那一句在此之前就已经执行过了，
+        // 所以这是一个干净的"第一句成功、第二句失败"的场景。
+        db.execute("DROP TABLE lesson_assets", []).unwrap();
+
+        let broken = json!({"id": id, "title": "after", "assets": [], "notes": {}});
+        let outcome = save(&db, &broken);
+        assert!(outcome.is_err(), "sync 失败必须让 save 报错");
+
+        // 文档承诺的是整次保存回滚。若 `data` 还写着 "after"，读路径（关系表）与
+        // 回滚路径（`data`）就分叉了：用户看到的是旧标题，回滚回去却是新标题。
+        let stored: String = db
+            .query_row("SELECT data FROM lessons WHERE id = ?1", [&id], |row| row.get(0))
+            .expect("读回");
+        let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            parsed["title"], "before",
+            "同步失败时 `data` 必须回滚，否则读路径与回滚路径分叉"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod model_root {
+    use super::*;
+    use crate::schema;
+    use uuid::Uuid;
+
+    fn migrated() -> Connection {
+        let mut db = Connection::open_in_memory().expect("打开");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("schema");
+        db
+    }
+
+    /// 未配置时用默认值。`app_local_data_dir()/models` 对多数机器是对的。
+    #[test]
+    fn an_unset_model_root_uses_the_default() {
+        let db = migrated();
+        let default = PathBuf::from("C:/app/models");
+        assert_eq!(model_root(&db, &default), default);
+    }
+
+    /// 配了就听配置的。这台机器的 14.5 GB 在 D 盘，默认值对它是错的。
+    #[test]
+    fn a_configured_model_root_wins() {
+        let db = migrated();
+        set_setting(&db, "storage.models.root", "D:/weights").unwrap();
+        assert_eq!(model_root(&db, Path::new("C:/app/models")), PathBuf::from("D:/weights"));
+    }
+
+    /// 空串等同于未设置——那是用户能想到的"取消"写法。
+    #[test]
+    fn an_empty_model_root_falls_back_to_the_default() {
+        let db = migrated();
+        set_setting(&db, "storage.models.root", "   ").unwrap();
+        let default = PathBuf::from("C:/app/models");
+        assert_eq!(model_root(&db, &default), default);
+    }
+
+    /// 老库没有 `app_settings` 表：读设置必须返回 None，不能报错。
+    /// 否则打开一个 Schema 4 的库会直接失败。
+    #[test]
+    fn a_library_without_the_settings_table_still_opens() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL)", [])
+            .unwrap();
+        let default = PathBuf::from("C:/app/models");
+        assert_eq!(model_root(&db, &default), default);
+        assert!(setting(&db, "storage.models.root").is_none());
+    }
+
+    /// 设置能写能读，且重复写不产生第二行。
+    #[test]
+    fn a_setting_round_trips_and_does_not_duplicate() {
+        let db = migrated();
+        set_setting(&db, "storage.models.root", "D:/a").unwrap();
+        set_setting(&db, "storage.models.root", "D:/b").unwrap();
+        assert_eq!(setting(&db, "storage.models.root").as_deref(), Some("D:/b"));
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM app_settings WHERE key = 'storage.models.root'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        let _ = Uuid::new_v4();
+    }
+}
+
 }

@@ -59,7 +59,7 @@ pub(super) fn enqueue(
         current["active_step"] = Value::Null;
 
         write_workflow(&mut current, &workflow)?;
-        save(&tx, &current)?;
+        classroom_storage::write_lesson(&tx, &current)?;
         tx.commit().map_err(err)?;
         state.queue.send(id).map_err(err)?;
     }
@@ -95,7 +95,7 @@ pub(super) fn stop_job(state: State<Store>, id: String) -> Result<()> {
     {
         let mut lesson = load(&tx, &id)?;
         mark_stopped(&mut lesson);
-        save(&tx, &lesson)?;
+        classroom_storage::write_lesson(&tx, &lesson)?;
     }
     tx.commit().map_err(err)
 }

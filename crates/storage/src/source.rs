@@ -123,7 +123,7 @@ pub fn import_files(
         super::mark_notes_dirty(&mut lesson);
         lesson["status"] = json!("待处理");
         let tx = db.transaction().map_err(err)?;
-        save(&tx, &lesson)?;
+        super::write_lesson(&tx, &lesson)?;
 
         // 新导入的课必须归属到一个 library，否则 `sync_lesson` 会跳过它——
         // 结果就是新课只存在于 `data` 里，读取路径切到关系表之后要靠回退才看得到。

@@ -2145,16 +2145,20 @@ mod sync_perf {
         eprintln!("最大课堂 {id}：{speakers} 段说话人");
 
         // 跑三次取中位数，避免第一次的冷缓存。
+        //
+        // 测的是 `save` 而不是 `sync_lesson`：那才是用户每次编辑走的路。直接调
+        // `sync_lesson` 会绕过 `save` 的事务，1190 次隐式提交的开销就测不到——
+        // 而这个测试存在的理由正是回答"编辑一次要等多久"。
         let mut timings = Vec::new();
         for _ in 0..3 {
             let started = Instant::now();
-            sync_lesson(&db, &lesson).expect("同步");
+            crate::save(&db, &lesson).expect("保存");
             timings.push(started.elapsed());
         }
         timings.sort();
         let median = timings[1];
         eprintln!(
-            "sync_lesson 三次: {:?} / {:?} / {:?}，中位数 {:?}",
+            "save（含 sync_lesson）三次: {:?} / {:?} / {:?}，中位数 {:?}",
             timings[0], timings[1], timings[2], median
         );
 
@@ -2170,9 +2174,11 @@ mod sync_perf {
             .unwrap();
         assert_eq!(after, speakers, "同步后段落数必须不变");
 
-        // 500ms 是"点击保存能感觉到但仍可接受"的上限。
+        // 100ms 是"点击保存不该有等待感"的上限。包事务之前这条是 500ms——
+        // 那时每段说话人各自提交，2490 段就是 2490 次事务，实测 165ms。
+        // 现在一次提交，实测 28ms，余量留给更慢的 CI 机器。
         assert!(
-            median.as_millis() < 500,
+            median.as_millis() < 100,
             "整课重写太慢（{:?}），改成增量同步",
             median
         );

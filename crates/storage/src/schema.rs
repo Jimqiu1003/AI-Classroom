@@ -62,6 +62,11 @@ const CLOUD_ATTEMPT_SCHEMA: &str = "
 ";
 
 const QUEUE_SCHEMA: &str = "
+    -- `jobs` 是 v1 的表，Schema 5 决定保留它的一列形状（见 schema_v7.rs 的
+    -- DEFERRED_TABLES）。这里用 IF NOT EXISTS 建一份兼容形状，因为下面那个触发器
+    -- 引用它的 `lesson` 列——库只建了部分 v1 表时（测试库、任何精简库），缺了这句
+    -- 迁移会直接失败在 `no such table: main.jobs`。真实库上它是空操作。
+    CREATE TABLE IF NOT EXISTS jobs(lesson TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS job_queue_order(
         lesson TEXT PRIMARY KEY, priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3),
         queued_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -88,6 +93,11 @@ pub fn configure(db: &Connection) -> Result<()> {
 }
 
 /// 逐个补齐缺失的列。已存在的跳过，所以整个迁移可以重跑。
+///
+/// 表**完全不存在**时直接返回：建表是 `CREATE TABLE IF NOT EXISTS` 的职责，不是这里。
+/// 不加这个判断，`PRAGMA table_info` 对缺失的表返回空列表，于是每个列都会走到
+/// `ALTER TABLE <缺表> ADD COLUMN` 并失败在 `no such table`。真实库里这些表都在
+/// （v1 就建了），但任何只建了部分 v1 表的库——测试库、修复过的库——都会卡在这里。
 fn add_missing_columns(tx: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let mut stmt = tx
         .prepare(&format!("PRAGMA table_info({table})"))
@@ -98,6 +108,10 @@ fn add_missing_columns(tx: &Connection, table: &str, columns: &[(&str, &str)]) -
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(err)?;
     drop(stmt);
+
+    if existing.is_empty() {
+        return Ok(());
+    }
 
     for (name, kind) in columns {
         if existing.iter().any(|column| column == name) {

@@ -156,7 +156,8 @@ pub fn restore_library_backup(backup: &Path, destination: &Path) -> Result<()> {
                 )
                 .map_err(err)?;
             } else {
-                save(&tx, &lesson)?;
+                // 已在事务里：`save` 会再开一层事务并被 SQLite 拒绝。
+                super::write_lesson(&tx, &lesson)?;
             }
         }
         tx.commit().map_err(err)?;
