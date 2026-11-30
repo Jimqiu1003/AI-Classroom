@@ -198,7 +198,7 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
     if let Some(course_id) = course_id {
         let name: Option<String> = db
             .query_row(
-                "SELECT name FROM courses_v5 WHERE id = ?1",
+                "SELECT name FROM courses WHERE id = ?1",
                 [&course_id],
                 |row| row.get(0),
             )

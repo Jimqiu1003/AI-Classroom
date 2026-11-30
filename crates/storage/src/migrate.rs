@@ -219,19 +219,44 @@ fn phase_courses(
         rows
     };
 
-    // 目标表已存在说明这一步做过了（可重入）。
-    let already: bool = db
+    // 可重入判断看**结果**而不是中间表：`courses` 已经有 `id` 列，说明改名做过了。
+    //
+    // 不能只看 `courses_v5` 是否存在——那只能判断「建了新表」，判断不了「删了旧表」；
+    // 上一次在上一步之后崩溃，就会留下两张表，那时这里必须继续往下做。
+    let renamed: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('courses') WHERE name = 'id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+
+    if renamed {
+        report.courses_created = db
+            .query_row("SELECT count(*) FROM courses", [], |row| row.get::<_, i64>(0))
+            .map_err(err)? as usize;
+        return Ok(());
+    }
+
+    let has_staging: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='courses_v5')",
             [],
             |row| row.get(0),
         )
         .map_err(err)?;
-
-    if already {
+    if has_staging {
+        // 上次建了新表但没来得及改名。数据已在 `courses_v5` 里，直接走改名。
+        let _ = db.execute_batch("DROP TRIGGER IF EXISTS lesson_course");
+        db.execute_batch(
+            "DROP TABLE courses;
+             ALTER TABLE courses_v5 RENAME TO courses;",
+        )
+        .map_err(err)?;
         report.courses_created = db
-            .query_row("SELECT count(*) FROM courses_v5", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM courses", [], |row| row.get::<_, i64>(0))
             .map_err(err)? as usize;
+        checkpoint(db, Phase::Courses, &report.courses_created.to_string())?;
         return Ok(());
     }
 
@@ -259,6 +284,27 @@ fn phase_courses(
         )
         .map_err(err)?;
     }
+
+    // 完成重建：删旧表，新表改名接管。这是设计文档 Phase 4 要求的最后一步，
+    // 不做的话库里会同时存在 `courses(name)` 与 `courses_v5(id, ...)` 两张表——
+    // 读哪张取决于谁在写代码，那是最糟的状态。
+    //
+    // `lessons.course_id` 指向 `courses_v5`；SQLite 3.25+ 的 RENAME 会自动改写
+    // 外键引用，所以改名之后关联仍然成立。
+    // `lesson_course` 是 v1 的触发器：`AFTER INSERT ON lessons` 时把
+    // `json_extract(NEW.data,'$.course')` 单值插进 `courses(name)`。
+    //
+    // 两处都会坏事：一是它引用 `courses`，DROP 时立刻报
+    // "error in trigger lesson_course: no such table"；二是改名后 `courses` 有 4 列，
+    // 单值 INSERT 会因列数不符而失败。它属于旧模型——新模型由 `sync_lesson`
+    // 按 `course_id` 维护，不需要触发器。
+    let _ = db.execute_batch("DROP TRIGGER IF EXISTS lesson_course");
+
+    db.execute_batch(
+        "DROP TABLE courses;
+         ALTER TABLE courses_v5 RENAME TO courses;",
+    )
+    .map_err(err)?;
 
     checkpoint(db, Phase::Courses, &report.courses_created.to_string())?;
     Ok(())
@@ -323,7 +369,8 @@ fn phase_lessons(
         let parsed: Value = serde_json::from_str(data).map_err(|e| format!("{id}: {e}"))?;
         let course_name = parsed["course"].as_str().unwrap_or("");
         let course_id: Option<String> = db
-            .query_row("SELECT id FROM courses_v5 WHERE name=?1", [course_name], |row| {
+            // `phase_courses` 已经完成改名，这里读的是最终表。
+            .query_row("SELECT id FROM courses WHERE name=?1", [course_name], |row| {
                 row.get(0)
             })
             .optional()
@@ -1102,19 +1149,26 @@ pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
     };
     // `courses_v5` 由数据迁移（Phase 4a）建；新导入的库还没跑过迁移时它不存在。
     // 那时 course 只存在于 `lessons.data` 里，`course_id` 留空即可——迁移阶段会补。
-    let has_courses_v5: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'courses_v5')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(err)?;
+    // 课程表可能在三个阶段之一：迁移前只有 `courses(name)`；迁移中途有
+    // `courses_v5(id,...)`；迁移完成后 `courses` 已有 id 列。三种都试。
+    let course_table = ["courses_v5", "courses"]
+        .into_iter()
+        .find(|name| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'id')",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        });
     let course_name = lesson["course"].as_str();
-    let course_id: Option<String> = match (has_courses_v5, course_name) {
-        (true, Some(name)) if !name.is_empty() => db
-            .query_row("SELECT id FROM courses_v5 WHERE name = ?1", [name], |row| {
-                row.get(0)
-            })
+    let course_id: Option<String> = match (course_table, course_name) {
+        (Some(table), Some(name)) if !name.is_empty() => db
+            .query_row(
+                &format!("SELECT id FROM {table} WHERE name = ?1"),
+                [name],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(err)?,
         _ => None,
@@ -1513,6 +1567,15 @@ pub fn last_completed_phase(db: &Connection) -> Result<Option<String>> {
 /// 先跑的那个会把它迁移完，后跑的就会看到"已经迁过了"而断言失败。
 /// 每个测试用自己的一份，`cargo test -- --ignored` 才能一次跑完。
 pub(crate) fn isolated_fixture() -> PathBuf {
+    // 审计脚本需要对 fixture 本身跑一次迁移再逐项核对，这时不能复制。
+    // 设 CLASSROOM_MIGRATE_IN_PLACE=1 即可原地迁移。
+    if std::env::var_os("CLASSROOM_MIGRATE_IN_PLACE").is_some() {
+        return PathBuf::from(
+            std::env::var("CLASSROOM_MIGRATE_FIXTURE")
+                .expect("CLASSROOM_MIGRATE_FIXTURE 应指向一个准备好的库副本"),
+        );
+    }
+
     fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
