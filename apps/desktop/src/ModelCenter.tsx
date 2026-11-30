@@ -27,7 +27,12 @@ const size = (bytes: number) =>
     ? (bytes / 1024 ** 3).toFixed(2) + " GiB"
     : (bytes / 1024 ** 2).toFixed(1) + " MiB";
 
-export function ModelCenter() {
+export function ModelCenter({
+  modelStore,
+}: {
+  /** 来自 catalog：模型库位置，以及「模型还在课堂库内」时的迁移建议。 */
+  modelStore?: { root?: string; message?: string | null };
+} = {}) {
   const [open, setOpen] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [resources, setResources] = useState<Resources | null>(null);
@@ -93,6 +98,17 @@ export function ModelCenter() {
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>模型和资源中心</summary>
+      {modelStore?.message && (
+        <section>
+          <h4>模型库位置</h4>
+          <p role="status">{modelStore.message}</p>
+          {modelStore.root && (
+            <p>
+              <small>当前使用：<code>{modelStore.root}</code></small>
+            </p>
+          )}
+        </section>
+      )}
       <section>
         <h4>从清单安装模型</h4>
         <button ref={picker} type="button" aria-disabled={busy} onClick={() =>

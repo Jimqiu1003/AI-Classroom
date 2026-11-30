@@ -68,7 +68,7 @@ export function SettingsView({
         busy={busy}
         settings={settings}
       />
-      <EnvironmentSettings prefs={prefs} settings={settings} />
+      <EnvironmentSettings data={data} prefs={prefs} settings={settings} />
       <CloudSettings
         prefs={prefs}
         busy={busy}

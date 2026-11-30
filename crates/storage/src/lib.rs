@@ -33,6 +33,7 @@ pub use migrate::{
 };
 pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
 pub use schema::{configure, migrate_library_schema};
+// 读取路径开关：Phase 11 要求可随时切回 JSON。
 pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
 
 pub use workflow::{
@@ -57,7 +58,59 @@ fn err(e: impl std::fmt::Display) -> String {
 ///
 /// 判断依据是 `legacy_json` 而不是 `library_id`：前者由迁移在 Phase 4 填，
 /// 与「这课的派生表已经建好」是同一件事。
+/// 读取路径。由 `app_settings.migration.read_from` 控制，可随时切回。
+///
+/// 迁移文档 Phase 11 明确要求这是**特性开关**而不是硬编码：切换读取路径是整个
+/// 迁移最大的风险点，出问题时必须能一条设置改回去，而不是发一个新版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// 读 `lessons.data`（v4 行为）。
+    Json,
+    /// 从关系表拼装（Schema 6 之后的默认）。
+    Relational,
+}
+
+/// 当前读取模式。未设置时用 `Relational`——新库本来就只有关系形态。
+pub fn read_mode(db: &Connection) -> ReadMode {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = 'migration.read_from'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match value.as_deref() {
+        Some("json") => ReadMode::Json,
+        _ => ReadMode::Relational,
+    }
+}
+
+/// 切换读取路径。写进 `app_settings`，下次 `load` 立即生效。
+pub fn set_read_mode(db: &Connection, mode: ReadMode) -> Result<()> {
+    let value = match mode {
+        ReadMode::Json => "json",
+        ReadMode::Relational => "relational",
+    };
+    db.execute(
+        "INSERT INTO app_settings(key, value) VALUES('migration.read_from', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [value],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 pub fn load(db: &Connection, id: &str) -> Result<Value> {
+    // 特性开关优先：显式要求读 JSON 时，无论表里有什么都读 data。
+    if read_mode(db) == ReadMode::Json {
+        let raw: String = db
+            .query_row("SELECT data FROM lessons WHERE id=?1", [id], |r| r.get(0))
+            .map_err(err)?;
+        return serde_json::from_str(&raw).map_err(err);
+    }
+
     // 三种情况都走 `data`：
     // 1. 库还没升到 Schema 6（连 `legacy_json` 列都没有）；
     // 2. 这课还没被数据迁移过（`legacy_json` 为 NULL）；
@@ -233,6 +286,62 @@ mod round_trip {
 
         let loaded = load(&db, "L1").expect("读");
         assert_eq!(loaded["title"], "新导入", "未迁移的课必须能从 data 读出来");
+
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod read_mode {
+    use super::*;
+    use crate::{migrate, schema};
+    use serde_json::json;
+    use std::fs;
+
+    /// 特性开关必须真的能切回 JSON 读取——这是 Phase 11 的验收条件。
+    #[test]
+    fn switching_to_json_reads_data_even_when_the_tables_are_complete() {
+        let root = std::env::temp_dir().join(format!("readmode-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mut db = Connection::open(root.join("c.db")).unwrap();
+        schema::configure(&db).unwrap();
+        schema::migrate_library_schema(&mut db, None).unwrap();
+        db.execute("INSERT INTO courses(name) VALUES('C')", []).unwrap();
+        db.execute(
+            "INSERT INTO lessons(id, data) VALUES('L1', ?1)",
+            [json!({"id":"L1","course":"C","title":"表里的标题",
+                    "assets":[],"approved_assets":[],"results":{},
+                    "summary":[],"runs":{}})
+            .to_string()],
+        )
+        .unwrap();
+        migrate::migrate_library(&mut db, &root, "库", false).unwrap();
+
+        // 默认走关系表。
+        assert_eq!(read_mode(&db), ReadMode::Relational);
+        assert_eq!(load(&db, "L1").unwrap()["title"], "表里的标题");
+
+        // 把 data 改成一个只存在于 JSON 的标记——如果还读表，就看不到它。
+        db.execute(
+            "UPDATE lessons SET data = ?2 WHERE id = 'L1'",
+            rusqlite::params![
+                "",
+                json!({"id":"L1","course":"C","title":"只在 data 里"}).to_string()
+            ],
+        )
+        .unwrap();
+
+        set_read_mode(&db, ReadMode::Json).unwrap();
+        assert_eq!(read_mode(&db), ReadMode::Json);
+        assert_eq!(
+            load(&db, "L1").unwrap()["title"],
+            "只在 data 里",
+            "开关设为 json 后必须读 data"
+        );
+
+        // 切回来。
+        set_read_mode(&db, ReadMode::Relational).unwrap();
+        assert_eq!(load(&db, "L1").unwrap()["title"], "表里的标题");
 
         fs::remove_dir_all(&root).ok();
     }

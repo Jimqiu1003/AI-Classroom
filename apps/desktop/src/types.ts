@@ -68,6 +68,8 @@ export type CloudAttempt = {
 };
 export type Catalog = {
   storage?: { pending?: string; message?: string; overridden?: boolean };
+  /** 模型库位置。`message` 非空表示模型还在课堂库内，建议迁移到共享位置。 */
+  model_store?: { root?: string; message?: string | null };
   courses: string[];
   root: string;
   lessons: Lesson[];
