@@ -90,7 +90,10 @@ const RELATIONAL_KEYS: &[&str] = &[
 ///
 /// 返回的 `Value` 应当与 `lessons.legacy_json` 深度相等。
 pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
-    let raw: String = db
+    // `legacy_json` 可能为 NULL：新导入的课只有 `data`，迁移过的课才有这份快照。
+    // 为 NULL 时从空对象开始拼——这正是 Contract 阶段要做的事（删掉 legacy 之后，
+    // 全库都是这条路），现在先让它成立并接受测试。
+    let raw: Option<String> = db
         .query_row(
             "SELECT legacy_json FROM lessons WHERE id = ?1",
             [id],
@@ -98,9 +101,13 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
         )
         .optional()
         .map_err(err)?
-        .ok_or_else(|| format!("课堂 {id} 没有 legacy_json，无法验证"))?;
+        .flatten();
 
-    let mut lesson: Value = serde_json::from_str(&raw).map_err(err)?;
+    let has_legacy = raw.is_some();
+    let mut lesson: Value = match &raw {
+        Some(raw) => serde_json::from_str(raw).map_err(err)?,
+        None => Value::Object(Map::new()),
+    };
     let original_keys: BTreeSet<String> = lesson
         .as_object()
         .map(|m| m.keys().cloned().collect())
@@ -152,13 +159,15 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
         history,
     ) = row;
 
-    // 只在原 JSON 已经有这个键时才写。
-    // 否则拼装会凭空多出字段——比对会报「关系表多出」，那确实是错。
-    // 早期版本的课堂 JSON 没有 `archived_at`，不该因为表里有这一列就补一个 null。
-    let mut set = |key: &str, value: Value, lesson: &mut Value| {
-        if lesson.get(key).is_some() {
-            lesson[key] = value;
+    // 两种模式：
+    // - 有 legacy：只在原 JSON 已经有这个键时才写。否则拼装会凭空多出字段，
+    //   比对会报「关系表多出」——那确实是错（早期课堂 JSON 没有 `archived_at`）。
+    // - 无 legacy：全部写。这就是从零构建，Contract 之后的全库状态。
+    let set = |key: &str, value: Value, lesson: &mut Value| {
+        if has_legacy && lesson.get(key).is_none() {
+            return;
         }
+        lesson[key] = value;
     };
 
     if let Some(title) = title {
@@ -205,7 +214,7 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
 
     // Schema 6 的列。它们整体存 JSON，因为结构由前端决定。
     let parse_or_keep = |raw: Option<String>, lesson: &mut Value, key: &str| {
-        if lesson.get(key).is_none() {
+        if has_legacy && lesson.get(key).is_none() {
             return;
         }
         if let Some(raw) = raw {

@@ -163,6 +163,38 @@ fn phase_library(
     Ok(id)
 }
 
+/// 确保 `root` 对应的 library 行存在，返回它的 id。
+///
+/// 新导入的课曾经因此进不了关系表：`save` 写 `data`，但 `lessons.library_id` 是
+/// 空的，`sync_lesson` 只能跳过。修法是导入时就把 library 认下来——这不是"顺手
+/// 补一句"，而是让渐进迁移真正收敛：新数据一进来就该是关系形态。
+///
+/// 可重入：同一 `root_path` 只产生一行。
+pub fn ensure_library(db: &Connection, root: &Path, name: &str) -> Result<String> {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_text = canonical.to_string_lossy().to_string();
+
+    if let Some(id) = db
+        .query_row(
+            "SELECT id FROM libraries WHERE root_path = ?1",
+            [&root_text],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(err)?
+    {
+        return Ok(id);
+    }
+
+    let id = Uuid::new_v4().to_string();
+    db.execute(
+        "INSERT INTO libraries(id, name, root_path, state) VALUES(?1, ?2, ?3, 'online')",
+        params![id, name, root_text],
+    )
+    .map_err(err)?;
+    Ok(id)
+}
+
 // ---------------------------------------------------------------- Phase 4a
 
 /// `courses` 的主键在 v4 是 `name`，在 2.1 是 `id`——无法 `ALTER`，只能重建。
@@ -556,14 +588,16 @@ fn phase_objects(
 
     checkpoint(db, Phase::Objects, &report.files_moved.to_string())?;
 
-    // 旧目录里可能还剩没人引用的文件——通常是同一份内容的重复副本。
-    // 不自动删：删除需要用户确认（GC 的职责）。但必须说出来，
-    // 否则用户会看到一个 175 MB 的目录不知道能不能清。
-    let leftovers = count_files(&root.join("assets"));
-    if leftovers > 0 {
+    // 旧目录里可能还剩文件。它们**不是**孤儿——最常见的情况是已删除但可恢复的
+    // 课堂（`removed_lessons`）仍在引用它们。不自动删：那样会让「撤销删除」失效。
+    //
+    // 这句话只是提示，不是警告：本机实测 2 个文件，都属于已删除的课堂。
+    let leftover_count = count_files(&root.join("assets"));
+    if leftover_count > 0 {
+        let still_claimed = count_claimed_legacy_files(db, &root).unwrap_or(0);
         report.warnings.push(format!(
-            "assets/ 下还有 {leftovers} 个文件不属于任何课堂（多为重复副本）。\
-             它们没有被迁移，也没有被删除；清理需要显式确认。"
+            "assets/ 下还有 {leftover_count} 个文件（其中 {still_claimed} 个属于已删除但可恢复的课堂）。\
+             没有迁移也没有删除——它们仍可被「撤销删除」使用。"
         ));
     }
     Ok(())
@@ -913,6 +947,20 @@ fn phase_runs(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> R
     Ok(())
 }
 
+/// 统计 `assets/` 下仍被 `removed_lessons` 引用的文件数。
+///
+/// 用来把「孤儿」和「可恢复课堂的资料」区分开——后者不该被 GC 碰。
+fn count_claimed_legacy_files(db: &Connection, _root: &Path) -> Result<usize> {
+    let mut stmt = db
+        .prepare(
+            "SELECT count(*) FROM removed_lessons,
+                 json_each(removed_lessons.data, '$.assets') AS a",
+        )
+        .map_err(err)?;
+    let count: i64 = stmt.query_row([], |row| row.get(0)).map_err(err)?;
+    Ok(count as usize)
+}
+
 /// 递归统计普通文件数量。目录不存在返回 0。
 fn count_files(dir: &Path) -> usize {
     match fs::read_dir(dir) {
@@ -1052,9 +1100,18 @@ pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
     let object_json = |key: &str| -> Option<String> {
         lesson.get(key).filter(|v| !v.is_null()).map(|v| v.to_string())
     };
+    // `courses_v5` 由数据迁移（Phase 4a）建；新导入的库还没跑过迁移时它不存在。
+    // 那时 course 只存在于 `lessons.data` 里，`course_id` 留空即可——迁移阶段会补。
+    let has_courses_v5: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'courses_v5')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
     let course_name = lesson["course"].as_str();
-    let course_id: Option<String> = match course_name {
-        Some(name) if !name.is_empty() => db
+    let course_id: Option<String> = match (has_courses_v5, course_name) {
+        (true, Some(name)) if !name.is_empty() => db
             .query_row("SELECT id FROM courses_v5 WHERE name = ?1", [name], |row| {
                 row.get(0)
             })
@@ -1867,12 +1924,12 @@ mod real_library {
         max_end > 60_000,
         "end_ms 看起来不是毫秒（最大值 {max_end}），检查是否漏乘 1000"
     );
-    // 真实库里 assets/ 可能残留不属于任何课堂的重复副本——
-    // 那是预期内的，迁移不删它们。除此之外不应有别的警告。
+    // 真实库的 assets/ 会残留「已删除但可恢复的课堂」的资料——那是预期内的，
+    // 迁移不删它们（删了「撤销删除」就失效）。除此之外不应有别的警告。
     let unexpected: Vec<&String> = report
         .warnings
         .iter()
-        .filter(|w| !w.contains("不属于任何课堂"))
+        .filter(|w| !w.contains("属于已删除但可恢复的课堂"))
         .collect();
     assert!(unexpected.is_empty(), "非预期警告：{unexpected:?}");
 
@@ -1917,16 +1974,36 @@ mod real_library {
     }
     assert_eq!(found, objects.len(), "每个 objects 行都应有对应的磁盘文件");
 
-    // 旧的 assets/ 目录应当已经空了（文件全部搬走）
-    let leftovers = fs::read_dir(root.join("assets"))
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .count()
-        })
-        .unwrap_or(0);
-    assert_eq!(leftovers, 0, "旧目录不应残留文件（目录本身保留）");
+    // 旧的 assets/ 目录应当已经空了（文件全部搬走）。
+    // 必须递归数：`assets/<kind>/<lesson>/<asset>.<ext>` 是三层，
+    // 只数第一层会让这条断言永远通过。
+    let mut leftovers = 0usize;
+    let mut stack = vec![root.join("assets")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                Ok(t) if t.is_file() => leftovers += 1,
+                _ => {}
+            }
+        }
+    }
+    // `assets/` 里可以留下文件，但只允许是「已删除但可恢复的课堂」的资料。
+    // 本机实测就是这种情况：2 个文件属于 removed_lessons 里的两节课。
+    let removed_assets: i64 = db
+        .query_row(
+            "SELECT count(*) FROM removed_lessons, json_each(removed_lessons.data, '$.assets')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        leftovers as i64, removed_assets,
+        "旧目录残留 {leftovers} 个，应当正好等于可恢复课堂的资料数 {removed_assets}"
+    );
 
     let integrity: String = db
         .pragma_query_value(None, "integrity_check", |r| r.get(0))

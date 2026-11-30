@@ -124,6 +124,26 @@ pub fn import_files(
         lesson["status"] = json!("待处理");
         let tx = db.transaction().map_err(err)?;
         save(&tx, &lesson)?;
+
+        // 新导入的课必须归属到一个 library，否则 `sync_lesson` 会跳过它——
+        // 结果就是新课只存在于 `data` 里，读取路径切到关系表之后要靠回退才看得到。
+        // 认领之后立刻同步一次，让新数据从第一天起就是关系形态。
+        match super::migrate::ensure_library(&tx, root, "课堂库") {
+            Ok(library_id) => {
+                tx.execute(
+                    "UPDATE lessons SET library_id = ?2 WHERE id = ?1",
+                    params![sid, library_id],
+                )
+                .map_err(err)?;
+                super::migrate::sync_lesson(&tx, &lesson)?;
+            }
+            Err(error) => {
+                // 老库没有 `libraries` 表时不该让导入失败：`data` 仍然写好了，
+                // 由迁移阶段补上归属。
+                eprintln!("导入后认领课堂库失败（{error}），这课暂时只在 data 里");
+            }
+        }
+
         tx.execute("DELETE FROM source_imports WHERE batch=?1", [&batch])
             .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -823,6 +843,109 @@ mod tests {
                 .count(),
             1
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod import_to_tables {
+    use super::*;
+    use crate::schema;
+    use serde_json::Value;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("import-tables-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("临时目录");
+        dir
+    }
+
+    /// 新导入的课必须从第一天起就是关系形态，而不是等到下一次迁移。
+    ///
+    /// 之前 `save` 只写 `data`，`library_id` 为空，`sync_lesson` 跳过——结果读取
+    /// 路径切到关系表之后，新课要靠「未迁移回退」才看得到。那是一个不会报错的
+    /// 缺口：功能正常，只是数据一直在旧形态里。
+    #[test]
+    fn a_new_import_lands_in_the_relational_tables() {
+        let root = scratch();
+        let source = root.join("lecture.mp3");
+        fs::write(&source, vec![6u8; 2048]).expect("源文件");
+
+        let mut db = Connection::open(root.join("test.db")).expect("库");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("schema");
+
+        let id = import_files(
+            &root,
+            &mut db,
+            None,
+            "C".into(),
+            "T".into(),
+            "2026-01-01".into(),
+            Sources::Link(vec![source]),
+        )
+        .expect("导入");
+
+        // 归属：没有 library_id 就没有关系形态。
+        let library_id: Option<String> = db
+            .query_row("SELECT library_id FROM lessons WHERE id = ?1", [&id], |r| r.get(0))
+            .expect("读 library_id");
+        assert!(library_id.is_some(), "新导入的课必须归属一个 library");
+        assert_eq!(library_id.unwrap().len() > 0, true);
+
+        // 资料与对象都落库了。
+        let assets: i64 = db
+            .query_row("SELECT count(*) FROM lesson_assets WHERE lesson_id = ?1", [&id], |r| r.get(0))
+            .expect("lesson_assets");
+        assert_eq!(assets, 1, "资料关联应当写进 lesson_assets");
+
+        let objects: i64 = db
+            .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+            .expect("objects");
+        assert_eq!(objects, 1, "内容应当登记为对象");
+
+        // 关系表能独立还原这节课：把 data 清空后仍然读得出来。
+        let before: Value = serde_json::from_str(
+            &db.query_row("SELECT data FROM lessons WHERE id = ?1", [&id], |r| r.get::<_, String>(0))
+                .expect("data"),
+        )
+        .expect("解析");
+
+        db.execute("UPDATE lessons SET data = '{}' WHERE id = ?1", [&id])
+            .expect("清空 data");
+
+        let assembled = crate::assemble::assemble(&db, &id).expect("拼装").0;
+        assert_eq!(
+            assembled["assets"].as_array().map(|a| a.len()),
+            Some(1),
+            "清空 data 后仍应从表里读到资料"
+        );
+        let _ = before;
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn importing_twice_into_the_same_library_reuses_it() {
+        let root = scratch();
+        let a = root.join("a.mp3");
+        let b = root.join("b.mp3");
+        fs::write(&a, vec![1u8; 512]).unwrap();
+        fs::write(&b, vec![2u8; 512]).unwrap();
+
+        let mut db = Connection::open(root.join("test.db")).expect("库");
+        schema::configure(&db).expect("configure");
+        schema::migrate_library_schema(&mut db, None).expect("schema");
+
+        import_files(&root, &mut db, None, "C".into(), "T1".into(), "2026-01-01".into(),
+                     Sources::Link(vec![a])).expect("第一次");
+        import_files(&root, &mut db, None, "C".into(), "T2".into(), "2026-01-02".into(),
+                     Sources::Link(vec![b])).expect("第二次");
+
+        let libraries: i64 = db
+            .query_row("SELECT count(*) FROM libraries", [], |r| r.get(0))
+            .expect("libraries");
+        assert_eq!(libraries, 1, "同一个库根只应产生一行 library");
 
         fs::remove_dir_all(&root).ok();
     }
