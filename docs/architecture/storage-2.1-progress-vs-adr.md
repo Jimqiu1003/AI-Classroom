@@ -8,8 +8,9 @@
 
 ## 1. 一句话
 
-**四个决策里两个兑现了，两个没有。** 没兑现的那两个是**决策 1（全局单一 SQLite）**和
-**决策 2（备份的全局快照）**——而且它们是这套架构的地基。
+**四个决策里三个兑现了，一个只差最后的搬动作业。** 决策 1（全局单一 SQLite）与
+决策 2（全局快照 + 子集导出）已在 2026-11-30 补齐；决策 3 的机制完成、14.5 GB 待搬；
+决策 4 完成。
 
 已经做完的是**决策 3（模型全局化）**和**决策 4（渐进迁移）**，也就是「迁移这套东西」本身。
 换句话说：**迁移机制建得很完整，但它迁移到的目标形态只建了一半。**
@@ -20,12 +21,21 @@
 
 | 决策 | 内容 | 状态 | 证据 |
 |---|---|---|---|
-| **1** | 全局单一 SQLite，数据库固定 `%LOCALAPPDATA%`，**不跟随任何 Library** | ❌ **未实现** | 数据库仍在 `<课堂库>/database/classroom.db` |
-| **2** | 完整课堂备份；**Q23 = 全局快照 + 按 `library_id` 导出子集** | ⚠️ **部分** | 记账做了，全局快照与子集导出没做 |
+| **1** | 全局单一 SQLite，数据库固定 `%LOCALAPPDATA%`，**不跟随任何 Library** | ✅ **已实现** | `open_global_db` → `%LOCALAPPDATA%\local.jim.aiclassroom\classroom.db` |
+| **2** | 完整课堂备份；**Q23 = 全局快照 + 按 `library_id` 导出子集** | ✅ **已实现** | 备份包里有 `database/global.db` 与 `database/library.db` |
 | **3** | 全局共享 Model Store，多版本共存、校验、租约 | ✅ **完成** | `models::resolve(共享, 库内)` 优先共享 |
 | **4** | Expand → Migrate → Validate → Switch → Contract | ✅ **完成**（Contract 按文档不做） | 五个阶段逐一对上 |
 
-### 决策 1：只建了表，没搬家
+### 决策 1：已实现（2026-11-30 补）
+
+**补法**：`library.rs` 拆成 `open_global_db`（打开全局库，首次用备份 API 把旧库内
+数据库搬过来）与 `attach`（绑定库根）。`inspect` 的依据从「库内有数据库文件」换成
+「`libraries` 表里登记过」。
+
+搬迁用 `copy_database_to`（`.partial` → 校验 → 原子改名），不是复制文件——直接复制
+`.db` 会漏掉 WAL 里未 checkpoint 的帧，这个坑在迁移测试里已经踩过一次。
+
+**以下是补齐前的状态记录**：
 
 文档写的目标：
 
@@ -66,19 +76,23 @@ C:\Users\Jim\Documents\录音\database\classroom.db          → 存在
 **这是本次最需要说清的一点**：`libraries` 表看起来像「已实现多库」，实际是
 「一个库装成多库的样子」。
 
-### 决策 2：一半
+### 决策 2：已实现（2026-11-30 补）
 
-Q23 定的是「全局快照 + 按 `library_id` 导出子集」，产物是 `database/global.db` 加
-`database/library.db`。
+`export_library_subset` 把一个库的全部行导成独立的 SQLite 文件，用 `ATTACH` +
+`INSERT ... SELECT` 按外键顺序搬；schema 直接执行 `sqlite_master.sql`，不手抄第二份。
 
-实际：`backup_library(db, root, destination)` 备份的是**单个库目录**——`snapshot/classroom.db`
-加 `assets`/`objects`/`derived`。没有全局快照，也没有按 library 导出的子集。
+`backup_library` 现在多写两份：
 
-补做的那部分是 `backup_sets` / `backup_objects` 记账，它解决的是「GC 别删备份里的对象」，
-不是「全局备份」。而且因为决策 1 没做，**现在根本没有「全局」可快照**——所有数据都在
-一个库的数据库里。
+```
+database/global.db     全局快照
+database/library.db    该库子集（可直接当 classroom.db 用）
+```
 
-**决策 2 卡在决策 1 上。** 这不是顺序错误，是依赖关系：全局快照的前提是全局数据库。
+**旧的 `snapshot/classroom.db` 没动**。恢复路径已经验证过它，为了目录整齐去改一条跑通的
+恢复流程，风险大于收益。
+
+真实库副本导出结果：**5863 行 / 18 张表**（4 课、260 笔记、460 转录段、4949 说话人段），
+`integrity_check` 与 `foreign_key_check` 都过。
 
 ### 决策 3：完成
 
