@@ -48,6 +48,7 @@ pub struct MigrationReport {
     pub speaker_segments: usize,
     pub summaries: usize,
     pub stage_runs: usize,
+    pub whole_results: usize,
     /// 无法自动处理的情况。非空意味着迁移**不完整**，调用方要展示给用户。
     pub warnings: Vec<String>,
 }
@@ -64,6 +65,7 @@ enum Phase {
     Transcript,
     Summary,
     Runs,
+    WholeResults,
 }
 
 impl Phase {
@@ -78,6 +80,7 @@ impl Phase {
             Phase::Transcript => "phase-7-transcript",
             Phase::Summary => "phase-7-summary",
             Phase::Runs => "phase-8-runs",
+            Phase::WholeResults => "phase-9-whole-results",
         }
     }
 }
@@ -109,6 +112,7 @@ pub fn migrate_library(
         phase_transcript(db, dry_run, &mut report)?;
         phase_summary(db, dry_run, &mut report)?;
         phase_runs(db, dry_run, &mut report)?;
+        phase_whole_results(db, dry_run, &mut report)?;
         Ok(())
     })();
 
@@ -294,6 +298,15 @@ fn phase_lessons(
                 .push(format!("课堂 {id} 的课程「{course_name}」在 courses 里找不到"));
         }
 
+        // Schema 6 的列：`edits` / `history` 结构由前端决定，整体存 JSON，
+        // 等它们长出稳定形状再拆表。
+        let object_json = |key: &str| -> Option<String> {
+            parsed
+                .get(key)
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string())
+        };
+
         db.execute(
             "UPDATE lessons SET
                  library_id = ?2,
@@ -305,6 +318,12 @@ fn phase_lessons(
                  summary_version = ?8,
                  summary_dirty = ?9,
                  legacy_json = ?10,
+                 archived_at = ?11,
+                 llm_route_json = ?12,
+                 summary_created_at = ?13,
+                 summary_sources_json = ?14,
+                 edits_json = ?15,
+                 history_json = ?16,
                  created_at = COALESCE(created_at, datetime('now')),
                  updated_at = COALESCE(updated_at, datetime('now'))
              WHERE id = ?1",
@@ -319,6 +338,12 @@ fn phase_lessons(
                 parsed["summary_version"].as_u64().unwrap_or(0) as i64,
                 parsed["summary_dirty"].as_bool().unwrap_or(false) as i64,
                 data,
+                parsed["archived_at"].as_str(),
+                object_json("llm_route"),
+                parsed["summary_created_at"].as_str(),
+                object_json("summary_sources"),
+                object_json("edits"),
+                object_json("history"),
             ],
         )
         .map_err(err)?;
@@ -370,7 +395,13 @@ fn phase_assets(
             })
             .unwrap_or_default();
 
-        for asset in parsed["assets"].as_array().cloned().unwrap_or_default() {
+        for (ordinal, asset) in parsed["assets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
             let Some(id) = asset["id"].as_str() else { continue };
             let sha = asset["sha256"].as_str().unwrap_or("");
             let size = asset["size"].as_u64().unwrap_or(0);
@@ -420,10 +451,11 @@ fn phase_assets(
                 .map_err(err)?;
             }
 
+            // `ordinal` 让 `ORDER BY ordinal` 复原用户看到的顺序（Q28）。
             db.execute(
-                "INSERT OR IGNORE INTO lesson_assets(lesson_id, asset_id, approved)
-                 VALUES(?1, ?2, ?3)",
-                params![lesson_id, id, approved.contains(id) as i64],
+                "INSERT OR IGNORE INTO lesson_assets(lesson_id, asset_id, approved, ordinal)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![lesson_id, id, approved.contains(id) as i64, ordinal as i64],
             )
             .map_err(err)?;
         }
@@ -841,11 +873,18 @@ fn phase_runs(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> R
             if exists {
                 continue;
             }
+            // `llm` 在数据里既可能是对象也可能是字符串（不同 worker 版本写法不同），
+            // 所以整体存 JSON，而不是拆成 provider / model 两列后再猜。
+            let llm_json = run
+                .get("llm")
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string());
             db.execute(
                 "INSERT INTO stage_attempts
                      (id, lesson_id, asset_id, stage, state, provider, model_id,
-                      duration_ms, source_sha, started_at)
-                 VALUES(?1, ?2, ?3, ?4, 'succeeded', ?5, ?6, ?7, ?8, ?9)",
+                      duration_ms, source_sha, started_at,
+                      asr, worker_version, llm_json)
+                 VALUES(?1, ?2, ?3, ?4, 'succeeded', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     attempt_id,
                     lesson_id,
@@ -855,7 +894,10 @@ fn phase_runs(db: &Connection, dry_run: bool, report: &mut MigrationReport) -> R
                     run["llm"]["model"].as_str(),
                     run["duration_ms"].as_i64(),
                     run["source_sha256"].as_str(),
-                    run["started_at"].as_str()
+                    run["started_at"].as_str(),
+                    run["asr"].as_str(),
+                    run["worker_version"].as_str(),
+                    llm_json,
                 ],
             )
             .map_err(err)?;
@@ -885,6 +927,55 @@ fn count_files(dir: &Path) -> usize {
             .sum(),
         Err(_) => 0,
     }
+}
+
+/// `verify` 与 `vision` 没有独立的行结构，整块塞进 `stage_results.result_json`。
+///
+/// v5 就建好了这张表，但一直是空的——它等的就是这两类 stage。
+fn phase_whole_results(
+    db: &Connection,
+    dry_run: bool,
+    report: &mut MigrationReport,
+) -> Result<()> {
+    let column = if dry_run { "data" } else { "legacy_json" };
+    for (lesson_id, parsed) in results_by_lesson(db, column)? {
+        for (asset_id, stages) in group_by_asset(&parsed["results"]) {
+            for stage in super::schema_v6::WHOLE_RESULT_STAGES {
+                let Some(value) = stages.get(*stage) else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                report.whole_results += 1;
+                if dry_run {
+                    continue;
+                }
+
+                let exists: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM stage_results
+                         WHERE lesson_id=?1 AND asset_id=?2 AND stage=?3)",
+                        params![lesson_id, asset_id, stage],
+                        |row| row.get(0),
+                    )
+                    .map_err(err)?;
+                if exists {
+                    continue;
+                }
+                db.execute(
+                    "INSERT INTO stage_results(lesson_id, asset_id, stage, result_json)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![lesson_id, asset_id, stage, value.to_string()],
+                )
+                .map_err(err)?;
+            }
+        }
+    }
+    if !dry_run {
+        checkpoint(db, Phase::WholeResults, &report.whole_results.to_string())?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 工具

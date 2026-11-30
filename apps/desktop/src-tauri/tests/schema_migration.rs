@@ -37,7 +37,7 @@ fn migrates_once_and_retains_a_readable_pre_migration_snapshot() {
     save(&db, &fixture).unwrap();
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
-    assert_eq!(version(&db), 5);
+    assert_eq!(version(&db), 6);
     assert_eq!(load(&db, id).unwrap(), fixture);
     let course: String = db
         .query_row("SELECT name FROM courses", [], |row| row.get(0))
@@ -62,9 +62,9 @@ fn rejects_future_schema_without_changes() {
     let scratch = Scratch::new();
     let mut db = legacy();
     // One past the schema this build writes: a library from a newer release.
-    db.pragma_update(None, "user_version", 6).unwrap();
+    db.pragma_update(None, "user_version", 7).unwrap();
     assert!(migrate_library_schema(&mut db, Some(&scratch.0)).is_err());
-    assert_eq!(version(&db), 6);
+    assert_eq!(version(&db), 7);
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 }
 

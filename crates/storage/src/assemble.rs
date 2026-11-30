@@ -75,6 +75,15 @@ const RELATIONAL_KEYS: &[&str] = &[
     "assets",
     "approved_assets",
     "summary",
+    // Schema 6 补上的部分。
+    "archived_at",
+    "llm_route",
+    "summary_created_at",
+    "summary_sources",
+    "edits",
+    "history",
+    "results",
+    "runs",
 ];
 
 /// 拼装一节课，并报告每个键的来源。
@@ -103,7 +112,8 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
     let row = db
         .query_row(
             "SELECT title, lesson_date, status, active_step, summary_version,
-                    summary_dirty, course_id, created_at, updated_at
+                    summary_dirty, course_id, archived_at, llm_route_json,
+                    summary_created_at, summary_sources_json, edits_json, history_json
              FROM lessons WHERE id = ?1",
             [id],
             |row| {
@@ -117,16 +127,38 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             },
         )
         .map_err(err)?;
 
-    let (title, lesson_date, status, active_step, summary_version, summary_dirty, course_id, _, _) =
-        row;
+    let (
+        title,
+        lesson_date,
+        status,
+        active_step,
+        summary_version,
+        summary_dirty,
+        course_id,
+        archived_at,
+        llm_route,
+        summary_created_at,
+        summary_sources,
+        edits,
+        history,
+    ) = row;
 
+    // 只在原 JSON 已经有这个键时才写。
+    // 否则拼装会凭空多出字段——比对会报「关系表多出」，那确实是错。
+    // 早期版本的课堂 JSON 没有 `archived_at`，不该因为表里有这一列就补一个 null。
     let mut set = |key: &str, value: Value, lesson: &mut Value| {
-        lesson[key] = value;
+        if lesson.get(key).is_some() {
+            lesson[key] = value;
+        }
     };
 
     if let Some(title) = title {
@@ -171,6 +203,30 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
     // `id` 直接来自入参，本来就一致。
     set("id", json!(id), &mut lesson);
 
+    // Schema 6 的列。它们整体存 JSON，因为结构由前端决定。
+    let parse_or_keep = |raw: Option<String>, lesson: &mut Value, key: &str| {
+        if lesson.get(key).is_none() {
+            return;
+        }
+        if let Some(raw) = raw {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                lesson[key] = parsed;
+            }
+        }
+    };
+    set(
+        "archived_at",
+        archived_at.map(|s| json!(s)).unwrap_or(Value::Null),
+        &mut lesson,
+    );
+    parse_or_keep(llm_route, &mut lesson, "llm_route");
+    if let Some(created) = summary_created_at {
+        set("summary_created_at", json!(created), &mut lesson);
+    }
+    parse_or_keep(summary_sources, &mut lesson, "summary_sources");
+    parse_or_keep(edits, &mut lesson, "edits");
+    parse_or_keep(history, &mut lesson, "history");
+
     // ---- assets ----
     let mut assets: Vec<Value> = Vec::new();
     let mut approved: Vec<Value> = Vec::new();
@@ -181,7 +237,8 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
                         la.approved
                  FROM lesson_assets la
                  JOIN assets a ON a.id = la.asset_id
-                 WHERE la.lesson_id = ?1",
+                 WHERE la.lesson_id = ?1
+                 ORDER BY la.ordinal",
             )
             .map_err(err)?;
         let rows = stmt
@@ -221,22 +278,8 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
             }
         }
     }
-    // 关系表按 join 返回，顺序不保证；legacy 里是导入顺序，用户看得见。
-    // 用 legacy 的 id 顺序作为排序依据——Phase 10 是验证，不该顺便改变顺序。
-    // 真正的修法是给 `lesson_assets` 加 `ordinal`（见 Q28）。
-    let order: Vec<String> = lesson
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|a| a["id"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    assets.sort_by_key(|a| {
-        let id = a["id"].as_str().unwrap_or("");
-        order.iter().position(|x| x == id).unwrap_or(usize::MAX)
-    });
+    // `lesson_assets.ordinal` 记录导入顺序（Q28）。Schema 6 起不再需要
+    // 从 legacy 反推顺序。
     set("assets", json!(assets), &mut lesson);
     let approved_order: Vec<String> = lesson
         .get("approved_assets")
@@ -268,7 +311,90 @@ pub fn assemble(db: &Connection, id: &str) -> Result<(Value, Coverage)> {
     for (asset_id, revision) in note_blocks(db, id)? {
         results.insert(format!("{asset_id}/notes"), revision);
     }
+    // verify / vision 整块存在 stage_results 里（Schema 6 起）。
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT asset_id, stage, result_json FROM stage_results
+                 WHERE lesson_id = ?1",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        for (asset_id, stage, raw) in rows {
+            let Some(asset_id) = asset_id else { continue };
+            if let Some(raw) = raw {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    results.insert(format!("{asset_id}/{stage}"), parsed);
+                }
+            }
+        }
+    }
     set("results", Value::Object(results), &mut lesson);
+
+    // runs：`stage_attempts` 一行对应一个 `<asset>/<stage>`。
+    {
+        let mut runs: Map<String, Value> = Map::new();
+        let mut stmt = db
+            .prepare(
+                "SELECT asset_id, stage, asr, duration_ms, source_sha, worker_version, llm_json
+                 FROM stage_attempts
+                 WHERE lesson_id = ?1 AND state = 'succeeded' AND id LIKE 'migrated-%'",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        for (asset_id, stage, asr, duration_ms, source_sha, worker_version, llm) in rows {
+            let key = match asset_id {
+                Some(asset) => format!("{asset}/{stage}"),
+                None => stage,
+            };
+            let mut run = Map::new();
+            if let Some(asr) = asr {
+                run.insert("asr".into(), json!(asr));
+            }
+            if let Some(ms) = duration_ms {
+                run.insert("duration_ms".into(), json!(ms));
+            }
+            if let Some(llm) = llm {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&llm) {
+                    run.insert("llm".into(), parsed);
+                }
+            }
+            if let Some(sha) = source_sha {
+                run.insert("source_sha256".into(), json!(sha));
+            }
+            if let Some(version) = worker_version {
+                run.insert("worker_version".into(), json!(version));
+            }
+            runs.insert(key, Value::Object(run));
+        }
+        if !runs.is_empty() {
+            set("runs", Value::Object(runs), &mut lesson);
+        }
+    }
 
     // ---- summary ----
     let mut summaries: Vec<Value> = Vec::new();
@@ -705,9 +831,9 @@ mod tests {
         assert!(cover.relational.contains(&"title".to_string()));
         assert!(cover.relational.contains(&"assets".to_string()));
         assert!(cover.relational.contains(&"summary".to_string()));
-        // 未迁字段仍在 legacy
-        assert!(cover.legacy_only.contains(&"runs".to_string()));
-        assert!(cover.legacy_only.contains(&"edits".to_string()));
+        // Schema 6 之后这些也进了关系表
+        assert!(cover.relational.contains(&"runs".to_string()));
+        assert!(cover.relational.contains(&"edits".to_string()));
 
         fs::remove_dir_all(&root).ok();
     }
@@ -740,13 +866,17 @@ mod tests {
                 "{migrated} 应当在关系表里"
             );
         }
-        for not_yet in ["runs", "edits", "history", "llm_route", "summary_created_at"] {
+        for now_migrated in ["runs", "edits", "history", "llm_route", "summary_created_at"] {
             assert!(
-                cover.legacy_only.iter().any(|k| k == not_yet),
-                "{not_yet} 目前还没有容器，应当列在 legacy_only"
+                cover.relational.iter().any(|k| k == now_migrated),
+                "{now_migrated} 在 Schema 6 之后应当能在关系表里重建"
             );
         }
-        assert!(cover.ratio() > 0.0 && cover.ratio() < 1.0, "覆盖率应在 (0,1) 之间");
+        assert!(
+            cover.ratio() > 0.9,
+            "Schema 6 之后覆盖率应当接近 1，实际 {:.0}%",
+            cover.ratio() * 100.0
+        );
 
         fs::remove_dir_all(&root).ok();
     }

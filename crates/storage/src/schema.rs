@@ -6,7 +6,10 @@ use uuid::Uuid;
 /// 库结构版本。每次改表必须 +1，且每步迁移独立分支。
 ///
 /// 5：存储架构 2.1 的 28 张表（只建表，不迁数据）。见 `schema_v5.rs`。
-const SCHEMA_VERSION: u32 = 5;
+/// 6：补上 Phase 10 比对暴露的缺口——`edits` / `history` / `llm_route` /
+///    `summary_*` / `archived_at` 的列，`lesson_assets.ordinal`，以及
+///    `stage_attempts` 缺的三个字段。见 `schema_v6.rs`。
+const SCHEMA_VERSION: u32 = 6;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);
@@ -82,6 +85,28 @@ pub fn configure(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 逐个补齐缺失的列。已存在的跳过，所以整个迁移可以重跑。
+fn add_missing_columns(tx: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let mut stmt = tx
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(err)?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    drop(stmt);
+
+    for (name, kind) in columns {
+        if existing.iter().any(|column| column == name) {
+            continue;
+        }
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))
+            .map_err(err)?;
+    }
+    Ok(())
+}
+
 /// Apply the supported schema transactionally. Existing version-zero libraries
 /// get an independent database snapshot before any migration writes.
 pub fn migrate_library_schema(
@@ -94,6 +119,7 @@ pub fn migrate_library_schema(
     match version {
         SCHEMA_VERSION => return Ok(()),
         0..=4 => {}
+        5 => {}
         newer => return Err(format!("此课堂库的版本为 {newer}，请用支持它的应用打开")),
     }
 
@@ -136,6 +162,21 @@ pub fn migrate_library_schema(
         // 2.0 的读取路径在本版仍然有效。
         tx.execute_batch(super::schema_v5::SCHEMA_V5).map_err(err)?;
     }
+    if version < 6 {
+        // `ALTER TABLE ADD COLUMN` 没有 IF NOT EXISTS，只能先查再改。
+        // 这一步只加空列，不填数据——填数据是迁移 PR 的事。
+        add_missing_columns(&tx, "lessons", super::schema_v6::LESSON_COLUMNS_V6)?;
+        add_missing_columns(
+            &tx,
+            super::schema_v6::ORDINAL_TABLE,
+            super::schema_v6::LESSON_ASSET_COLUMNS_V6,
+        )?;
+        add_missing_columns(
+            &tx,
+            "stage_attempts",
+            super::schema_v6::STAGE_ATTEMPT_COLUMNS_V6,
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(err)?;
     tx.commit().map_err(err)
@@ -175,7 +216,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     #[test]
@@ -300,7 +341,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         // 旧数据一行不少，一个字不改。
         let data: String = db
@@ -332,7 +373,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     #[test]
