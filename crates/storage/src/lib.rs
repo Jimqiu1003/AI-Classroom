@@ -13,6 +13,7 @@ mod schema_v5;
 mod schema_v6;
 mod schema_v7;
 mod source;
+mod subset;
 mod workflow;
 
 pub use artifact::{mark_notes_dirty, publish_artifact, publish_notes, read_artifact};
@@ -36,6 +37,7 @@ pub use queue::{next_queued_for_lane, next_queued_job, rank_job};
 pub use schema::{configure, migrate_library_schema};
 // 读取路径开关：Phase 11 要求可随时切回 JSON。
 pub use source::{import_files, recover_source_imports, remove_lesson, restore_removed_lesson, verify_external_source, Sources};
+pub use subset::{export_library_subset, subset_is_sound, subset_lesson_count, SubsetReport};
 
 pub use workflow::{
     fingerprint_reuses, read_fingerprint, write_fingerprint, FingerprintInputs, FingerprintModel,

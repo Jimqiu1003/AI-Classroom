@@ -72,6 +72,43 @@ pub fn backup_library(db: &Connection, root: &Path, destination: &Path) -> Resul
         // 可能含有库里已不再引用、但仍需要靠备份恢复的对象，GC 会把它当孤儿删掉。
         // 所以这一步失败应当让备份失败，而不是吞掉。
         record_backup(db, &manifest, &destination)?;
+
+        // 决策 2 的 Q23：额外放两份数据库在 `database/` 下。
+        //
+        // - `global.db`：全局快照。恢复之后还能看到这个库在整体里的位置。
+        // - `library.db`：按 `library_id` 导出的子集，可以单独还原成一个能用的库。
+        //
+        // **旧的 `snapshot/classroom.db` 保留不动**。它已经被恢复路径验证过，
+        // 为了目录结构整齐去改一条已经跑通的恢复流程，风险大于收益。这里只新增。
+        let databases = destination.join("database");
+        fs::create_dir_all(&databases).map_err(err)?;
+        super::backup::copy_database_to(db, &databases.join("global.db"))?;
+
+        let library_id: Option<String> = db
+            .query_row(
+                "SELECT id FROM libraries WHERE root_path = ?1",
+                [manifest.source_root.to_string_lossy().to_string()],
+                |row| row.get(0),
+            )
+            .ok();
+        // 只有迁移过的库才有子集可导：`courses.library_id` 之类的列是迁移加上的，
+        // 旧库既没有这些列也没有 `library_id` 归属。跳过而不是让备份失败——
+        // 备份本身对旧库仍然有效。
+        let migrated: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('courses') WHERE name = 'library_id')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if let (true, Some(library_id)) = (migrated, library_id) {
+            super::subset::export_library_subset(
+                db,
+                &library_id,
+                &databases.join("library.db"),
+            )?;
+        }
+
         Ok(())
     })
 }
