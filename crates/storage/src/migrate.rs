@@ -104,6 +104,7 @@ pub fn migrate_library(
     let outcome = (|| -> Result<()> {
         let library_id = phase_library(db, root, library_name, dry_run, &mut report)?;
         report.library_id = library_id.clone();
+        phase_removed(db, &library_id, dry_run)?;
         phase_courses(db, &library_id, dry_run, &mut report)?;
         phase_lessons(db, &library_id, dry_run, &mut report)?;
         phase_assets(db, &library_id, dry_run, &mut report)?;
@@ -193,6 +194,30 @@ pub fn ensure_library(db: &Connection, root: &Path, name: &str) -> Result<String
     )
     .map_err(err)?;
     Ok(id)
+}
+
+/// 给已删除的课堂补上 library 归属。
+///
+/// `removed_lessons` 是库内数据，所以它们属于当前库——旧结构里没有这一列，
+/// 但库里只有这一个库，归属是确定的，不是猜的。
+fn phase_removed(db: &Connection, library_id: &str, dry_run: bool) -> Result<usize> {
+    if dry_run {
+        let n: i64 = db
+            .query_row(
+                "SELECT count(*) FROM removed_lessons WHERE library_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        return Ok(n as usize);
+    }
+    let changed = db
+        .execute(
+            "UPDATE removed_lessons SET library_id = ?1 WHERE library_id IS NULL",
+            [library_id],
+        )
+        .map_err(err)?;
+    Ok(changed)
 }
 
 // ---------------------------------------------------------------- Phase 4a

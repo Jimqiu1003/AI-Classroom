@@ -9,7 +9,9 @@ use uuid::Uuid;
 /// 6：补上 Phase 10 比对暴露的缺口——`edits` / `history` / `llm_route` /
 ///    `summary_*` / `archived_at` 的列，`lesson_assets.ordinal`，以及
 ///    `stage_attempts` 缺的三个字段。见 `schema_v6.rs`。
-const SCHEMA_VERSION: u32 = 6;
+/// 7：`removed_lessons.library_id`。同时把 `jobs` 与 `artifacts` 的**不改**理由
+///    写进代码，避免"没做"和"决定不做"混为一谈。见 `schema_v7.rs`。
+const SCHEMA_VERSION: u32 = 7;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);
@@ -120,6 +122,7 @@ pub fn migrate_library_schema(
         SCHEMA_VERSION => return Ok(()),
         0..=4 => {}
         5 => {}
+        6 => {}
         newer => return Err(format!("此课堂库的版本为 {newer}，请用支持它的应用打开")),
     }
 
@@ -182,6 +185,13 @@ pub fn migrate_library_schema(
             super::schema_v6::STAGE_ATTEMPT_COLUMNS_V6,
         )?;
     }
+    if version < 7 {
+        add_missing_columns(
+            &tx,
+            "removed_lessons",
+            super::schema_v7::REMOVED_LESSON_COLUMNS_V7,
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(err)?;
     tx.commit().map_err(err)
@@ -221,7 +231,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
     }
 
     #[test]
@@ -346,7 +356,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         // 旧数据一行不少，一个字不改。
         let data: String = db
@@ -378,7 +388,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
     }
 
     #[test]

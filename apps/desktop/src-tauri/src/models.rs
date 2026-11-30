@@ -147,11 +147,41 @@ fn relative_model_path(path: &Path) -> bool {
         })
 }
 
+/// 确保**应用自建**的子目录存在，且不是链接。
+///
+/// 这些目录由程序创建（`.downloads/`、`.versions/`、`active/`），出现链接就说明
+/// 有人动过——拒绝，不要顺着链接写到别处。
 fn directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path).map_err(err),
         Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Ok(()),
         Ok(_) => Err(format!("模型目录不是普通目录：{}", path.display())),
+        Err(error) => Err(err(error)),
+    }
+}
+
+/// 确保**模型根本身**存在。
+///
+/// 与 `directory` 的区别只有一条：根目录允许是链接。
+///
+/// 原因很实际——本机的模型库是 `C:\Users\Jim\Documents\录音\models`，
+/// 而它是一个指向 `D:\...\AI Classroom Data\models` 的 junction（14.5 GB 不放在
+/// 系统盘）。原来的检查把 junction 当链接拒绝，于是这台机器上「下载新版本」
+/// 「激活版本」全都走不通，只有手工放进去的模型能跑。
+///
+/// 根目录是**用户**选的，用链接指到别的盘是合法配置；子目录是**程序**建的，
+/// 链接可疑。所以只放行这一层，风险面没有扩大。
+fn models_root(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path).map_err(err),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        // junction 与符号链接：`symlink_metadata` 的 `is_dir()` 对它们是 false
+        // （它们是 ReparsePoint，不是普通目录项），所以要顺着看目标。
+        Ok(metadata) if is_link(&metadata) => match fs::metadata(path) {
+            Ok(target) if target.is_dir() => Ok(()),
+            _ => Err(format!("模型库位置指向的不是目录：{}", path.display())),
+        },
+        Ok(_) => Err(format!("模型库位置不是目录：{}", path.display())),
         Err(error) => Err(err(error)),
     }
 }
@@ -251,7 +281,7 @@ pub(super) fn resolve(shared: PathBuf, library: &Path) -> (PathBuf, Option<Strin
 /// store, so the first download has to make its own parent.
 fn ensure_store(models: &Path) -> Result<()> {
     fs::create_dir_all(models).map_err(err)?;
-    directory(models)
+    models_root(models)
 }
 
 fn job_directory(models: &Path, id: &str, version: &str) -> Result<PathBuf> {
@@ -833,4 +863,53 @@ mod tests {
         fs::remove_dir_all(shared).unwrap();
         fs::remove_dir_all(library).unwrap();
     }
+
+    /// 模型根是 junction 时必须能用——本机的 14.5 GB 就是这么放的。
+    ///
+    /// 原来的 `directory()` 把 junction 当链接拒绝，导致这台机器上「下载新版本」
+    /// 「激活版本」静默失效，只有手工放进去的模型能跑。
+    #[test]
+    fn a_junction_model_root_is_accepted() {
+        let sandbox = std::env::temp_dir().join(format!("models-junction-{}", uuid::Uuid::new_v4()));
+        let real = sandbox.join("real");
+        let link = sandbox.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // 用 std::os::windows::fs::symlink_dir 造目录链接需要管理员权限；
+        // junction 不需要，但标准库不提供，所以用 `cmd /c mklink /J`。
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if !matches!(status, Ok(s) if s.success()) {
+                // 造不出 junction（权限/环境限制）就跳过，不让测试假失败。
+                eprintln!("跳过：无法创建 junction");
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::os::unix::fs::symlink(&real, &link);
+        }
+
+        // 根目录：接受。
+        assert!(
+            models_root(&link).is_ok(),
+            "模型根是链接时应当接受，实际 {:?}",
+            models_root(&link).err()
+        );
+        // 子目录：拒绝。那条检查是防"顺着链接写到别处"的，不能一起放开。
+        assert!(
+            directory(&link).is_err(),
+            "应用自建的子目录是链接时必须拒绝"
+        );
+
+        std::fs::remove_dir_all(&sandbox).ok();
+    }
+
 }

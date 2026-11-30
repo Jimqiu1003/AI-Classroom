@@ -12,10 +12,10 @@
 | 维度 | 结果 |
 |---|---|
 | 设计文档 | 15 份，全部写完 |
-| 迁移 Phase | 12 个里 **9 个完成**，2 个按文档要求不做，1 个部分 |
+| 迁移 Phase | 12 个里 **10 个完成**，1 个按文档要求不做，1 个记录为决定不做 |
 | 一致性检查（文档 §5） | 16 项里 **15 项通过**，1 项不适用 |
 | 路线图 PR | 10 个里 **7 个完成**，2 个未开始，1 个部分 |
-| 跑偏 | **2 处已修**，**5 处仍存在**（详见 §5） |
+| 跑偏 | **4 处已修**，**2 处记录为决定不做**，**2 处仍存在**（详见 §5） |
 
 **没有丢失任何数据。** 真实库的 4 节课、260 条笔记、460 段转录、4949 段说话人全部逐字段一致。
 
@@ -93,6 +93,9 @@
 
 ## 5. 跑偏清单
 
+**状态更新（2026-11-30 补做后）**：5.1、5.2 已修；5.3（artifact）、5.5（jobs）改为
+**记录为决定不做**，理由写进了 `schema_v7.rs`；5.6（Q26）已修；5.4、5.7 仍开。
+
 ### 5.1 `courses` 改名漏做（已修）
 
 **文档要求**：Phase 4 最后一步是「删旧表、新表改名」。
@@ -113,13 +116,22 @@
 
 **怎么修的**：`5ad057d`。补上 `read_mode` / `set_read_mode`，并有测试证明两个方向都成立。
 
-### 5.3 Artifact 未迁（未修，判定为不需要）
+### 5.3 Artifact 未迁（**决定不做**，理由是表设计有矛盾）
 
-`artifacts` / `artifact_refs` 两张表建好了但一直是空的。
+`artifacts` 表定义：
 
-**原因**：这个库没用过 artifact。但**如果将来有库用了**，迁移不会带走这部分数据。
+```sql
+object_sha TEXT NOT NULL REFERENCES objects(sha256)
+```
 
-**这是真实的缺口**，只是当前无数据可迁。应当在 §5.1 的同一批里记录，等真有 artifact 数据的库出现时补。
+但 artifact 是 `derived/artifacts/<hash>.json`——一个 JSON 文件，**不是媒体对象**。
+`objects` 表里不会有它的行，这条外键在语义上就不成立。
+
+要用这张表，得先决定 artifact 算不算 object：算，就该进 `objects/`；不算，`object_sha`
+就该改成 `path`。两种都要改 schema。
+
+**所以这不是「漏做」，是「做之前要先解决设计矛盾」。** 记在 `schema_v7.rs` 的
+`DEFERRED_TABLES` 里。
 
 ### 5.4 备份元数据未迁（未修）
 
@@ -129,24 +141,42 @@ Phase 9 要求迁 `backup_sets` / `backup_objects`。没做。
 
 **风险**：如果用户在这之前做过备份，元数据不会被识别。
 
-### 5.5 `jobs` / `removed_lessons` 仍是旧结构（未修）
+### 5.5 `jobs` 保留旧结构 · `removed_lessons` 已补（**决定不清空 `jobs`**）
 
-| 表 | 现状 | 文档目标 |
-|---|---|---|
-| `jobs` | `(lesson)` 1 列，v1 结构 | `(id, lesson_id, state, priority, ...)` 7 列 |
-| `removed_lessons` | `(id, data, removed_at)` 3 列 | `(id, library_id, payload, removed_at)` 4 列 |
+**`removed_lessons`**：加了 `library_id`（Schema 7）。`data` → `payload` 只是改名，
+`library_backup.rs` 有两处直接读写这一列，改名的唯一效果是让备份在升级瞬间出错，
+所以保留列名。
 
-PR A 因为结构冲突把它们排除在外，计划在迁移阶段重建——**但没有做**。
+**`jobs`**：**决定不重建**。Schema 5 的新 `jobs` 有七列，现状一列 `lesson`。但：
 
-**当前影响**：`stage_attempts` 接管了运行记录，`jobs` 表 0 行。功能上没坏，但表结构仍是旧的。
+- 被 **21 处**引用，`main.rs` 的课堂列表查询直接 join 它；
+- 它现在只是一个「待处理」标记表——真正的工作流状态在 `lessons.status` /
+  `lessons.active_step`，执行记录在 `stage_attempts`，优先级在 `job_queue_order`。
 
-### 5.6 Q26：junction 挡住模型下载（未修）
+新 `jobs` 想表达的东西已经分别落在三处了。重建要把 21 处调用全改掉，收益只是
+「表结构看起来统一」——**那是外观，不是能力**。
 
-`models.rs::directory()` 的 `is_link` 检查**会拒绝 junction**。本机模型根正是 junction。
+决定与理由写进 `schema_v7.rs` 的 `DEFERRED_TABLES`。将来若需要它承担真正的任务状态
+（比如一个课堂同时排队多个 stage），那时再重建，并且应当同时把 `lessons.status`
+收敛进去，而不是留下两套状态。
 
-所以「下载新版本」「激活版本」在这台机器上**原本就不通**——手工放的模型能跑，通过应用下载会失败。
+### 5.6 Q26：junction 挡住模型下载（**已修**）
 
-**不是本次引入的**，PR D 只换了根路径。已记入 `storage-open-decisions-2.1.md` Q26。
+`models.rs::directory()` 的 `is_link` 检查拒绝 junction，而本机模型根正是 junction。
+所以「下载新版本」「激活版本」在这台机器上**原本就不通**。
+
+拆成两个函数解决：
+
+- `models_root()` —— 模型**根目录**允许是链接。用户把 14.5 GB 放到 D 盘再 junction
+  指回来是合法配置。
+- `directory()` —— 应用**自建**的子目录（`.downloads/`、`.versions/`、`active/`）
+  仍必须是真的。出现链接说明有人动过，拒绝。
+
+风险面没有扩大：放开的只是用户自己选的那一层。
+
+顺带发现 `fs::symlink_metadata` 对 junction 的 `is_dir()` 返回 **false**（它是
+ReparsePoint 不是普通目录项），所以判断时要顺着 `fs::metadata` 看目标。测试里用
+`mklink /J` 造了一个真 junction 验证两边行为。
 
 ### 5.7 模型 14.5 GB 未迁移（未修，Q3 未决）
 

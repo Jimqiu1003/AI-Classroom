@@ -11,6 +11,7 @@ mod queue;
 mod schema;
 mod schema_v5;
 mod schema_v6;
+mod schema_v7;
 mod source;
 mod workflow;
 
