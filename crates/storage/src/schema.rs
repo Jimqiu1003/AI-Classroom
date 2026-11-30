@@ -11,7 +11,10 @@ use uuid::Uuid;
 ///    `stage_attempts` 缺的三个字段。见 `schema_v6.rs`。
 /// 7：`removed_lessons.library_id`。同时把 `jobs` 与 `artifacts` 的**不改**理由
 ///    写进代码，避免"没做"和"决定不做"混为一谈。见 `schema_v7.rs`。
-pub const SCHEMA_VERSION: u32 = 7;
+/// 8：重建 `artifacts`。`object_sha NOT NULL REFERENCES objects` 对
+///    `derived/artifacts/<hash>.json` 不成立——那条约束永远无法满足，等于这张表
+///    不能用。改成可选的 `source_sha` 加 `path`。见 `schema_v8.rs`。
+pub const SCHEMA_VERSION: u32 = 8;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);
@@ -123,6 +126,64 @@ fn add_missing_columns(tx: &Connection, table: &str, columns: &[(&str, &str)]) -
     Ok(())
 }
 
+/// 把 `artifacts` 从旧形状（`object_sha NOT NULL`）换成新形状（`source_sha` 可空 + `path`）。
+///
+/// `CREATE TABLE IF NOT EXISTS` 对已经存在的旧表是空操作，所以不能靠它就改形状；
+/// 而 SQLite 没有 `DROP CONSTRAINT`，NOT NULL 和那条外键都无法就地去掉。
+///
+/// 顺序是：建新表 → 有旧表就搬 → 删旧表 → 改名。搬的时候旧行里 `object_sha` 的值
+/// 落到 `source_sha`（它本来想表达的就是"从哪个素材来的"），`path` 由 id 推出来。
+fn rebuild_artifacts(tx: &Connection) -> Result<()> {
+    tx.execute_batch(super::schema_v8::ARTIFACTS_SCHEMA).map_err(err)?;
+
+    let has_legacy_column: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name = ?1)",
+            [super::schema_v8::LEGACY_COLUMN],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+
+    if has_legacy_column {
+        // 旧表在。搬完之后才删——万一某个库真有行，丢掉的会是用户的产物索引。
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO artifacts_v8(id, library_id, kind, source_sha, path, created_at)
+             SELECT id, library_id, kind, object_sha,
+                    'derived/artifacts/' || id || '.json', created_at
+             FROM artifacts;
+             DROP TABLE artifacts;
+             ALTER TABLE artifacts_v8 RENAME TO artifacts;",
+        )
+        .map_err(err)?;
+    } else {
+        // 没有旧表（新库），或者已经是新形状（之前跑过）。两种都只需要把名字理顺。
+        let has_v8: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts_v8')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        let has_artifacts: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if has_v8 && !has_artifacts {
+            tx.execute_batch("ALTER TABLE artifacts_v8 RENAME TO artifacts")
+                .map_err(err)?;
+        } else if has_v8 {
+            tx.execute_batch("DROP TABLE artifacts_v8").map_err(err)?;
+        }
+    }
+
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS artifacts_library ON artifacts(library_id);")
+        .map_err(err)?;
+    Ok(())
+}
+
 /// Apply the supported schema transactionally. Existing version-zero libraries
 /// get an independent database snapshot before any migration writes.
 pub fn migrate_library_schema(
@@ -137,6 +198,7 @@ pub fn migrate_library_schema(
         0..=4 => {}
         5 => {}
         6 => {}
+        7 => {}
         newer => return Err(format!("此课堂库的版本为 {newer}，请用支持它的应用打开")),
     }
 
@@ -206,6 +268,9 @@ pub fn migrate_library_schema(
             super::schema_v7::REMOVED_LESSON_COLUMNS_V7,
         )?;
     }
+    if version < 8 {
+        rebuild_artifacts(&tx)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(err)?;
     tx.commit().map_err(err)
@@ -245,7 +310,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
     }
 
     #[test]
@@ -370,7 +435,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         // 旧数据一行不少，一个字不改。
         let data: String = db
@@ -402,7 +467,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
     }
 
     #[test]
@@ -417,4 +482,122 @@ mod tests {
             .expect("layout_version");
         assert_eq!(value, "1");
     }
+
+#[cfg(test)]
+mod artifacts_rebuild {
+    use crate::schema::{configure, migrate_library_schema, SCHEMA_VERSION};
+    use rusqlite::Connection;
+
+    fn v7_with_legacy_artifacts() -> Connection {
+        let mut db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        migrate_library_schema(&mut db, None).unwrap();
+        // 退回到"有 artifacts_v8、artifacts 是旧形状"的状态：建旧表、删新表。
+        db.execute_batch(
+            "DROP TABLE artifacts;
+             CREATE TABLE artifacts (
+                 id TEXT PRIMARY KEY,
+                 library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL,
+                 object_sha TEXT NOT NULL REFERENCES objects(sha256) ON DELETE RESTRICT,
+                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        db
+    }
+
+    /// 旧形状的 `artifacts` 必须能被换成新形状，**且其中现有的行不能丢**。
+    ///
+    /// 这张表在此前的任何库上都是空的，所以"丢数据"看起来无所谓——但代码按"有行"
+    /// 写，因为丢掉的是用户的产物索引，不是缓存。
+    #[test]
+    fn a_legacy_artifacts_table_is_rebuilt_and_keeps_its_rows() {
+        let mut db = v7_with_legacy_artifacts();
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L','C:/lib')", [])
+            .unwrap();
+        db.execute("INSERT INTO objects(sha256,byte_size,media_kind) VALUES(?1,10,'audio')", [
+            "a".repeat(64),
+        ])
+        .unwrap();
+        db.execute(
+            "INSERT INTO artifacts(id, library_id, kind, object_sha)
+             VALUES('art-hash','lib','notes',?1)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+
+        migrate_library_schema(&mut db, None).expect("迁移");
+
+        // 形状对了：有 source_sha 和 path，没有 object_sha。
+        let columns: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('artifacts')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(columns.iter().any(|c| c == "source_sha"), "应当有 source_sha");
+        assert!(columns.iter().any(|c| c == "path"), "应当有 path");
+        assert!(!columns.iter().any(|c| c == "object_sha"), "旧列应当消失");
+
+        // 行还在，而且值搬对了。
+        let (source, path): (Option<String>, Option<String>) = db
+            .query_row("SELECT source_sha, path FROM artifacts WHERE id='art-hash'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(source.as_deref(), Some("a".repeat(64).as_str()), "旧的 object_sha 落到 source_sha");
+        assert_eq!(
+            path.as_deref(),
+            Some("derived/artifacts/art-hash.json"),
+            "path 应当由 id 推出来"
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0)).unwrap(),
+            SCHEMA_VERSION
+        );
+        let integrity: String = db
+            .pragma_query_value(None, "integrity_check", |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    /// 没有对应对象的产物（纯文本笔记）现在插得进去——这正是旧约束挡住的场景。
+    #[test]
+    fn an_artifact_without_an_object_can_be_recorded() {
+        let mut db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        migrate_library_schema(&mut db, None).unwrap();
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L','C:/lib')", [])
+            .unwrap();
+
+        db.execute(
+            "INSERT INTO artifacts(id, library_id, kind, path) VALUES('h','lib','notes','derived/artifacts/h.json')",
+            [],
+        )
+        .expect("没有 source_sha 的产物应当可以插入");
+    }
+
+    /// 重建可以重跑：已经换过的库再来一次是空操作，不会留下 artifacts_v8。
+    #[test]
+    fn rebuilding_twice_is_a_no_op() {
+        let mut db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        migrate_library_schema(&mut db, None).unwrap();
+        db.pragma_update(None, "user_version", 7).unwrap();
+        migrate_library_schema(&mut db, None).unwrap();
+
+        let leftovers: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'artifacts_v8'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0, "不应留下 artifacts_v8");
+    }
+}
+
 }

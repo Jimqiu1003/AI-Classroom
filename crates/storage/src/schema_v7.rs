@@ -53,9 +53,7 @@ pub const DEFERRED_TABLES: &[(&str, &str)] = &[
         "被 21 处引用；其职责已由 lessons.status / stage_attempts / job_queue_order 分担，\
          重建只改外观不改能力",
     ),
-    (
-        "artifacts",
-        "object_sha 外键指向 objects，但 artifact 是 derived/ 下的 JSON，不是媒体对象；\
-         需要先决定 artifact 是否算 object",
-    ),
+    // `artifacts` 曾经在这张清单里：`object_sha NOT NULL REFERENCES objects` 对
+    // `derived/artifacts/<hash>.json` 不成立。Schema 8 重建了它——`source_sha` 可选、
+    // 加 `path`，见 `schema_v8.rs`。
 ];

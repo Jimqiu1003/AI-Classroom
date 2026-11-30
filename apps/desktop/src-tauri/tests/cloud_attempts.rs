@@ -179,7 +179,7 @@ fn a_version_three_library_reaches_the_current_schema_and_keeps_its_history_mark
     migrate_library_schema(&mut db, Some(&scratch.0)).unwrap();
 
     // v3 的老库会一路升到当前版本，中途经过 v4 的 15 列改造。
-    assert_eq!(version(&db), 7);
+    assert_eq!(version(&db), 8);
     assert_eq!(columns(&db), MIGRATED_COLUMNS);
     let rows: Vec<(Option<String>, i64, String, String, Option<String>)> = db
         .prepare("SELECT attempt_id, attempt_no, state, stage, provider FROM cloud_requests ORDER BY rowid")
@@ -208,7 +208,7 @@ fn a_fresh_library_and_a_migrated_one_agree_on_the_fifteen_columns() {
     let mut migrated = version_three();
     migrate_library_schema(&mut migrated, Some(&scratch.0)).unwrap();
 
-    assert_eq!(version(&fresh), 7);
+    assert_eq!(version(&fresh), 8);
     assert_eq!(columns(&fresh), MIGRATED_COLUMNS);
     assert_eq!(columns(&fresh), columns(&migrated));
 }
@@ -472,7 +472,7 @@ fn a_real_v4_library_migrates_and_keeps_every_row() {
 
     migrate_library_schema(&mut db, None).expect("迁移到 5");
 
-    assert_eq!(version(&db), 7);
+    assert_eq!(version(&db), 8);
 
     let after: Vec<(String, String)> = db
         .prepare("SELECT id, data FROM lessons ORDER BY id")
