@@ -20,6 +20,7 @@ import { useTutorSession } from "./hooks/useTutorSession";
 import { useSettingsData } from "./hooks/useSettingsData";
 import { useLessonActions } from "./hooks/useLessonActions";
 import { Sidebar } from "./Sidebar";
+import { RecordingPanel } from "./RecordingPanel";
 import { HomeView } from "./HomeView";
 import { LibraryView } from "./LibraryView";
 import { ProcessingCenter } from "./ProcessingCenter";
@@ -246,7 +247,18 @@ function App() {
             lessonItem={lessonItem}
           />
         )}
-        {view === "课程库" && (
+        {view === "录音" && (
+        <RecordingPanel
+          courses={[...new Set((data.lessons ?? []).map((l) => l.course).filter(Boolean))] as string[]}
+          onCreated={(id) => {
+            // 目录靠 hooks/useCatalogData 的轮询刷新（导入会改 revision），
+            // 这里只负责把人带到那节课。
+            select(id);
+            setView("课堂");
+          }}
+        />
+      )}
+      {view === "课程库" && (
           <LibraryView
             data={data}
             library={library}

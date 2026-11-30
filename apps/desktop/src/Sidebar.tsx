@@ -20,7 +20,7 @@ export function Sidebar({
         导入课堂
       </button>
       <nav aria-label="应用导航">
-        {["首页", "课程库", "课堂", "作业", "处理中心", "答疑"].map((v) => (
+        {["首页", "课程库", "课堂", "录音", "作业", "处理中心", "答疑"].map((v) => (
           <button
             key={v}
             aria-current={v === view ? "page" : undefined}
