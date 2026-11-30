@@ -214,8 +214,39 @@ pub fn save(db: &Connection, lesson: &Value) -> Result<()> {
 /// 跨"写入-发布-清理意图"的事务里，那里再调 `save` 会得到
 /// "cannot start a transaction within a transaction"。
 pub fn write_lesson(db: &Connection, lesson: &Value) -> Result<()> {
-    db.execute("INSERT INTO lessons(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![lesson["id"].as_str(),lesson.to_string()]).map_err(err)?;
-    migrate::sync_lesson(db, lesson)
+    let text = lesson.to_string();
+    // 先只写 `data`。`legacy_json` 要等关系表**确实写成功**之后再设——它是
+    // 「这节已经搬进关系表」的标记，`load` 见到它有值就走关系表。
+    //
+    // 第一版这里把两列一起写，于是当 `sync_lesson` 因为库还没认领这节而跳过时，
+    // `legacy_json` 有值、关系表却是空的：`load` 走进空表，用户看到一节没有素材、
+    // 没有笔记的课。标记必须在事实之后才立。
+    db.execute(
+        "INSERT INTO lessons(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        params![lesson["id"].as_str(), text],
+    )
+    .map_err(err)?;
+
+    if !migrate::sync_lesson(db, lesson)? {
+        // 关系表没写（这节还不属于任何库）。`data` 是唯一事实，读路径会回退。
+        return Ok(());
+    }
+
+    let has_legacy_column: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lessons') WHERE name = 'legacy_json')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_legacy_column {
+        db.execute(
+            "UPDATE lessons SET legacy_json = ?2 WHERE id = ?1",
+            params![lesson["id"].as_str(), text],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
 }
 pub fn kind(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {

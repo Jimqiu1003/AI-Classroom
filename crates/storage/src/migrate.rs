@@ -1131,7 +1131,7 @@ fn phase_whole_results(
 ///
 /// `sync_lesson` 只写派生表，不改 `lessons` 的 `library_id` / `course_id`——那两个
 /// 由迁移决定，`save` 不重新推断。`legacy_json` 也不写，`save` 自己负责。
-pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
+pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<bool> {
     let id = lesson["id"].as_str().ok_or("课堂缺少 id")?;
 
     // 还没被迁移的课（没有 library_id）写不进关系表：`assets.library_id` 是
@@ -1149,7 +1149,7 @@ pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
         )
         .map_err(err)?;
     if !has_library_column {
-        return Ok(());
+        return Ok(false);
     }
 
     let library_id: Option<String> = db
@@ -1160,7 +1160,7 @@ pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
         .map_err(err)?
         .flatten();
     if library_id.is_none() {
-        return Ok(());
+        return Ok(false);
     }
 
     // 1. 清掉本课的派生行。notes 与分段靠 ON DELETE CASCADE 一起走。
@@ -1367,7 +1367,7 @@ pub fn sync_lesson(db: &Connection, lesson: &Value) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn write_notes(db: &Connection, lesson_id: &str, asset_id: &str, value: Option<&Value>) -> Result<()> {
