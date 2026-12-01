@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "classroom-companion"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "classroom-storage",
  "handy-recorder",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "classroom-storage"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "rusqlite",
  "serde",
