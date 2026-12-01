@@ -1,6 +1,6 @@
 [package]
 name = "classroom-companion"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 
 [build-dependencies]
@@ -18,3 +18,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 sha2 = "0.10"
 url = "2"
 serde = { version = "1", features = ["derive"] }
+# 原生录音：采集 / WAV 写入 / 无锁环。
+# `handy-recorder` 只在 recording::capture 里出现，不向上泄露它的类型——
+# 它是 0.1.1，API 可能变，换实现时只改那一层。
+handy-recorder = "0.1"
+hound = "3.5"
+rtrb = "0.4"

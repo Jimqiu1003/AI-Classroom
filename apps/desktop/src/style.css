@@ -648,3 +648,365 @@ figure img {
     transition-duration: 1ms !important;
   }
 }
+
+/* ---------------------------------------------------------------- 原生录音 */
+
+.recording-panel {
+  max-width: 780px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.recording-head h2 {
+  margin: 0 0 6px;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.recording-sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.recording-error {
+  padding: 12px 14px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  background: var(--error);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* 恢复区：先于新录音出现，因为它是"上次没做完的事"。 */
+.recording-recovery {
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recording-recovery h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.recovery-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.recovery-row > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.recovery-meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.recovery-reason {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.recovery-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+/* 录音结果卡 */
+.recording-result {
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recording-result.incomplete {
+  border-color: var(--danger);
+}
+
+.recording-result h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.result-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 14px;
+}
+
+.result-grid dt {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+
+.result-grid dd {
+  margin: 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-warning {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--error);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.result-actions {
+  display: flex;
+  gap: 10px;
+}
+
+/* 待录表单 */
+.recording-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.recording-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.recording-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recording-form label > span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.recording-form input,
+.recording-form select {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 14px;
+  font-family: inherit;
+}
+
+.recording-form input:focus-visible,
+.recording-form select:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+/* 电平 */
+.recording-meter-block {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--rail);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.meter-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.meter-clock {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.meter {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.meter-rms,
+.meter-peak {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 4px;
+  transition: width 120ms linear;
+}
+
+/* RMS 是"听着有多响"，用中性色；峰值用强调色但半透明，避免两色打架。 */
+.meter-rms {
+  background: var(--muted);
+  opacity: 0.55;
+}
+
+.meter-peak {
+  background: var(--blue);
+  opacity: 0.85;
+}
+
+.meter-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meter-warn {
+  color: var(--danger);
+}
+
+/* 控制 */
+.recording-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.record-start,
+.record-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 20px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  font-size: 14px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background var(--dur) ease, border-color var(--dur) ease;
+}
+
+.record-start {
+  background: var(--ink);
+  color: var(--canvas);
+  border-color: var(--ink);
+}
+
+.record-start:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.record-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+}
+
+.record-stop {
+  background: var(--danger);
+  color: #fff;
+  border-color: var(--danger);
+}
+
+.record-stop:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.recording-state {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 恢复条目里的"查看文件信息"折叠区。默认收起：多数时候用户只需要时长和两个按钮。 */
+.recovery-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.recovery-detail summary {
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+}
+
+.recovery-detail summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.recovery-detail dl {
+  margin: 8px 0 0;
+  display: grid;
+  gap: 5px;
+}
+
+.recovery-detail dl > div {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 10px;
+}
+
+.recovery-detail dt {
+  color: var(--muted);
+}
+
+.recovery-detail dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.recovery-detail .mono {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+}
+
+/* 侧边栏上的待恢复标记：不弹窗、不抢焦点，只是让人注意到。 */
+.nav-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: var(--blue);
+  color: var(--canvas);
+  font-size: 10px;
+  line-height: 1.4;
+  vertical-align: 1px;
+}

@@ -5,10 +5,13 @@ export function Sidebar({
   view,
   runningCount,
   navigate,
+  pendingRecordings = 0,
 }: {
   view: string;
   runningCount: number;
   navigate: (next: string) => void;
+  /** 硬盘上有几段没导入的录音。有值时在"录音"旁边点一个标记。 */
+  pendingRecordings?: number;
 }) {
   return (
     <aside className="app-sidebar">
@@ -20,7 +23,7 @@ export function Sidebar({
         导入课堂
       </button>
       <nav aria-label="应用导航">
-        {["首页", "课程库", "课堂", "作业", "处理中心", "答疑"].map((v) => (
+        {["首页", "课程库", "课堂", "录音", "作业", "处理中心", "答疑"].map((v) => (
           <button
             key={v}
             aria-current={v === view ? "page" : undefined}
@@ -30,6 +33,9 @@ export function Sidebar({
             {v === "处理中心" && runningCount > 0
               ? " · " + runningCount
               : ""}
+            {v === "录音" && pendingRecordings > 0 ? (
+              <span className="nav-badge">{pendingRecordings}</span>
+            ) : null}
           </button>
         ))}
       </nav>

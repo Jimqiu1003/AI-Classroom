@@ -12,6 +12,7 @@ import type {
 import { rows, savedTab } from "./lib/lesson";
 import { filterLibrary } from "./lib/filters";
 import { usePreferences } from "./hooks/usePreferences";
+import { invoke } from "@tauri-apps/api/core";
 import { useCatalogData } from "./hooks/useCatalogData";
 import { useJobQueue } from "./hooks/useJobQueue";
 import { useExternalSources } from "./hooks/useExternalSources";
@@ -20,6 +21,7 @@ import { useTutorSession } from "./hooks/useTutorSession";
 import { useSettingsData } from "./hooks/useSettingsData";
 import { useLessonActions } from "./hooks/useLessonActions";
 import { Sidebar } from "./Sidebar";
+import { RecordingPanel } from "./RecordingPanel";
 import { HomeView } from "./HomeView";
 import { LibraryView } from "./LibraryView";
 import { ProcessingCenter } from "./ProcessingCenter";
@@ -47,6 +49,13 @@ function App() {
     localStorage.getItem("classroom.recent") ?? "",
   );
   const [view, setView] = useState("首页");
+  // 硬盘上有几段没导入的录音。启动时查一次，之后不管——录音页自己会刷新。
+  const [pendingRecordings, setPendingRecordings] = useState(0);
+  React.useEffect(() => {
+    invoke<unknown[]>("recording_recoverable")
+      .then((list: unknown[]) => setPendingRecordings(list.length))
+      .catch(() => setPendingRecordings(0));
+  }, [view]);
   const [filter, setFilter] = useState("");
   const [course, setCourse] = useState("AP Calculus"),
     [title, setTitle] = useState(""),
@@ -246,7 +255,18 @@ function App() {
             lessonItem={lessonItem}
           />
         )}
-        {view === "课程库" && (
+        {view === "录音" && (
+        <RecordingPanel
+          courses={[...new Set((data.lessons ?? []).map((l) => l.course).filter(Boolean))] as string[]}
+          onCreated={(id) => {
+            // 目录靠 hooks/useCatalogData 的轮询刷新（导入会改 revision），
+            // 这里只负责把人带到那节课。
+            select(id);
+            setView("课堂");
+          }}
+        />
+      )}
+      {view === "课程库" && (
           <LibraryView
             data={data}
             library={library}
