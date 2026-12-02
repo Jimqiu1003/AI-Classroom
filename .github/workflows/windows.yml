@@ -2,6 +2,7 @@ name: Windows verification
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -34,7 +35,23 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
       - name: Build Windows release
+        env:
+          # 证书只在配置了 secrets 的仓库里有；没有就是未签名，脚本会如实报告。
+          CLASSROOM_SIGN_PFX: ${{ secrets.CLASSROOM_SIGN_PFX }}
+          CLASSROOM_SIGN_PASSWORD: ${{ secrets.CLASSROOM_SIGN_PASSWORD }}
         run: ./scripts/release/build-windows.ps1
+      # 安装界面靠替换 Tauri 生成的 NSIS 模板实现；锚点漂移不会让构建失败，
+      # 只会产出界面残缺的安装包，所以模板回归必须跑在真正的模板上。
+      - name: Test installer template
+        run: python -m unittest discover -s tests/release -v
+      - name: Test install, upgrade and uninstall
+        # 用 runner 的临时盘而不是固定的 D:\：windows-2022 镜像不一定有 D 盘。
+        run: |
+          ./scripts/release/installer-smoke.ps1 `
+            -Setup "./apps/desktop/src-tauri/target/release/distribution/AI-Classroom-Setup-x64.exe" `
+            -InstallDir "$env:RUNNER_TEMP\安装 测试\AI Classroom Companion" `
+            -DataRoot "$env:RUNNER_TEMP\classroom-data"
+        timeout-minutes: 15
       - name: Test Rust desktop and classroom storage
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --bins --tests
       # The image's own runtime is the one that works. windows-2022 ships 131.0.2903.86,
@@ -82,6 +99,14 @@ jobs:
       - name: Test program slots and update launcher
         run: ./tests/integration/update-slots.ps1 -BuildDirectory ./apps/desktop/src-tauri/target/release
         timeout-minutes: 20
+      - name: Upload setup program
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-x64
+          path: |
+            apps/desktop/src-tauri/target/release/distribution/AI-Classroom-Setup-x64.exe
+            apps/desktop/src-tauri/target/release/distribution/AI-Classroom-Setup-x64.exe.sha256
+          if-no-files-found: error
       - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
@@ -91,3 +116,26 @@ jobs:
             ${{ runner.temp }}/classroom-smoke-*
             ${{ runner.temp }}/classroom-update-qa-*
           if-no-files-found: ignore
+
+  release:
+    # 打 tag 才发版；普通 push 与 PR 只跑上面的验证。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup-x64
+          path: out
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SRC="${{ github.ref_name }}"
+          SRC="${SRC#v}"
+          gh release create "${SRC}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
+            --title "AI Classroom ${SRC}" \
+            --notes "安装包：AI-Classroom-Setup-x64.exe（含 SHA-256 校验文件）。AI 推理运行时与模型权重不包含在内，首次启动后由应用内下载。"

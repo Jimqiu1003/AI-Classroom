@@ -157,14 +157,37 @@ if (-not $SkipNpmCi) {
 $null = Invoke-Step 'TypeScript 类型检查' 'npx tsc --noEmit -p tsconfig.json' -WorkDir $desktop
 $null = Invoke-Step '前端构建' 'npm run build' -WorkDir $desktop
 
+# 安装界面靠替换 Tauri 生成的 NSIS 模板实现，锚点漂移不会让构建失败、只会产出
+# 一个界面残缺的安装包。这些用例把每条锚点钉住，跑在构建之前。
+$null = Invoke-Step '安装器模板回归' 'python -m unittest discover -s tests/release' -WorkDir $repo
+
 # ---------------------------------------------------------------- 6. Release 构建
 Write-Host "`n=== 6. Release 构建 ===" -ForegroundColor White
 
 $exe = Join-Path $release 'classroom-companion.exe'
+$distribution = Join-Path $release 'distribution/AI-Classroom-Setup-x64.exe'
 if ($SkipBuild) {
     Add-Result 'Release 构建' 'SKIP' '按参数跳过'
+    Add-Result '安装包构建' 'SKIP' '按参数跳过'
 } else {
     $built = Invoke-Step 'Release 构建' 'npm run tauri build -- --bundles nsis' -WorkDir $desktop -RequireMsvc
+
+    # Tauri 只生成模板；注入安装界面、语言与图标之后才是可发布的安装包。
+    Write-Host "`n>> 安装包构建" -ForegroundColor Cyan
+    $template = Join-Path $release 'nsis/x64/installer.nsi'
+    $makensis = Join-Path $env:LOCALAPPDATA 'tauri/NSIS/makensis.exe'
+    if (!(Test-Path -LiteralPath $template)) {
+        Add-Result '安装包构建' 'FAIL' "Tauri 没有生成 $template"
+    } else {
+        if (Test-Path -LiteralPath $distribution) { Remove-Item -LiteralPath $distribution -Force }
+        $out = & python -B (Join-Path $repo 'scripts/release/build-unified.py') `
+            --template $template --makensis $makensis --output $distribution 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Add-Result '安装包构建' 'PASS'
+        } else {
+            Add-Result '安装包构建' 'FAIL' ((($out | Select-Object -Last 6) -join "`n"))
+        }
+    }
 }
 
 # ---------------------------------------------------------------- 7. E2E 与槽位

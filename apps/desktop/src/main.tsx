@@ -32,6 +32,7 @@ import { LessonWorkspace } from "./LessonWorkspace";
 import { LessonItem } from "./LessonLibrary";
 import { TutorPanel } from "./TutorPanel";
 import { SettingsView } from "./SettingsView";
+import { FirstRunNotice } from "./FirstRunNotice";
 import type { LessonActions } from "./StudyNotes";
 
 function App() {
@@ -247,6 +248,7 @@ function App() {
       >
         <div role="alert">{error}</div>
         <RecordingExitGuard />
+        <FirstRunNotice onOpenSettings={() => setView("设置")} />
         {view === "首页" && (
           <HomeView
             activeLessons={activeLessons}
