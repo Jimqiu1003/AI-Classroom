@@ -136,6 +136,13 @@ jobs:
           set -euo pipefail
           SRC="${{ github.ref_name }}"
           SRC="${SRC#v}"
-          gh release create "${SRC}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
-            --title "AI Classroom ${SRC}" \
-            --notes "安装包：AI-Classroom-Setup-x64.exe（含 SHA-256 校验文件）。AI 推理运行时与模型权重不包含在内，首次启动后由应用内下载。"
+          # 发布可能已经手工做过（本地验过的那个包）。这时只补传产物，不要报错：
+          # 一次「Release 已存在」的失败会让 tag 上的 CI 永远是红的。
+          if gh release view "${SRC}" >/dev/null 2>&1; then
+            echo "release ${SRC} exists; uploading assets"
+            gh release upload "${SRC}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 --clobber
+          else
+            gh release create "${SRC}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
+              --title "AI Classroom ${SRC}" \
+              --notes "安装包：AI-Classroom-Setup-x64.exe（含 SHA-256 校验文件）。AI 推理运行时与模型权重不包含在内，首次启动后由应用内下载。"
+          fi
