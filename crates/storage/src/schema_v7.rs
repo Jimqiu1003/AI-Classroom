@@ -47,6 +47,7 @@ pub const REMOVED_LESSON_COLUMNS_V7: &[(&str, &str)] = &[("library_id", "TEXT")]
 /// 表名 → 为什么不按 Schema 5 的目标结构重建。
 ///
 /// 这份清单同时被审计文档引用，避免"没做"和"决定不做"混为一谈。
+#[allow(dead_code)] // 文档性常量：没有运行时读者，删掉等于抹掉这段决策理由
 pub const DEFERRED_TABLES: &[(&str, &str)] = &[
     (
         "jobs",

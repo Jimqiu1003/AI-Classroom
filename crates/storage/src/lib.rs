@@ -4,8 +4,10 @@ mod assemble;
 mod attempt;
 mod backup;
 mod cache;
+mod diagnose;
 mod library_backup;
 mod manual;
+mod model_identity;
 mod migrate;
 mod queue;
 mod schema;
@@ -13,24 +15,37 @@ mod schema_v5;
 mod schema_v6;
 mod schema_v7;
 mod schema_v8;
+mod schema_v10;
+mod schema_v9;
+mod search;
 mod source;
 mod subset;
 mod workflow;
 
-pub use artifact::{mark_notes_dirty, publish_artifact, publish_notes, read_artifact};
+pub use artifact::{
+    artifact_path, backfill_artifacts, mark_notes_dirty, publish_artifact, publish_notes,
+    read_artifact, register_artifact, register_lesson_artifacts,
+};
 pub use attempt::{
-    attempt_by_id, begin_attempt, converge_stale_attempts, finish_attempt,
+    attempt_by_id, attempts_for_lesson, begin_attempt, begin_local_execution,
+    converge_stale_attempts, converge_stale_executions, finish_attempt, finish_execution,
     latest_attempt_for_fingerprint, open_attempts, record_user_decision, request_fingerprint,
-    unsettled_attempts, AttemptOutcome, CloudAttempt, CloudAttemptState, CloudErrorClass,
-    NewAttempt, CLOUD_STAGES,
+    unowned_attempts, unsettled_attempts, Admission, AttemptOutcome, CloudAdmission, CloudAttempt,
+    CloudAttemptState, CloudBlock, CloudErrorClass, NewCloudRequest, CLOUD_STAGES,
 };
 pub use cache::{prune_stage_cache, read_stage_cache, stage_cache_key, write_stage_cache};
+pub use diagnose::{diagnose_lesson, unindexed_artifacts};
+pub use search::{search, Hit, Results, Strategy};
 pub use assemble::{assemble, compare, coverage, verify_library, Coverage, Origin};
 pub use gc::{collect as collect_orphans, scan as scan_orphans, GcReport, Orphan};
 pub use backup::{copy_database_to, create_database_snapshot, restore_database_snapshot};
 
 pub use library_backup::{backup_library, restore_library_backup};
 pub use manual::{save_manual_notes, save_manual_segment};
+pub use model_identity::{
+    identity_from_dir, load_all as load_model_identities, load_identity as load_model_identity,
+    save_identity as save_model_identity, IdentityState, ModelIdentity,
+};
 pub use migrate::{
     ensure_library, last_completed_phase, migrate_library, sync_lesson, MigrationReport,
 };

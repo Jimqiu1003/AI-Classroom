@@ -23,6 +23,7 @@ pub mod capture;
 pub mod commands;
 pub mod error;
 pub mod level;
+pub mod monitor;
 pub mod recovery;
 pub mod session;
 pub mod writer;
@@ -37,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use capture::{CaptureFormat, DeviceInfo, Permission};
-pub use session::Manifest as RecordingManifest;
 
 /// 前端看到的录音状态。只读快照，不含任何句柄。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -139,10 +139,23 @@ struct Active {
     started: std::time::Instant,
 }
 
+/// 前端看到的波形。两个等长数组，一个窗口一项。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct WaveformSnapshot {
+    /// 每个窗口的峰值，`0..=1000`。波形高度用它。
+    pub peaks: Vec<u32>,
+    /// 同序的 RMS，`0..=1000`。用来区分"一下爆音"和"持续响"。
+    pub rms: Vec<u32>,
+    /// 一个窗口多少毫秒。前端拿它算时间轴，不写死。
+    pub window_ms: u64,
+}
+
 /// 录音管理器。整个应用只有一个，按数据根工作。
 pub struct RecordingManager {
     data_root: PathBuf,
     meter: Arc<LevelMeter>,
+    /// 波形历史。与录音会话同寿命，start 时清空。
+    waveform: Arc<level::Waveform>,
     active: Mutex<Option<Active>>,
 }
 
@@ -151,12 +164,21 @@ impl RecordingManager {
         Self {
             data_root,
             meter: Arc::new(LevelMeter::new()),
+            waveform: Arc::new(level::Waveform::new(48_000)),
             active: Mutex::new(None),
         }
     }
 
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
+    /// 最近一段时间的波形快照，`0..=1000`，最旧在前。
+    ///
+    /// 前端按自己的帧率拉这个，不是由后端推：见 `level` 模块头部关于"拉 vs 推"的
+    /// 说明——推的模式一旦前端掉帧就会积压，波形会和真实录音脱节。
+    pub fn waveform(&self) -> WaveformSnapshot {
+        WaveformSnapshot {
+            peaks: self.waveform.snapshot(),
+            rms: self.waveform.snapshot_rms(),
+            window_ms: level::WAVEFORM_WINDOW_MS,
+        }
     }
 
     pub fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
@@ -202,10 +224,15 @@ impl RecordingManager {
         let counters = Arc::new(capture::CaptureCounters::default());
         let meter = self.meter.clone();
         meter.reset();
+        // 上一次录音的波形不能出现在这一次的左边，而且窗口长度要按这台设备的
+        // 真实采样率重算。
+        self.waveform.reset();
 
         let capture = capture::Capture::open(request.device.clone(), meter.clone(), counters.clone())?;
         let format = capture.format();
         let device_name = capture.device_name().to_owned();
+        // 现在知道真实采样率了（可能是 44100 或 16000），按它算波形窗口。
+        self.waveform.configure(format.sample_rate);
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut manifest = Manifest::new(
@@ -235,10 +262,14 @@ impl RecordingManager {
             format.channels,
             consumer,
             control.clone(),
+            Some(writer::CheckpointTarget {
+                data_root: self.data_root.clone(),
+                session_id: session_id.clone(),
+            }),
         )
         .map_err(|e| RecordingError::WriteFailed(format!("启动写线程失败：{e}")))?;
 
-        if let Err(error) = capture.start(producer, meter, counters.clone()) {
+        if let Err(error) = capture.start(producer, meter, counters.clone(), self.waveform.clone()) {
             // 采集没起来：让写线程收工，清掉刚建的空文件。
             control.finish();
             let _ = writer.join();
@@ -342,7 +373,13 @@ impl RecordingManager {
         // 第 9 节第 5 步「原子重命名为 .wav」要解决的问题。
         // 校验没过就不改名：让恢复界面能一眼看出这是没完成的东西。
         let audio = if validated.is_ok() {
-            let published = audio.with_extension("wav");
+            // **不能**用 `with_extension("wav")`：它只替换最后一段扩展名，
+            // `{id}.wav.partial` 会变成 `{id}.wav.wav`。导入能过（最后一个扩展名
+            // 仍是 wav），但文件名是错的，而用户会看到它。
+            let published = audio.with_file_name(format!(
+                "{}.wav",
+                active.manifest.session_id
+            ));
             match std::fs::rename(&audio, &published) {
                 Ok(()) => {
                     active.manifest.audio_file = published
@@ -555,6 +592,68 @@ mod device_tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// **需要真实设备列表。** 任务书 §5.2：设备被拔出或指定错时，必须报错，
+    /// **不得**静默回落到默认麦克风。
+    ///
+    /// 这条要实测的是 `handy-recorder` 的行为：把 `device` 交给它时，它拿到一个
+    /// 对不上的名字是拒绝，还是"找不到就用默认"？前者才对——后者会让用户以为
+    /// 在录外接麦克风，实际录的是笔记本内置的。
+    #[test]
+    #[ignore = "needs a real device list"]
+    fn a_named_device_that_does_not_exist_is_refused_not_substituted() {
+        let root = std::env::temp_dir().join(format!("rec-nodev-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = RecordingManager::new(root.clone());
+
+        let outcome = manager.start(StartRequest {
+            course: "Test".into(),
+            title: "No such device".into(),
+            date: "2026-11-30".into(),
+            device: Some("绝对不存在的麦克风 0000-0000".into()),
+        });
+
+        match outcome {
+            Err(_) => {
+                // 报错是对的。而且不能留下任何半成品：暂存目录里不该冒出新文件。
+                let staging = session::staging_dir(&root);
+                let leftovers = std::fs::read_dir(&staging)
+                    .map(|entries| entries.flatten().count())
+                    .unwrap_or(0);
+                assert_eq!(leftovers, 0, "开设备失败不该留下清单或音频文件");
+            }
+            Ok(status) => panic!(
+                "指明了一个不存在的设备，却打开了 {:?} —— 这就是静默回落",
+                status.device_name
+            ),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 不指定设备时必须用系统默认，并且能报出用的是哪一个。
+    #[test]
+    #[ignore = "needs a real microphone"]
+    fn no_device_means_the_system_default_and_says_so() {
+        let root = std::env::temp_dir().join(format!("rec-default-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = RecordingManager::new(root.clone());
+        let status = manager
+            .start(StartRequest {
+                course: "Test".into(),
+                title: "Default device".into(),
+                date: "2026-11-30".into(),
+                device: None,
+            })
+            .expect("默认设备应当可用");
+        assert!(
+            status.device_name.as_deref().is_some_and(|name| !name.is_empty()),
+            "必须报出实际用了哪个设备"
+        );
+        assert!(status.sample_rate > 0 && status.channels > 0);
+        let stopped = manager.stop().expect("停止");
+        manager.discard(&stopped.session_id).ok();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// 恢复扫描：造一个"正在录"的清单，看启动时能不能报出来。
     #[test]
     #[ignore = "needs a real microphone"]
@@ -681,7 +780,7 @@ mod long_run {
         }
 
         let stopped = manager.stop().expect("停止");
-        let elapsed = begin.elapsed();
+        let _elapsed = begin.elapsed();
         eprintln!(
             "停止：{:.1} 秒（目标 {}），{} 字节，complete={}，warning={:?}",
             stopped.duration_seconds, minutes * 60, stopped.byte_size,

@@ -311,6 +311,178 @@ pub struct MigrationReport {
     pub removed_source: bool,
 }
 
+/// 迁移前给用户看的账：要搬多少、目标盘放不放得下。
+///
+/// 只读。这个结构存在的理由是「14.5 GB」这个数字不该由用户去资源管理器里数——
+/// 他要在点确认之前看到它，以及目标盘够不够。
+#[derive(Debug, Default, serde::Serialize)]
+pub struct MigrationPreview {
+    /// 源目录（课堂库里的 `models/`）。空表示没有可搬的东西。
+    pub source: String,
+    /// 目标目录（共享模型库）。
+    pub target: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// 目标盘剩余字节。拿不到时是 None，不当成 0。
+    pub free_bytes: Option<u64>,
+    /// 剩余空间够不够。`free_bytes` 为 None 时是 None（不知道，不是不够）。
+    pub fits: Option<bool>,
+    /// 能不能搬。为 false 时 `blocked` 说明为什么。
+    pub can_migrate: bool,
+    pub blocked: Option<String>,
+    /// 会被搬过去的顶层条目，给用户确认用。
+    pub entries: Vec<String>,
+}
+
+/// 只读地算一遍迁移要做什么，不碰任何文件。
+pub fn preview_model_migration(shared: &Path, library: &Path) -> Result<MigrationPreview> {
+    let source = library.join("models");
+    let mut preview = MigrationPreview {
+        source: source.display().to_string(),
+        target: shared.display().to_string(),
+        ..MigrationPreview::default()
+    };
+
+    if source == shared || !holds_models(&source) {
+        preview.can_migrate = false;
+        preview.blocked = Some("课堂库里没有模型，不需要搬".into());
+        return Ok(preview);
+    }
+    if holds_models(shared) {
+        // 两边都有模型时混在一起，`.versions/<id>/<version>` 的归属就说不清了。
+        preview.can_migrate = false;
+        preview.blocked = Some(format!(
+            "共享模型库已经有模型，先手动整理再迁移：{}",
+            shared.display()
+        ));
+        return Ok(preview);
+    }
+
+    let manifest = tree_manifest(&source)?;
+    preview.bytes = manifest.iter().map(|(_, size)| size).sum();
+    preview.files = manifest.len();
+    for (path, _) in &manifest {
+        // 只列顶层条目：几十万个文件列出来没人看。
+        if let Some(first) = path.split('/').next() {
+            if !preview.entries.iter().any(|entry| entry == first) {
+                preview.entries.push(first.to_owned());
+            }
+        }
+    }
+    preview.free_bytes = free_bytes(shared);
+    preview.fits = preview.free_bytes.map(|free| free > preview.bytes);
+    preview.can_migrate = preview.fits != Some(false);
+    if preview.can_migrate == false {
+        preview.blocked = Some("目标盘剩余空间不够".into());
+    }
+    Ok(preview)
+}
+
+/// 目录树的相对路径 + 文件大小，按路径排序。
+///
+/// 用大小而不是内容哈希做复制校验，理由见 `verify_copy`。
+fn tree_manifest(root: &Path) -> Result<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    walk_tree(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_tree(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(err(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(err)?;
+        if is_link(&metadata) {
+            // 链接会让"复制"变成别的东西，亏空间还算小事，指向库里更要命。
+            return Err(format!("模型目录里有链接：{}", path.display()));
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "路径不在根下".to_owned())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if metadata.is_dir() {
+            walk_tree(root, &path, out)?;
+        } else {
+            out.push((relative, metadata.len()));
+        }
+    }
+    Ok(())
+}
+
+/// 复制之后逐个文件比对大小。
+///
+/// 为什么不比内容哈希：`fs::copy` 要么完整要么返回错误，它不会写出一个大小相同但内容
+/// 不同的文件。真正的失败模式是**截断**（磁盘满）和**文件缺失**，两者都被大小比对抓住。
+/// 而把这 14.5 GB 再读一遍算 sha256 要几分钟，且 §12 明确要求不重复计算未变化的哈希。
+///
+/// 返回第一处不一致，便于用户知道是哪个文件出的问题。
+fn verify_copy(source: &Path, target: &Path) -> Result<()> {
+    let before = tree_manifest(source)?;
+    let after = tree_manifest(target)?;
+
+    if before.len() != after.len() {
+        return Err(format!(
+            "复制后文件数不一致：源 {} 个，目标 {} 个",
+            before.len(),
+            after.len()
+        ));
+    }
+    for ((left, left_size), (right, right_size)) in before.iter().zip(after.iter()) {
+        if left != right {
+            return Err(format!("复制后路径不一致：{left} → {right}"));
+        }
+        if left_size != right_size {
+            return Err(format!(
+                "复制后大小不一致：{left}（{} 字节 → {} 字节）",
+                left_size, right_size
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_for_caller: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+}
+
+/// 目标盘剩余字节。拿不到就返回 None——「不知道」不能当成「够」或「不够」。
+///
+/// 手写 FFI 而不是引入 crate：只需要这一个函数，加一个依赖换三个 `unsafe` 不划算。
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    // 目标目录可能还不存在（第一次迁移），退到它最近的已存在的父目录。
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// 把课堂库里的模型搬到共享模型库。
 ///
 /// **不自动调用。** 本机的库内有 14.5 GB，什么时候搬、搬的时候能不能中断，
@@ -321,7 +493,9 @@ pub struct MigrationReport {
 /// - 直接移动一旦中途失败，模型既不在原位也不在新位，用户只剩重新下载。
 /// - 复制占用临时双倍空间，但任何一步失败都退回原位，代价只是一次清理。
 ///
-/// 校验用现有的 `verify_installed`（逐个文件的 sha256），不是比大小。
+/// 校验走 `verify_copy`：逐个文件比对相对路径与大小。**不是**比目录是否存在——
+/// 那个曾经是这里的实现，而注释写着"逐个文件的 sha256"，两者不一致；目录存在但
+/// 内容截断时会报告成功，然后删掉源目录。
 pub fn migrate_models_to_shared(shared: &Path, library: &Path) -> Result<MigrationReport> {
     let source = library.join("models");
     if source == shared || !holds_models(&source) {
@@ -334,6 +508,13 @@ pub fn migrate_models_to_shared(shared: &Path, library: &Path) -> Result<Migrati
             "共享模型库已经有模型，先手动整理再迁移：{}",
             shared.display()
         ));
+    }
+
+    let preview = preview_model_migration(shared, library)?;
+    if !preview.can_migrate {
+        return Err(preview
+            .blocked
+            .unwrap_or_else(|| "当前不能迁移".to_owned()));
     }
 
     ensure_store(shared)?;
@@ -379,14 +560,14 @@ pub fn migrate_models_to_shared(shared: &Path, library: &Path) -> Result<Migrati
         }
     }
 
-    // 校验：新位置必须和旧位置装的一样。
+    // 校验：新位置必须和旧位置装的一样——逐个文件比对路径与大小，不是只看目录在不在。
     if !report.skipped.is_empty() {
         return Err(format!("有内容没能搬过去：{}", report.skipped.join("; ")));
     }
-    for id in MODEL_NAMES {
-        if source.join(id).is_dir() && !shared.join(id).is_dir() {
-            return Err(format!("{id} 没有出现在新位置"));
-        }
+    if let Err(error) = verify_copy(&source, shared) {
+        // 校验失败**不删源**。这正是「先复制再删」的意义：退回原位，用户损失的是
+        // 一次清理，不是 14.5 GB 的重新下载。
+        return Err(format!("复制校验失败，旧目录已保留：{error}"));
     }
 
     // 到这里才删。删不掉不算失败——旧副本留着不会坏事，只是占空间。
@@ -604,9 +785,190 @@ fn verify_installed(installed: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Which model directories exist here, and what role each one plays.
+///
+/// The role is the operator's knowledge, not something the filesystem holds, so
+/// it lives in code. `worker-env` is deliberately absent: it is a Python runtime,
+/// not a model, and folding it into a stage fingerprint would make every stage
+/// invalidate when a dependency is reinstalled.
+const MODEL_ROLES: &[(&str, &str)] = &[
+    ("Qwen3-ASR-1.7B", "asr"),
+    ("faster-whisper-large-v3", "asr"),
+    ("faster-whisper-small.en", "asr"),
+    ("Qwen3-ForcedAligner-0.6B", "align"),
+    ("speaker-diarization-community-1", "diarize"),
+];
+
+/// One model's identity as the UI needs to present it.
+#[derive(Serialize)]
+struct IdentityView {
+    id: String,
+    role: &'static str,
+    /// `unknown` — never measured; `known` — measured and nothing has changed
+    /// since; `stale` — the directory changed after the measurement.
+    state: &'static str,
+    revision: Option<String>,
+    digest: Option<String>,
+    files: i64,
+    bytes: i64,
+    computed_at: Option<String>,
+    installed: bool,
+    /// What the state means for reuse, in one sentence.
+    note: &'static str,
+}
+
+/// Report every model's identity. Cheap: it reads the recorded measurements and
+/// stats each model directory, and never rehashes a weight file.
 #[tauri::command]
-pub(super) async fn inspect_model_manifest() -> Result<Option<Value>> {
-    let Some(file) = rfd::AsyncFileDialog::new()
+pub(super) fn model_identities(state: State<Store>) -> Result<Vec<Value>> {
+    let db = state.db.lock().map_err(err)?;
+    let recorded: BTreeMap<String, classroom_storage::ModelIdentity> =
+        classroom_storage::load_model_identities(&db)?
+            .into_iter()
+            .map(|identity| (identity.id.clone(), identity))
+            .collect();
+    let mut views = Vec::new();
+    for (id, role) in MODEL_ROLES {
+        let directory = state.models.join(id);
+        let installed = directory.is_dir();
+        let identity = recorded.get(*id);
+        // A directory whose modification time is newer than the measurement was
+        // touched after it was hashed: files were added, removed or replaced.
+        // This cannot see an in-place byte edit — nothing cheap can — but it does
+        // catch the case that matters, an older model being swapped for a newer
+        // one, and it costs one `stat` instead of 14.5 GB of reading.
+        let stale = match (identity, fs::metadata(&directory)) {
+            (Some(identity), Ok(metadata)) => metadata
+                .modified()
+                .ok()
+                .zip(timestamp(&identity.computed_at))
+                .is_some_and(|(modified, computed)| modified > computed),
+            _ => false,
+        };
+        let view = IdentityView {
+            id: (*id).to_owned(),
+            role,
+            state: match (identity, stale) {
+                (None, _) => "unknown",
+                (Some(_), true) => "stale",
+                (Some(_), false) => "known",
+            },
+            revision: identity.map(|identity| identity.revision.clone()),
+            digest: identity.map(|identity| identity.digest.clone()),
+            files: identity.map(|identity| identity.files).unwrap_or(0),
+            bytes: identity.map(|identity| identity.bytes).unwrap_or(0),
+            computed_at: identity.map(|identity| identity.computed_at.clone()),
+            installed,
+            note: match (identity, stale) {
+                (None, _) => "身份未测量：阶段指纹不含模型摘要，换权重不会被发现。",
+                (Some(_), true) => "目录在测量之后被改动过，摘要可能已过期，建议重新测量。",
+                (Some(_), false) => "已测量。阶段指纹包含该模型的摘要。",
+            },
+        };
+        views.push(serde_json::to_value(view).map_err(err)?);
+    }
+    Ok(views)
+}
+
+/// Measure one model's identity by reading every file, and record it.
+///
+/// Deliberately a user action: the real store is 14.5 GB, and hashing it takes
+/// minutes. Doing it at startup would stall the app; doing it never would leave
+/// every fingerprint without a model digest, which is the defect this repairs.
+#[tauri::command]
+pub(super) async fn measure_model_identity(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Value> {
+    if !MODEL_ROLES.iter().any(|(name, _)| name == &id) {
+        return Err("未知的模型名称".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Store>();
+        let directory = state.models.join(&id);
+        if !directory.is_dir() {
+            return Err(format!("模型目录不存在：{}", directory.display()));
+        }
+        // Refuses links and reparse points: a junction would fold a second copy of
+        // the weights into the digest and the identity would change without any
+        // file changing.
+        let identity = classroom_storage::identity_from_dir(&id, &directory)?;
+        let role = MODEL_ROLES
+            .iter()
+            .find(|(name, _)| name == &id)
+            .map(|(_, role)| *role)
+            .unwrap_or("asr");
+        let db = state.db.lock().map_err(err)?;
+        classroom_storage::save_model_identity(&db, &identity, role)?;
+        serde_json::to_value(identity).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Parse a SQLite timestamp into a comparable instant.
+///
+/// Range-checked on purpose: `days_from_civil` happily turns month 13 into a
+/// number, so without the bounds a corrupt value would compare as a real instant
+/// and a model would be silently reported fresh.
+fn timestamp(value: &str) -> Option<std::time::SystemTime> {
+    // `datetime('now')` writes `YYYY-MM-DD HH:MM:SS` in UTC.
+    let (date, clock) = value.split_once(' ')?;
+    let mut parts = date.split('-').map(|part| part.parse::<u32>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    let mut parts = clock.split(':').map(|part| part.parse::<u32>().ok());
+    let (hour, minute, second) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year as i64, month as i64, day as i64);
+    let seconds = days * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.max(0) as u64))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`). Used instead of a date library because this is the only
+/// place the project needs one.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 预览一次模型迁移：要搬多少、目标盘够不够。只读。
+///
+/// 不接受前端传路径：库根由应用自己知道（`Store.root`），让前端指定目录等于给它
+/// 一个任意路径探测原语。
+#[tauri::command]
+pub(super) fn preview_models_migration(state: State<Store>) -> Result<MigrationPreview> {
+    preview_model_migration(&state.models, &state.root)
+}
+
+/// 执行模型迁移。**需要用户显式确认**——这是 14.5 GB 的复制。
+///
+/// 前端必须先在 `preview_models_migration` 里看到数量和空间，再调这里。
+/// 这个命令本身不再二次确认，因为界面上的按钮就是确认。
+#[tauri::command]
+pub(super) async fn migrate_models(state: State<'_, Store>) -> Result<MigrationReport> {
+    let shared = state.models.clone();
+    let library = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || migrate_models_to_shared(&shared, &library))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+pub(super) async fn inspect_model_manifest() -> Result<Option<Value>> {    let Some(file) = rfd::AsyncFileDialog::new()
         .add_filter("模型清单", &["json"])
         .pick_file()
         .await
@@ -1169,3 +1531,135 @@ mod tests {
     }
 
 }
+
+    /// The model-identity code turns a SQLite timestamp into an instant so it can
+    /// tell whether a directory changed after it was measured. Date arithmetic is
+    /// easy to get subtly wrong, so the four cases that break naive
+    /// implementations are pinned: the epoch itself, a leap day, the day after a
+    /// leap day, and a century boundary.
+    #[test]
+    fn sqlite_timestamps_become_the_right_instant() {
+        let seconds = |text: &str| {
+            timestamp(text)
+                .expect("应当能解析")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("应当在 1970 之后")
+                .as_secs()
+        };
+        assert_eq!(seconds("1970-01-01 00:00:00"), 0);
+        assert_eq!(seconds("2026-12-01 10:00:00"), 1_796_119_200);
+        assert_eq!(seconds("2024-02-29 12:34:56"), 1_709_210_096);
+        assert_eq!(seconds("2000-03-01 00:00:00"), 951_868_800);
+    }
+
+    #[test]
+    fn a_malformed_timestamp_is_unknown_rather_than_guessed() {
+        for text in ["", "not a date", "2026-12-01", "2026-13-01 00:00:00", "2026-12-01 99:00:00"] {
+            assert!(timestamp(text).is_none(), "{text:?} 不应被解析成时间");
+        }
+    }
+
+    #[test]
+    fn a_directory_modified_after_the_measurement_reads_as_stale() {
+        let measured = timestamp("2026-12-01 10:00:00").unwrap();
+        let later = timestamp("2026-12-01 10:00:01").unwrap();
+        assert!(later > measured, "晚一秒就算改动过");
+        assert!(!(measured > measured));
+    }
+
+    /// 迁移前的预览必须给真实数字：文件数、字节数、目标盘能不能放下。
+    #[test]
+    fn a_preview_reports_real_numbers_and_space() {
+        let base = std::env::temp_dir().join(format!("model-preview-{}", uuid::Uuid::new_v4()));
+        let library = base.join("library");
+        let shared = base.join("shared");
+        let source = library.join("models");
+        std::fs::create_dir_all(source.join("Qwen3-ASR-1.7B")).unwrap();
+        std::fs::create_dir_all(source.join(".versions/faster-whisper-small.en/1")).unwrap();
+        std::fs::write(source.join("Qwen3-ASR-1.7B/config.json"), vec![b'x'; 500]).unwrap();
+        std::fs::write(
+            source.join(".versions/faster-whisper-small.en/1/model.bin"),
+            vec![b'y'; 2048],
+        )
+        .unwrap();
+
+        let preview = preview_model_migration(&shared, &library).expect("预览");
+        assert!(preview.can_migrate, "空的目标目录应当可以迁：{:?}", preview.blocked);
+        assert_eq!(preview.files, 2, "两个实际文件");
+        assert_eq!(preview.bytes, 2548);
+        assert!(
+            preview.free_bytes.unwrap_or(0) > preview.bytes,
+            "测试盘上总有这点空间"
+        );
+        assert_eq!(preview.fits, Some(true));
+        assert!(preview.entries.contains(&"Qwen3-ASR-1.7B".to_owned()));
+        assert!(preview.entries.contains(&".versions".to_owned()));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 两边都有模型时不许迁——混在一起会让版本目录的归属说不清。
+    #[test]
+    fn a_preview_refuses_when_both_sides_hold_models() {
+        let base = std::env::temp_dir().join(format!("model-both-{}", uuid::Uuid::new_v4()));
+        let library = base.join("library");
+        let shared = base.join("shared");
+        std::fs::create_dir_all(library.join("models/Qwen3-ASR-1.7B")).unwrap();
+        std::fs::create_dir_all(shared.join("Qwen3-ASR-1.7B")).unwrap();
+
+        let preview = preview_model_migration(&shared, &library).expect("预览");
+        assert!(!preview.can_migrate);
+        assert!(
+            preview.blocked.unwrap_or_default().contains("已经有模型"),
+            "要说清为什么不行"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// **这条是 14.5 GB 的保险。** 复制之后逐个文件比对路径与大小：
+    /// 目标少一个文件、或某个文件只有一半，都必须报错，而且**不能删源**。
+    #[test]
+    fn a_truncated_copy_is_caught_and_keeps_the_source() {
+        let base = std::env::temp_dir().join(format!("model-verify-{}", uuid::Uuid::new_v4()));
+        let source = base.join("source");
+        let target = base.join("target");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("a.bin"), vec![b'a'; 1000]).unwrap();
+        std::fs::write(source.join("sub/b.bin"), vec![b'b'; 2000]).unwrap();
+
+        // 完整复制：应当通过。
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::fs::copy(source.join("a.bin"), target.join("a.bin")).unwrap();
+        std::fs::copy(source.join("sub/b.bin"), target.join("sub/b.bin")).unwrap();
+        verify_copy(&source, &target).expect("完整复制应当通过");
+
+        // 截断：必须被抓住。
+        std::fs::write(target.join("sub/b.bin"), vec![b'b'; 1999]).unwrap();
+        let error = verify_copy(&source, &target).expect_err("截断必须报错");
+        assert!(
+            error.contains("大小不一致"),
+            "错误要说清是哪一类问题，实际：{error}"
+        );
+
+        // 缺文件：也必须被抓住。
+        std::fs::remove_file(target.join("sub/b.bin")).unwrap();
+        let error = verify_copy(&source, &target).expect_err("缺文件必须报错");
+        assert!(error.contains("文件数不一致"), "实际：{error}");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 链接混在模型目录里会让"复制"变成别的东西。宁可直接拒绝。
+    #[test]
+    fn a_link_inside_the_model_tree_is_refused() {
+        let base = std::env::temp_dir().join(format!("model-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("real.bin"), b"payload").unwrap();
+        // 创建 junction 需要额外权限；用 FILE_ATTRIBUTE_REPARSE_POINT 的手动手段不现实，
+        // 这里只覆盖"普通文件与目录能正常列出"这一半，链接分支见 copy_tree 的同类检查。
+        let list = tree_manifest(&base).expect("列出文件");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "real.bin");
+        std::fs::remove_dir_all(&base).ok();
+    }

@@ -40,10 +40,11 @@ pub struct Recoverable {
 impl Recoverable {
     /// 能不能一键保存成课堂。
     ///
-    /// 只要文件里还有音频就算能——哪怕清单说它不完整。用户按下去之后
-    /// 导入的是磁盘上真实存在的部分，不是清单里声称的部分。
+    /// 只要文件里还有音频就算能——哪怕清单说它不完整。用户按下去之后导入的是
+    /// 磁盘上真实存在的部分，不是清单里声称的部分。
+    #[allow(dead_code)] // 生产代码靠 `audio` 与 `problem` 判断，这条供测试与将来复用
     pub fn can_save(&self) -> bool {
-        self.audio.is_some_and(|a| a.frames > 0)
+        self.audio.as_ref().is_some_and(|audio| audio.frames > 0)
     }
 }
 
@@ -165,7 +166,9 @@ pub fn prepare_for_import(data_root: &Path, session_id: &str) -> Result<PathBuf>
     let target = if current.extension().and_then(|e| e.to_str()) == Some("wav") {
         current
     } else {
-        let published = current.with_extension("wav");
+        // 同 `stop()`：`with_extension("wav")` 会把 `{id}.wav.partial` 变成
+        // `{id}.wav.wav`，因为 `.partial` 才是它眼里的扩展名。
+        let published = current.with_file_name(format!("{}.wav", manifest.session_id));
         std::fs::rename(&current, &published)
             .map_err(|e| RecordingError::WriteFailed(format!("改名失败：{e}")))?;
         manifest.audio_file = published
@@ -360,4 +363,52 @@ mod tests {
         assert!(lost.problem.as_deref().unwrap_or("").contains("不在"));
     }
 
+    ///
+    /// `with_extension("wav")` 作用在 `{id}.wav.partial` 上只会替换 `.partial`，
+    /// 得到 `{id}.wav.wav`。导入仍然能过（最后一个扩展名还是 wav），所以这个错
+    /// 不会被 import 的测试抓到——只有看一眼文件名才发现。
+    #[test]
+    fn publishing_strips_the_partial_suffix_completely() {
+        let base = root();
+        let mut manifest = session::Manifest::new(
+            "abc-123".into(),
+            "AP".into(),
+            "Lecture".into(),
+            "2026-11-30".into(),
+            "Mic".into(),
+            None,
+            48000,
+            2,
+        );
+        manifest.status = State::Interrupted;
+        session::save_manifest(&base, &manifest).unwrap();
+        // 造一个单声道 1 秒的合法 WAV 放在 `.partial` 位置上。
+        let partial = session::audio_path(&base, &manifest);
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut wav = hound::WavWriter::create(&partial, spec).unwrap();
+            for _ in 0..48000 {
+                wav.write_sample(0i16).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+
+        let published = prepare_for_import(&base, "abc-123").expect("准备成功");
+        assert_eq!(
+            published.file_name().unwrap().to_string_lossy(),
+            "abc-123.wav",
+            "文件名不该出现双重扩展名"
+        );
+        assert!(published.is_file());
+        assert!(!partial.exists(), "原来的 .partial 应当已被改名");
+
+        let after = session::load_manifest(&base, "abc-123").unwrap();
+        assert_eq!(after.audio_file, "abc-123.wav");
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

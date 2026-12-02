@@ -10,7 +10,7 @@
 //! 让录音模块去拿数据库连接会把两个模块耦死；在命令层做这一步，录音模块可以
 //! 完全不知道 SQLite 的存在。
 
-use super::error::{RecordingError, Result};
+use super::error::RecordingError;
 use super::capture::{DeviceInfo, Permission};
 use super::{session, StartRequest, StopResult, RecordingStatus};
 use crate::Store;
@@ -39,6 +39,15 @@ pub fn recording_status(store: tauri::State<Store>) -> RecordingStatus {
     store.recording.status()
 }
 
+/// 最近一段时间的波形。前端按自己的帧率拉，后端不推。
+///
+/// 只回振幅，不回 PCM：任务书禁止把原始音频送进 IPC，而且 256 个 u32 的序列化
+/// 成本是每帧两三千字节，比一路音频流小四个数量级。
+#[tauri::command]
+pub fn recording_waveform(store: tauri::State<Store>) -> super::WaveformSnapshot {
+    store.recording.waveform()
+}
+
 #[tauri::command]
 pub fn recording_start(
     store: tauri::State<Store>,
@@ -48,8 +57,14 @@ pub fn recording_start(
 }
 
 #[tauri::command]
-pub fn recording_stop(store: tauri::State<Store>) -> CommandResult<StopResult> {
-    store.recording.stop().map_err(text)
+pub fn recording_stop(
+    app: tauri::AppHandle,
+    store: tauri::State<Store>,
+) -> CommandResult<StopResult> {
+    let result = store.recording.stop().map_err(text)?;
+    // 命令的返回值只到发起调用的那个窗口；事件让别的页面也知道录完了。
+    super::monitor::completed(&app, &result);
+    Ok(result)
 }
 
 /// 启动时扫描到、或由前端主动查询的可恢复录音。

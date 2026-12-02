@@ -682,22 +682,105 @@ figure img {
   line-height: 1.55;
 }
 
-/* 恢复区：先于新录音出现，因为它是"上次没做完的事"。 */
-.recording-recovery {
-  padding: 16px 18px;
+/* 恢复提示：一行，默认收起。
+   它曾经是一整块面板压在最上面，把「开始录音」挤出视口——今天要录的课比上次的
+   残留更重要，所以这里只留一条提示，处理是展开后的事。 */
+.recovery-notice {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  padding: 0 16px;
+}
+
+/* 全局 `summary { width: fit-content }` 是给行内折叠用的；这两处摘要必须是整行，
+   否则焦点环只围住文字宽度，看起来像卡片被切了一块。 */
+.recovery-notice > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 12px 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+/* 自带的三角被去掉后必须补一个：没有指示器的折叠头看起来就是一行普通文字，
+   用户不会想到能点。 */
+.recovery-notice > summary::before,
+.recording-more > summary::before {
+  content: "";
+  flex: none;
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  opacity: 0.6;
+  transition: transform 150ms ease;
+}
+
+.recovery-notice[open] > summary::before,
+.recording-more[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.recovery-notice > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* 全局 `summary:focus` 用 `outline-offset: 2px`，在卡片里会画出一圈像"第二层边框"
+   的框。这里改成内嵌高亮：贴合卡片内侧，不产生新的视觉层。 */
+.recovery-notice > summary:focus,
+.recovery-notice > summary:focus-visible {
+  outline: none;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--blue) 40%, transparent);
+}
+
+.recovery-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex: none;
+}
+
+.recovery-hint {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.recovery-notice[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
+
+.recovery-notice[open] .recovery-hint {
+  visibility: hidden;
+}
+
+.recovery-notice > p {
+  margin: 12px 0;
+}
+
+.recovery-notice {
+  display: flex;
+  flex-direction: column;
+}
+
+.recovery-notice .recovery-row:last-of-type {
+  padding-bottom: 14px;
+}
+
+/* 旧的整块容器：只在没有行分隔时还需要一点点内边距。 */
+.recording-recovery {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.recording-recovery h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
 }
 
 .recovery-row {
@@ -709,7 +792,14 @@ figure img {
   border-top: 1px solid var(--line);
 }
 
-.recovery-row > div {
+.recovery-notice[open] .recovery-row:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+
+/* 文字列竖排；按钮列横排。`:not(.recovery-actions)` 是必需的：按钮也是
+   `.recovery-row > div`，被这条规则压成竖排之后两个按钮才上下堆着。 */
+.recovery-row > div:not(.recovery-actions) {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -787,6 +877,58 @@ figure img {
 .result-actions {
   display: flex;
   gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* 丢弃是这里唯一不可逆的动作，但它也不该和「创建课堂」一样显眼。
+   做成文字级按钮：找得到，但不会误点。 */
+.quiet-danger {
+  background: none;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-family: inherit;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  margin-left: auto;
+}
+
+.quiet-danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--line);
+}
+
+.quiet-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.quiet-danger:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+/* 两次点击的第二次：两个按钮同时出现，取消和删除都在，没有看不见的倒计时。 */
+.discard-confirm {
+  display: inline-flex;
+  gap: 8px;
+}
+
+.discard-confirm button.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 500;
+}
+
+.discard-confirm button.danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.result-discard {
+  margin-left: auto;
 }
 
 /* 待录表单 */
@@ -796,38 +938,104 @@ figure img {
   gap: 18px;
 }
 
+/* 主体字段两列；次要设置收进 details。 */
 .recording-form {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 14px;
 }
 
-.recording-form label {
+.recording-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
-.recording-form label > span {
+.recording-field > span {
   color: var(--muted);
   font-size: 12px;
 }
 
-.recording-form input,
-.recording-form select {
-  padding: 8px 10px;
+.recording-field input,
+.recording-field select {
+  padding: 9px 11px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--surface);
   color: var(--ink);
   font-size: 14px;
   font-family: inherit;
+  min-width: 0;
 }
 
-.recording-form input:focus-visible,
-.recording-form select:focus-visible {
+.recording-field input:focus-visible,
+.recording-field select:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: 1px;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.field-hint-warn {
+  color: var(--danger);
+  margin: 0;
+}
+
+/* 日期与麦克风：默认收起，摘要里直接显示当前值，不必展开就知道用的是哪个。 */
+.recording-more {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  padding: 0 14px;
+}
+
+.recording-more > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 覆盖全局 `summary { width: fit-content }`：这一行要撑满卡片。 */
+  width: 100%;
+  padding: 10px 0;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.recording-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.recording-more > summary:focus,
+.recording-more > summary:focus-visible {
+  outline: none;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--blue) 40%, transparent);
+}
+
+.recording-more-value {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  font-size: 12.5px;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-more[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
+
+.recording-more[open] .recording-form {
+  padding: 14px 0;
 }
 
 /* 电平 */
@@ -841,12 +1049,50 @@ figure img {
   gap: 10px;
 }
 
+/* 待录时这条只是"麦克风有没有反应"，占地要小；录音中它是这一屏的主视觉。 */
+.recording-meter-block.is-idle {
+  padding: 12px 16px;
+  gap: 8px;
+  background: transparent;
+  border-color: var(--line);
+}
+
+.recording-meter-block.is-idle .meter {
+  height: 5px;
+}
+
+.recording-meter-block.is-idle .meter-clock {
+  font-size: 13px;
+  color: var(--muted);
+}
+
 .meter-head {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  gap: 16px;
   font-size: 13px;
   color: var(--muted);
+}
+
+.meter-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.meter-context {
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recording-meter-block.is-live .meter-label {
+  color: var(--ink);
+  font-weight: 500;
 }
 
 .meter-clock {
@@ -854,6 +1100,22 @@ figure img {
   font-variant-numeric: tabular-nums;
   color: var(--ink);
   letter-spacing: -0.01em;
+}
+
+/* 录音中把计时器做成这一屏最大的数字：用户抬头看的就是"录了多久"。 */
+.recording-meter-block.is-live .meter-clock {
+  font-size: 38px;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.meter-caution {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--danger);
 }
 
 .meter {
@@ -908,24 +1170,28 @@ figure img {
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  padding: 10px 20px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
+  padding: 11px 22px;
+  border-radius: 8px;
+  border: 1px solid var(--ink);
+  background: var(--ink);
+  color: var(--canvas);
   font-size: 14px;
+  font-weight: 500;
   font-family: inherit;
   cursor: pointer;
   transition: background var(--dur) ease, border-color var(--dur) ease;
 }
 
-.record-start {
-  background: var(--ink);
-  color: var(--canvas);
-  border-color: var(--ink);
-}
-
-.record-start:disabled {
+.record-start:disabled,
+.record-stop:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.record-start:focus-visible,
+.record-stop:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
 }
 
 .record-dot {
@@ -935,15 +1201,14 @@ figure img {
   background: var(--danger);
 }
 
-.record-stop {
+/* 停止是正常动作，不是破坏性动作：红色填充会让人以为要丢东西。
+   用方块图标表达"停止"，按钮本身保持墨色——和「开始录音」同一个位置、同一级权重，
+   切换时按钮不会跳。 */
+.record-square {
+  width: 8px;
+  height: 8px;
+  border-radius: 1px;
   background: var(--danger);
-  color: #fff;
-  border-color: var(--danger);
-}
-
-.record-stop:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .recording-state {
@@ -1009,4 +1274,141 @@ figure img {
   font-size: 10px;
   line-height: 1.4;
   vertical-align: 1px;
+}
+
+/* 课堂内容全文搜索：结果里最要紧的是「哪节课、哪个位置、原文片段」。 */
+.content-search {
+  margin: 28px 0;
+  padding: 20px 22px;
+  border: 1px solid var(--line, #e6e4de);
+  border-radius: 14px;
+  background: var(--surface-muted, #faf9f6);
+}
+.content-search h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.content-search label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink-muted, #6b6862);
+}
+.content-search input[type="search"] {
+  font-size: 14px;
+  padding: 9px 12px;
+}
+.content-search-meta {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  color: var(--ink-muted, #6b6862);
+}
+.content-search ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.content-search li {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.content-search-snippet {
+  margin-top: 2px;
+  color: var(--ink-muted, #6b6862);
+  font-size: 12.5px;
+}
+.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+/* 录音中关窗口的拦截提示。
+   固定在顶部：用户可能在任何页面尝试关闭，提示不能跟着页面走。 */
+.exit-guard {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 20px;
+  margin-bottom: 18px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.exit-guard-body {
+  min-width: 0;
+}
+
+.exit-guard h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.exit-guard p {
+  margin: 0 0 4px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.exit-guard p strong {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.exit-guard-note {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.exit-guard-error {
+  color: var(--danger);
+}
+
+.exit-guard-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+  align-items: center;
+}
+
+/* 实时波形。深炭灰底、细竖线、中心线对称——不是进度条，也不是音量柱。 */
+.waveform-canvas {
+  display: block;
+  width: 100%;
+  border-radius: 6px;
+  background: #242424;
+}
+
+/* 待录时说明"这里会出现什么"，而不画一条 0% 的横条假装是电平。 */
+.meter-idle-note {
+  margin: 0;
+  padding: 14px 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.recording-meter-block.is-idle {
+  padding: 12px 16px;
+  gap: 8px;
+}
+
+/* 录音中波形占满宽度，去掉旧的 8px 轨道留白。 */
+.recording-meter-block.is-live .waveform-canvas {
+  margin: 2px 0 4px;
 }

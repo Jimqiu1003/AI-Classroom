@@ -226,3 +226,54 @@ fn an_orphan_audio_file_is_left_alone() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// 导入失败时，源文件和清单**一个都不能少**（任务书 §7.4）。
+///
+/// 这是这份代码里最贵的一条不变量：录音是用户再也录不出来的东西，而课堂可以
+/// 重建。所以失败路径必须保留原件，让用户能重试。
+///
+/// 用一个只读连接让存储层在写 `lessons` 时失败——这是真实会发生的失败（磁盘只读、
+/// 库被别的进程锁住、权限问题），不是构造出来的假错误。
+#[test]
+fn a_failed_import_keeps_the_recording_on_disk() {
+    let (root, db) = fixture_root();
+    let manifest = seed_recording(&root, "Keep me", 1);
+    let audio = session::audio_path(&root, &manifest);
+    let before = std::fs::metadata(&audio).expect("音频存在").len();
+    drop(db);
+
+    // 只读打开：任何写入都会失败。
+    let mut read_only = Connection::open_with_flags(
+        root.join("classroom.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("只读打开");
+    let failure = classroom_storage::import_files(
+        &root,
+        &mut read_only,
+        None,
+        manifest.course.clone(),
+        manifest.title.clone(),
+        manifest.date.clone(),
+        classroom_storage::Sources::Link(vec![audio.clone()]),
+    );
+    assert!(failure.is_err(), "只读库上导入应当失败");
+
+    // 关键断言：失败之后原始音频与清单都还在，大小一点没变。
+    assert!(audio.is_file(), "导入失败后原始录音必须保留");
+    assert_eq!(
+        std::fs::metadata(&audio).unwrap().len(),
+        before,
+        "原始录音不该被改动"
+    );
+    assert!(
+        session::manifest_path(&root, &manifest.session_id).is_file(),
+        "清单也必须保留，否则这条录音再也找不回来"
+    );
+
+    // 而且它还能被重新读出来——保留一个读不出的文件等于没保留。
+    let reader = hound::WavReader::open(&audio).expect("原始录音仍然可读");
+    assert!(reader.len() > 0);
+
+    std::fs::remove_dir_all(&root).ok();
+}

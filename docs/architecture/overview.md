@@ -38,6 +38,8 @@ flowchart TD
 - SQLite 访问、任务持久化、阶段状态和恢复。
 - 启动/管理 Python Worker，校验其输入输出。
 - 将任务进度和结果安全地通知前端。
+- **原生录音**：设备枚举、PCM 采集、流式 WAV 写入、崩溃恢复（见 `native-recording-adr.md`）。
+  录音全程不依赖 AI 侧任何组件——不调 ASR、不调 LLM、不占 GPU、不等 Worker。
 
 ### Python AI Worker
 - 音频解码/切片和 ASR。
@@ -63,6 +65,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
+    M["麦克风录音"] --> N["recording-staging/<br/>.wav + .json"]
+    N --> B
     A["导入音频 / 可选课件"] --> B["文件校验、Hash、元数据"]
     B --> C["创建持久化 Job"]
     C --> D["音频标准化与分段"]
@@ -79,6 +83,10 @@ flowchart TD
     S --> T["来源校验与人工确认"]
     T --> U["双语 AI笔记 / 任务"]
 ```
+
+录音走的是和导入**完全相同**的入口：录音产出的是一个校验合格的 WAV，之后由
+`classroom_storage::import_files` 建课堂。录音模块不认识 Job Scheduler，也不碰
+Schema——它到"一个文件"为止。
 
 具体模型顺序、切片策略、采样率和上下文重叠属于实现参数，必须通过真实录音测试确定。不得在图中把候选模型视为已通过验收。
 

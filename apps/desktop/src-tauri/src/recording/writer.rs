@@ -13,7 +13,6 @@
 //!    固定大小的环。
 
 use super::error::{RecordingError, Result};
-use super::session::Manifest;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -56,6 +55,20 @@ impl WriterControl {
     }
 }
 
+/// 检查点要顺带更新的那条 Manifest。
+///
+/// 任务书 §5.4 给的检查点顺序是「写完帧 → 更新头 → flush → **更新 Manifest** →
+/// 更新进度」。前四步里前三步只有写线程知道，所以它得知道该记在哪。
+///
+/// 以前这里只有一个没人调用的 `checkpoint_manifest`，于是清单在整个录音过程中
+/// 一直是 `captured_frames: 0`。崩溃恢复靠"清单帧数 vs 文件里的帧数"判断丢了多少，
+/// 记 0 会让每一次崩溃都被报成"文件比清单长了几分钟"，那条提示就没有意义了。
+#[derive(Debug, Clone)]
+pub struct CheckpointTarget {
+    pub data_root: PathBuf,
+    pub session_id: String,
+}
+
 /// 启动写线程。
 ///
 /// `consumer` 是 rtrb 的消费端；sink 那边持有生产端。`channels` 与 `sample_rate`
@@ -66,10 +79,31 @@ pub fn spawn(
     channels: u16,
     mut consumer: rtrb::Consumer<f32>,
     control: WriterControl,
+    checkpoint: Option<CheckpointTarget>,
 ) -> std::io::Result<std::thread::JoinHandle<Result<WriterStats>>> {
-    std::thread::Builder::new()
-        .name("recording-writer".into())
-        .spawn(move || write_loop(&path, sample_rate, channels, &mut consumer, &control))
+    std::thread::Builder::new().name("recording-writer".into()).spawn(move || {
+        write_loop(&path, sample_rate, channels, &mut consumer, &control, checkpoint.as_ref())
+    })
+}
+
+/// 读一遍清单、只改检查点那两个字段、原子写回。
+///
+/// 失败不算录音失败：这条记录的价值在于崩溃后能解释清楚发生了什么，而 WAV 本身
+/// 已经在同一时刻被 flush 过。写不进去只意味着恢复时少一点线索。
+fn write_checkpoint(target: &CheckpointTarget, frames: u64) {
+    let Ok(mut manifest) =
+        super::session::load_manifest(&target.data_root, &target.session_id)
+    else {
+        return;
+    };
+    // 已经被别处推进过状态（用户停止、导入）就别往回写，否则会把 `completed`
+    // 覆盖成 `recording`，下次启动又冒出一条"未收尾"。
+    if manifest.status != super::session::State::Recording {
+        return;
+    }
+    manifest.captured_frames = frames;
+    manifest.last_checkpoint_at = Some(now_iso());
+    let _ = super::session::save_manifest(&target.data_root, &manifest);
 }
 
 fn write_loop(
@@ -78,6 +112,7 @@ fn write_loop(
     channels: u16,
     consumer: &mut rtrb::Consumer<f32>,
     control: &WriterControl,
+    checkpoint: Option<&CheckpointTarget>,
 ) -> Result<WriterStats> {
     let spec = hound::WavSpec {
         channels,
@@ -114,6 +149,11 @@ fn write_loop(
                         .map_err(|e| RecordingError::WriteFailed(format!("检查点失败：{e}")))?;
                     checkpoints += 1;
                     last_checkpoint = Instant::now();
+                    // flush 之后才更新清单。反过来会让清单先声称"写到这里了"，
+                    // 而磁盘上其实还没有——顺序就是语义。
+                    if let Some(target) = checkpoint {
+                        write_checkpoint(target, samples_written / frame_width.max(1));
+                    }
                 }
             }
             Err(_) => {
@@ -146,17 +186,6 @@ fn write_loop(
     })
 }
 
-/// 把检查点信息写进 Manifest。调用方在拿到 `control.frames()` 之后调。
-pub fn checkpoint_manifest(
-    data_root: &Path,
-    manifest: &mut Manifest,
-    control: &WriterControl,
-) -> Result<()> {
-    manifest.captured_frames = control.frames();
-    manifest.last_checkpoint_at = Some(now_iso());
-    super::session::save_manifest(data_root, manifest)
-}
-
 fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -181,7 +210,7 @@ mod tests {
         let path = temp_wav();
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(8192);
         let control = WriterControl::default();
-        let handle = spawn(path.clone(), 48000, 2, consumer, control.clone()).unwrap();
+        let handle = spawn(path.clone(), 48000, 2, consumer, control.clone(), None).unwrap();
 
         let mut producer = producer;
         for i in 0..4800 {
@@ -260,7 +289,7 @@ mod tests {
         let path = temp_wav();
         let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(4800); // 50ms
         let control = WriterControl::default();
-        let handle = spawn(path.clone(), 48000, 1, consumer, control.clone()).unwrap();
+        let handle = spawn(path.clone(), 48000, 1, consumer, control.clone(), None).unwrap();
 
         // 10 秒的单声道音频，分块推。环很小，写线程跟不上就会 push 失败。
         let total = 480_000usize;
@@ -285,3 +314,74 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
+
+    /// 检查点要真的把帧数写进清单（任务书 §5.4 的第四步）。
+    ///
+    /// 以前这一步没有调用点，清单在整个录音过程中一直是 `captured_frames: 0`。
+    /// 后果不是数据丢失，是**误报**：崩溃恢复拿"清单帧数"和"文件帧数"比，记 0
+    /// 会让每一次崩溃都显示"文件比清单长了几十分钟"。
+    #[test]
+    fn a_checkpoint_records_the_frame_count_in_the_manifest() {
+        let dir = std::env::temp_dir().join(format!("rec-writer-cp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = crate::recording::session::Manifest::new(
+            "s1".into(),
+            "AP".into(),
+            "Lecture".into(),
+            "2026-11-30".into(),
+            "Mic".into(),
+            None,
+            48000,
+            2,
+        );
+        manifest.status = crate::recording::session::State::Recording;
+        crate::recording::session::save_manifest(&dir, &manifest).unwrap();
+
+        let target = CheckpointTarget {
+            data_root: dir.clone(),
+            session_id: "s1".into(),
+        };
+        write_checkpoint(&target, 480_000);
+
+        let after = crate::recording::session::load_manifest(&dir, "s1").unwrap();
+        assert_eq!(after.captured_frames, 480_000, "帧数要落进清单");
+        assert!(after.last_checkpoint_at.is_some(), "要记下检查点时间");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 状态已经被推进过就不许往回写。否则停止之后的一次迟到检查点会把
+    /// `completed` 改回 `recording`，下次启动又冒出一条"未收尾"。
+    #[test]
+    fn a_late_checkpoint_does_not_reopen_a_finished_recording() {
+        let dir = std::env::temp_dir().join(format!("rec-writer-late-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = crate::recording::session::Manifest::new(
+            "s2".into(),
+            "AP".into(),
+            "Lecture".into(),
+            "2026-11-30".into(),
+            "Mic".into(),
+            None,
+            48000,
+            2,
+        );
+        manifest.status = crate::recording::session::State::Completed;
+        crate::recording::session::save_manifest(&dir, &manifest).unwrap();
+
+        let target = CheckpointTarget {
+            data_root: dir.clone(),
+            session_id: "s2".into(),
+        };
+        write_checkpoint(&target, 999);
+
+        let after = crate::recording::session::load_manifest(&dir, "s2").unwrap();
+        assert_eq!(
+            after.status,
+            crate::recording::session::State::Completed,
+            "已完成的状态不能被检查点改回"
+        );
+        assert_ne!(after.captured_frames, 999, "也不该写入帧数");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }

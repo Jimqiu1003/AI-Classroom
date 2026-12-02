@@ -31,6 +31,10 @@ impl State {
     }
 
     /// 这个状态下磁盘上的音频是否可能仍然有用。
+    ///
+    /// 当前没有调用点：`scan` 直接按 `Recording`/`Preparing` 筛。保留是因为它
+    /// 表达的是状态机的性质，而不是某处的实现细节。
+    #[allow(dead_code)]
     pub fn may_hold_audio(self) -> bool {
         matches!(
             self,
@@ -114,6 +118,7 @@ impl Manifest {
     /// 这份录音是否可以当作完整结果导入。
     ///
     /// 丢帧过的录音**不能**——任务书明确要求「不允许把存在丢帧的录音显示为完整成功」。
+    #[allow(dead_code)]
     pub fn is_complete(&self) -> bool {
         self.dropped_frames == 0 && self.captured_frames > 0
     }

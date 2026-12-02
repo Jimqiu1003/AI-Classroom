@@ -208,16 +208,21 @@ fn enabled(db: &Connection) -> Result<bool> {
 
 /// 数据库里所有被引用的 sha256。
 ///
-/// 三处来源缺一不可：只查 `assets.current_sha` 会把历史版本当成孤儿删掉。
+/// 四处来源缺一不可：只查 `assets.current_sha` 会把历史版本当成孤儿删掉。
 fn referenced_sha(db: &Connection) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     // 表名 + 列名成对写清楚。之前这里写的是 `SELECT sha256 FROM backup_objects`，
     // 而那一列实际叫 `object_sha`；下面又把准备失败静默跳过，于是这条引用来源
     // **从未生效**——备份里独有的对象会被当成孤儿。
+    //
+    // `artifacts.source_sha` 是第四处：一份笔记可能由某个素材派生，素材又已经从
+    // 课堂上移除。只把它记在产物上、却不在这里算引用，等于 GC 会删掉一份仍在
+    // 被引用的原件。
     let sources = [
         ("assets", "current_sha"),
         ("asset_versions", "object_sha"),
         ("backup_objects", "object_sha"),
+        ("artifacts", "source_sha"),
     ];
     for (table, column) in sources {
         // 只容忍「这张表还不存在」（未迁移的库）。表在但列写错，必须报出来，
@@ -478,6 +483,71 @@ mod tests {
         assert_eq!(report.orphans.len(), 1, "A1 被引用，只有 A2 是孤儿");
         assert!(report.orphans[0].path.ends_with("A2.mp3"));
         assert_eq!(report.bytes_reclaimable, 70);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 产物是第四个引用来源。一份笔记由某个素材派生，素材本身可能已经从课堂上
+    /// 移除——只看 `assets` 与 `asset_versions` 会把它当孤儿删掉，而产物仍然
+    /// 指着那份原件。
+    #[test]
+    fn an_object_only_an_artifact_points_at_is_not_an_orphan() {
+        let root = scratch();
+        let db = library(&root);
+        let derived_from = "c".repeat(64);
+        plant_object(&root, &derived_from);
+
+        db.execute("INSERT INTO libraries(id,name,root_path) VALUES('lib','L','C:/x')", []).unwrap();
+        // The object exists on disk and is registered, but no asset points at it any
+        // more — the lesson was removed while the note derived from it stayed.
+        db.execute(
+            "INSERT INTO objects(sha256,byte_size,media_kind) VALUES(?1,100,'audio')",
+            [&derived_from],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO artifacts(id, library_id, kind, source_sha, path)
+             VALUES(?1, 'lib', 'asset-1/notes', ?2, 'derived/artifacts/x.json')",
+            rusqlite::params!["f".repeat(64), derived_from],
+        )
+        .unwrap();
+
+        let report = scan(&root, &db, false).expect("scan");
+        assert_eq!(
+            report.orphans.len(),
+            0,
+            "产物派生自的原件仍然被引用，不能当孤儿：{:?}",
+            report.orphans.iter().map(|o| &o.path).collect::<Vec<_>>()
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// `derived/` 不在回收范围内，这条测试把它钉住。
+    ///
+    /// 产物一旦被删，产物索引里就留下一行指向不存在文件的记录，恢复和导出都会
+    /// 跟着断。回收 `derived/` 需要先有"按引用计数删除"的设计，那还没做，
+    /// 所以现在必须是一个文件都不碰。
+    #[test]
+    fn nothing_under_derived_is_ever_scanned_for_collection() {
+        let root = scratch();
+        let db = library(&root);
+        let artifact = root.join("derived/artifacts").join(format!("{}.json", "d".repeat(64)));
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"{}").unwrap();
+        let preview = root.join("derived/visual-analysis/page-1.png");
+        fs::create_dir_all(preview.parent().unwrap()).unwrap();
+        fs::write(&preview, b"png").unwrap();
+
+        let report = scan(&root, &db, true).expect("scan");
+        assert!(
+            report.orphans.is_empty(),
+            "derived 下的文件不该出现在回收清单里：{:?}",
+            report.orphans.iter().map(|o| &o.path).collect::<Vec<_>>()
+        );
+        assert!(artifact.is_file(), "scan 不得删除产物");
+        assert!(preview.is_file(), "scan 不得删除预览图");
+        assert_eq!(report.bytes_reclaimable, 0);
 
         fs::remove_dir_all(&root).ok();
     }

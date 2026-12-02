@@ -1,6 +1,7 @@
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Catalog, Lesson } from "./types";
+import { ContentSearch } from "./ContentSearch";
 
 /** 课程库：筛选、排序、归档切换与按课程分组。 */
 export function LibraryView({
@@ -16,6 +17,7 @@ export function LibraryView({
   setAscending,
   run,
   lessonItem,
+  onOpen,
 }: {
   data: Catalog;
   library: Lesson[];
@@ -29,6 +31,7 @@ export function LibraryView({
   setAscending: (value: boolean) => void;
   run: (fn: () => Promise<unknown>) => void;
   lessonItem: (l: Lesson, tools?: boolean) => React.ReactNode;
+  onOpen: (id: string) => void;
 }) {
   return (
     <>
@@ -85,6 +88,14 @@ export function LibraryView({
           新建课程
         </button>
       </div>
+      {!archived && (
+        <ContentSearch
+          lessonTitle={(id) =>
+            data.lessons.find((lesson) => lesson.id === id)?.title ?? id
+          }
+          onOpen={onOpen}
+        />
+      )}
       {!library.length && (
         <p>
           {archived ? "没有符合条件的归档课堂。" : "没有符合条件的课堂。"}

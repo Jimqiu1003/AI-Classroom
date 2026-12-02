@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "录音的关窗口保护要靠事件监听，退出时要销毁窗口。只给这两项：其余 core 能力这个应用用不到，给了就是白送面。",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-destroy"
+  ]
+}

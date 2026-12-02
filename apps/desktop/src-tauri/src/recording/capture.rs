@@ -15,7 +15,7 @@
 //! 写盘是 `writer` 线程的事。
 
 use super::error::{RecordingError, Result};
-use super::level::{Level, LevelMeter};
+use super::level::{Level, LevelMeter, Waveform};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -96,10 +96,6 @@ pub struct CaptureCounters {
 }
 
 impl CaptureCounters {
-    pub fn samples(&self) -> u64 {
-        self.samples.load(Ordering::Relaxed)
-    }
-
     pub fn overflowed(&self) -> bool {
         self.overflowed.load(Ordering::Relaxed)
     }
@@ -110,6 +106,7 @@ struct RingSink {
     producer: rtrb::Producer<f32>,
     meter: Arc<LevelMeter>,
     counters: Arc<CaptureCounters>,
+    waveform: Arc<Waveform>,
 }
 
 impl handy_recorder::Sink for RingSink {
@@ -121,6 +118,11 @@ impl handy_recorder::Sink for RingSink {
         let samples = &chunk.samples[..real];
 
         self.meter.publish(Level::from_samples(samples));
+
+        // 波形按**有效帧**推进时间轴，不是按样本数：双声道一块的样本数是帧数的
+        // 两倍，拿样本数算会让波形滚动速度随声道数翻倍。
+        self.waveform
+            .observe(Level::from_samples(samples), chunk.valid_frames as u32);
 
         let mut pushed = 0u64;
         for &s in samples {
@@ -150,8 +152,8 @@ impl Capture {
     /// 缓冲区大小依赖采样率和声道数，猜一个再改会浪费一次开设备。
     pub fn open(
         device: Option<String>,
-        meter: Arc<LevelMeter>,
-        counters: Arc<CaptureCounters>,
+        _meter: Arc<LevelMeter>,
+        _counters: Arc<CaptureCounters>,
     ) -> Result<Self> {
         let recorder: handy_recorder::Recorder<SinkBox> =
             handy_recorder::Recorder::open(handy_recorder::RecorderConfig {
@@ -195,11 +197,13 @@ impl Capture {
         producer: rtrb::Producer<f32>,
         meter: Arc<LevelMeter>,
         counters: Arc<CaptureCounters>,
+        waveform: Arc<Waveform>,
     ) -> Result<()> {
         let sink: SinkBox = Box::new(RingSink {
             producer,
             meter,
             counters,
+            waveform,
         });
         self.recorder
             .start(sink)
@@ -254,9 +258,3 @@ pub struct StopOutcome {
     pub dropped_frames: u64,
 }
 
-impl StopOutcome {
-    /// 这次停止是否按预期结束。否则上层要把会话标成 `Interrupted` 而不是 `Completed`。
-    pub fn is_clean(&self) -> bool {
-        self.kind == StopKind::Requested && self.dropped_frames == 0
-    }
-}

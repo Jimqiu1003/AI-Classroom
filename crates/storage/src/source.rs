@@ -7,7 +7,7 @@
 //!
 //! 崩溃恢复（`recover_imports`）的契约也随之改变，见该函数的说明。
 
-use super::{err, kind, load, save, Result};
+use super::{err, kind, load, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

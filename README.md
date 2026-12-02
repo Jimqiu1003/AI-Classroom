@@ -6,7 +6,7 @@ Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 
 [![Windows CI](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml/badge.svg)](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-2.0--rc2-informational.svg)](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/V2.0-rc2)
+[![Release](https://img.shields.io/badge/release-2.3.0-informational.svg)](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.3.0)
 
 ![学习首页](docs/images/home.png)
 
@@ -30,7 +30,7 @@ Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 
 ### 1. 安装应用
 
-下载并运行 [2.0-rc2 安装包](https://github.com/Jimqiu1003/AI-Classroom/releases/download/V2.0-rc2/AI.Classroom.Companion.2.0.0-rc.2_x64-setup.exe)（12.4 MB）。
+下载并运行 [2.3.0 安装包](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.3.0)（约 12 MB）。
 
 同一个安装包可以首次安装，也可以原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务。
 
@@ -95,6 +95,12 @@ Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 
 细节见[架构总览](docs/architecture/overview.md)与[数据契约](docs/architecture/data-contracts.md)。
 
+## 搜索
+
+课程库页面提供课堂内容搜索：笔记与转录一起查，结果给出来源课堂、位置（转录带时间点）和原文片段。
+
+中文分词不走词典：索引按三字符滑窗切分，所以**三字及以上**的查询走全文索引，一字和两字的查询自动改为子串扫描并在界面上标注。这个差异是分词器的测量事实，不是取舍——`trigram` 无法表达两字符查询。
+
 ## 从源码构建
 
 需要 Windows x64 MSVC、Windows SDK、Rust stable、Node.js 和 WebView2：
@@ -112,28 +118,50 @@ npm --prefix apps/desktop ci
 
 | 层级 | 内容 | 状态 |
 |---|---|---|
-| 单元与静态检查 | Rust 104 项、Python 30 项 | ✅ 进 CI |
+| 单元与静态检查 | Rust 268 项（桌面 188 + 存储 80）、Python 32 项，编译零警告 | ✅ 进 CI |
+| 一键发布验证 | `scripts/release/verify-release.ps1` 串起全部 15 项自动检查 | ✅ 15/15 通过 |
 | 合成资料 E2E | 18 个场景，真实 WebView2 | ✅ 进 CI |
 | 发布契约 | 程序槽位、升级验证、敏感信息扫描 | ✅ 进 CI |
+| 真实课堂库升级 | 用真实库副本验证 Schema 8 → 10，行数与内容逐项比对 | ⚠️ 手动（不带 fixture 时跳过） |
 | 真实模型推理 | 识别质量、延迟、显存峰值 | ⬜ 未测 |
 | 真实课堂验收 | 人工校对的端到端效果 | ⬜ 未测 |
 
-前两层每次提交都跑；**后两层需要真实课堂样本和人工校对，目前是空白**。合成数据通过不代表真实课堂可用，这两件事不能互相替代。
+前三层每次提交都跑。**空白的两层需要真实课堂样本和人工校对**：合成数据通过不代表真实课堂可用，这两件事不能互相替代。
+
+真实课堂库升级那条只能手动跑，因为它需要一个真实的旧版数据库作为输入，而仓库里不放用户数据：
+
+```powershell
+$env:CLASSROOM_V8_FIXTURE = "<用 SQLite backup API 生成的旧库副本>"
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test schema_migration -- --ignored v8
+```
 
 详细的评估方法见[模型基准测试计划](docs/testing/benchmark.md)。
 
 ## 项目状态
 
-最新发布 `2.0-rc2`（可下载）；源码已进入 `2.1.0-rc.1` 开发，尚未发布。**这是预发布版本**，还不是可以推荐给非技术用户的正式版。
+最新版本 `2.3.0`。**这是预发布版本**：工程层面已经稳（云端计费闸门、崩溃可恢复的导入、
+每阶段输入指纹、原生录音），但识别质量、首字延迟、显存峰值还没有在真实课堂音频上测过。
+发布前的人工验证清单见 `docs/architecture/release-manual-tests.md`。
 
-已经完成：数据安全（导入失败不留残缺）、结果可追溯、云端请求不重复计费、任务不会无声卡死、Worker 失联可发现。
+已完成并经过测试：
 
-尚未完成：
+- 数据安全：导入失败不留残缺，备份先校验再登记。
+- 结果可追溯：每个产物记录输入身份，改动提示词只重算受影响的阶段。
+- 云端请求不重复计费：同一个逻辑请求在「进行中 / 结局未知 / 已计费但结果不可用」三种状态下都不会被自动重发。
+- 任务不会无声卡死：状态保存与队列记录同事务，中断的课堂会被标记为可继续。
+- 中文全文搜索：笔记与转录一起查，一字、两字、三字以上都可搜。
+- 模型库与课堂库分离：权重放在独立的共享目录，本机 14.5 GB 零拷贝接入。
+
+尚未完成（如实列出，不是保守措辞）：
 
 - **真实课堂的识别质量、首字延迟、显存占用没有实测数据**——这是正式发布的前置条件。
 - 安装包未签名。
 - 云端供应商的真实调用只在开发环境验证过，CI 里没有凭据。
-- 模型与 Worker 环境仍和课堂库混在同一目录，备份会一并复制 14.5 GB（已列[下一阶段计划](https://github.com/Jimqiu1003/AI-Classroom/issues/12)）。
+- **模型身份需要手动测一次**才生效（「模型和资源中心」→ 测量身份）。不测就没有模型摘要，换权重不会被发现；界面会明确显示「身份未测量」，不会假装在追踪。
+- **模型迁移入口的界面没有目视验证**：命令、预览、逐文件校验、界面都做了（4 条测试通过），但这个按钮还没有人在真实窗口里点过。
+- **`derived/` 下的文件从不被回收**。产物删除还没有按引用计数的设计，所以现在是一个文件都不碰（这是有意的，不是遗漏）。
+- **录音设备异常（拔 USB 麦克风、蓝牙断开）没有真实硬件测试**，只有单元与恢复逻辑测试。
+- **发布前的人工验证清单尚未执行**：`docs/architecture/release-manual-tests.md` 里的「阻塞」项全部还是「未测」。
 
 ## 文档
 
@@ -159,10 +187,10 @@ npm --prefix apps/desktop ci
 
 Import the audio (plus optional slides, PDFs or whiteboard photos). Everything — transcription, speaker diarization, alignment, note generation — runs **on your machine**. Each conclusion links back to the audio timestamp or the slide it came from, so AI output and the teacher's actual words stay distinguishable.
 
-**Latest release: `2.0-rc2`. Source is on `2.1.0-rc.1`, not yet published.** The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, and a cloud request ledger that refuses to retry anything it cannot prove was never sent. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, and the installer is unsigned.
+**Latest: `2.3.0`.** Still a pre-release. The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, a cloud request ledger that refuses to retry anything it cannot prove was never sent, and a backup format that is verified before it is registered. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, stage fingerprints do not yet identify model *revisions*, the installer is unsigned, and native recording has no real-hardware device-loss test.
 
-**Requirements**: Windows 11 x64, NVIDIA GPU (tested on 8 GB VRAM), ~14.5 GB for models and the Python environment.
+**Requirements**: Windows 11 x64, NVIDIA GPU (tested on 8 GB VRAM), ~14.5 GB for models and the Python environment. Models live in a shared store outside the classroom library.
 
-Build from source with `npm --prefix apps/desktop ci` followed by `./scripts/release/build-windows.ps1`. Tests: 104 Rust, 30 Python, 18 end-to-end scenarios — all in CI.
+Build from source with `npm --prefix apps/desktop ci` followed by `./scripts/release/build-windows.ps1`. Tests: 268 Rust (188 desktop + 80 storage), 32 Python, 18 end-to-end scenarios. Run them all with `pwsh -NoProfile -File scripts/release/verify-release.ps1`.
 
 Licensed under Apache 2.0.

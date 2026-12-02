@@ -58,7 +58,14 @@ export type CloudAttempt = {
   stage: string;
   provider: string | null;
   model: string | null;
-  state: "pending" | "succeeded" | "failed" | "unknown" | "abandoned";
+  state:
+    | "pending"
+    | "succeeded"
+    | "failed"
+    | "unknown"
+    | "abandoned"
+    /** 已确认“上次计费了但结果不可用，可以再花一次”。 */
+    | "acknowledged";
   error_class: string | null;
   error_http: number | null;
   sent_at: string;

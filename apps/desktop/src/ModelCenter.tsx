@@ -7,6 +7,30 @@ type Job = {
   id: string; version: string; state: string; received: number; total: number;
   selected: boolean; detail?: string | null;
 };
+type Identity = {
+  id: string;
+  role: string;
+  state: "unknown" | "known" | "stale";
+  revision: string | null;
+  digest: string | null;
+  files: number;
+  bytes: number;
+  computed_at: string | null;
+  installed: boolean;
+  note: string;
+};
+type MigrationPreview = {
+  source: string;
+  target: string;
+  files: number;
+  bytes: number;
+  free_bytes: number | null;
+  fits: boolean | null;
+  can_migrate: boolean;
+  blocked: string | null;
+  entries: string[];
+};
+type MigrationReport = { copied: number; bytes: number; skipped: string[]; removed_source: boolean };
 type Resources = {
   ram?: { total_mib: number; available_mib: number } | null;
   cpu_percent?: number | null;
@@ -35,6 +59,10 @@ export function ModelCenter({
 } = {}) {
   const [open, setOpen] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [identities, setIdentities] = useState<Identity[]>([]);
+  const [measuring, setMeasuring] = useState("");
+  const [migration, setMigration] = useState<MigrationPreview | null>(null);
+  const [migrating, setMigrating] = useState(false);
   const [resources, setResources] = useState<Resources | null>(null);
   const [candidate, setCandidate] = useState<Candidate | null>(null);
   const [busy, setBusy] = useState(false);
@@ -62,6 +90,15 @@ export function ModelCenter({
         if (active) {
           setJobs(updated);
           setResources(sample);
+        }
+        // Separate call: identity listing is cheap (one stat per model) but it is
+        // not needed while a download is running, and a failure here must not take
+        // the resource panel down with it.
+        try {
+          const measured = await invoke<Identity[]>("model_identities");
+          if (active) setIdentities(measured);
+        } catch {
+          if (active) setIdentities([]);
         }
       } catch (failure) {
         if (active) setError(String(failure));
@@ -98,17 +135,185 @@ export function ModelCenter({
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>模型和资源中心</summary>
-      {modelStore?.message && (
-        <section>
-          <h4>模型库位置</h4>
+      <section>
+        <h4>模型库位置</h4>
+        {modelStore?.message ? (
           <p role="status">{modelStore.message}</p>
-          {modelStore.root && (
+        ) : (
+          <p>模型放在课堂库之外的共享目录，所有课堂库共用一份。</p>
+        )}
+        {modelStore?.root && (
+          <p>
+            <small>当前使用：<code>{modelStore.root}</code></small>
+          </p>
+        )}
+        {!migration && (
+          <button
+            type="button"
+            aria-disabled={busy}
+            onClick={() =>
+              act(async () => {
+                const preview = await invoke<MigrationPreview>("preview_models_migration");
+                if (!preview.can_migrate) {
+                  setNotice(preview.blocked ?? "当前不需要搬迁。");
+                  return;
+                }
+                setMigration(preview);
+              })
+            }
+          >
+            检查课堂库里的模型能否搬走
+          </button>
+        )}
+        {migration && (
+          <fieldset>
+            <legend>确认搬迁</legend>
+            {/* 数字来自后端实际遍历。14.5 GB 这种事该在点确认之前看到。 */}
             <p>
-              <small>当前使用：<code>{modelStore.root}</code></small>
+              {migration.files.toLocaleString()} 个文件 · {size(migration.bytes)}
             </p>
-          )}
-        </section>
-      )}
+            <p>
+              <small>
+                从 <code>{migration.source}</code>
+                <br />
+                到 <code>{migration.target}</code>
+              </small>
+            </p>
+            <p>
+              <small>
+                目标盘剩余{" "}
+                {migration.free_bytes === null ? "未知" : size(migration.free_bytes)}
+                {migration.fits === false && "（不够）"}
+              </small>
+            </p>
+            <p>
+              <small>
+                先复制再逐文件校验，全部对上才删旧目录。中途失败旧目录原样保留。
+              </small>
+            </p>
+            <button
+              type="button"
+              aria-disabled={busy || migrating}
+              onClick={() => {
+                setMigrating(true);
+                setNotice("");
+                setError("");
+                void act(async () => {
+                  try {
+                    const report = await invoke<MigrationReport>("migrate_models");
+                    setNotice(
+                      report.copied === 0
+                        ? "没有可搬的模型。"
+                        : `已搬 ${report.copied} 项 / ${size(report.bytes)}。` +
+                            (report.removed_source
+                              ? "旧目录已清理。"
+                              : "旧目录未删除，确认新位置可用后可以手动清理。"),
+                    );
+                    setMigration(null);
+                  } finally {
+                    setMigrating(false);
+                  }
+                });
+              }}
+            >
+              {migrating ? "正在搬迁…" : "开始搬迁"}
+            </button>
+            <button type="button" disabled={migrating} onClick={() => setMigration(null)}>
+              取消
+            </button>
+          </fieldset>
+        )}
+      </section>
+      <section>
+        <h4>模型身份</h4>
+        <p>
+          阶段指纹记录每个阶段用的是哪个模型。模型身份由权重文件的内容算出来：
+          同一个模型换了权重，已完成的阶段会重新计算，而不是沿用旧结果。
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">模型</th>
+              <th scope="col">状态</th>
+              <th scope="col">修订</th>
+              <th scope="col">测量时间</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {identities.map((identity) => (
+              <tr key={identity.id}>
+                <td><code>{identity.id}</code></td>
+                <td>
+                  {identity.state === "known"
+                    ? "已测量"
+                    : identity.state === "stale"
+                      ? "目录已变动"
+                      : identity.installed
+                        ? "未测量"
+                        : "未安装"}
+                </td>
+                <td>{identity.revision ? <code>{identity.revision}</code> : "—"}</td>
+                <td>{identity.computed_at ?? "—"}</td>
+                <td>
+                  {identity.installed && (
+                    <button
+                      type="button"
+                      aria-disabled={busy || measuring !== ""}
+                      onClick={() => {
+                        setMeasuring(identity.id);
+                        setNotice("");
+                        setError("");
+                        void act(async () => {
+                          try {
+                            const measured = await invoke<Identity>(
+                              "measure_model_identity",
+                              { id: identity.id },
+                            );
+                            setIdentities((current) =>
+                              current.map((entry) =>
+                                entry.id === identity.id
+                                  ? {
+                                      ...entry,
+                                      state: "known",
+                                      revision: measured.revision,
+                                      digest: measured.digest,
+                                      files: measured.files,
+                                      bytes: measured.bytes,
+                                      computed_at: measured.computed_at,
+                                      note: "已测量。阶段指纹包含该模型的摘要。",
+                                    }
+                                  : entry,
+                              ),
+                            );
+                            setNotice(
+                              identity.id + " 已测量：" + measured.revision,
+                            );
+                          } finally {
+                            setMeasuring("");
+                          }
+                        });
+                      }}
+                    >
+                      {measuring === identity.id ? "正在测量…" : "测量身份"}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p><small>
+          {identities.find((identity) => identity.installed)?.note ??
+            "没有已安装的模型可供测量。"}
+        </small></p>
+        {measuring && (
+          <p role="status">
+            正在读取 {measuring} 的全部权重文件以计算内容摘要。模型越大越慢，
+            期间可以继续使用应用其他部分。
+          </p>
+        )}
+      </section>
       <section>
         <h4>从清单安装模型</h4>
         <button ref={picker} type="button" aria-disabled={busy} onClick={() =>

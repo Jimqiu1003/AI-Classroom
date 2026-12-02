@@ -19,6 +19,7 @@ import { useExternalSources } from "./hooks/useExternalSources";
 import { useAudioPlayer } from "./hooks/useAudioPlayer";
 import { useTutorSession } from "./hooks/useTutorSession";
 import { useSettingsData } from "./hooks/useSettingsData";
+import { RecordingExitGuard } from "./RecordingExitGuard";
 import { useLessonActions } from "./hooks/useLessonActions";
 import { Sidebar } from "./Sidebar";
 import { RecordingPanel } from "./RecordingPanel";
@@ -245,6 +246,7 @@ function App() {
         }}
       >
         <div role="alert">{error}</div>
+        <RecordingExitGuard />
         {view === "首页" && (
           <HomeView
             activeLessons={activeLessons}
@@ -280,6 +282,7 @@ function App() {
             setAscending={setAscending}
             run={action}
             lessonItem={lessonItem}
+            onOpen={(id) => select(id)}
           />
         )}
         {view === "处理中心" && (

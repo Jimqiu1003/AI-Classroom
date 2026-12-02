@@ -101,7 +101,7 @@ export function useTutorSession({
     )
       return;
     setAttemptNote("");
-    await invoke("abandon_attempt", { attemptId: id });
+    await invoke("abandon_attempt", { attemptId: id, decision: "abandoned" });
     refreshCloudAttempts();
     setUnsettled((current) => (current?.attempt_id === id ? null : current));
     setAttemptNote(
@@ -110,6 +110,33 @@ export function useTutorSession({
         : "已标记为不再重试，这条记录不会再自动发送。",
     );
     if (again) questionBox.current?.focus();
+  }
+
+  /** Accept a second charge for one attempt the provider billed but whose answer
+   * was unusable. Nothing is resent by this call: it only lifts the block, and the
+   * next run under the same inputs is allowed to spend again. */
+  async function acceptRepeatCharge(entry: CloudAttempt) {
+    const id = entry.attempt_id;
+    if (!id) return;
+    if (
+      !confirm(
+        "这次请求服务端已经完成并计费，但结果不可用。\n" +
+          (entry.provider ?? "未知服务") +
+          " · " +
+          (entry.model ?? "未知模型") +
+          " · " +
+          entry.sent_at +
+          "\n确认后允许再发送一次，会产生第二次费用。旧记录保留为「已确认」，不会被删除或改写。",
+      )
+    )
+      return;
+    setAttemptNote("");
+    await invoke("abandon_attempt", { attemptId: id, decision: "acknowledged" });
+    refreshCloudAttempts();
+    setUnsettled((current) => (current?.attempt_id === id ? null : current));
+    setAttemptNote(
+      "已确认再花一次费用。重新处理或重新提问时会新建一次尝试，并把 retry_of 链回这条记录。",
+    );
   }
 
   return {
@@ -133,6 +160,7 @@ export function useTutorSession({
     refreshCloudAttempts,
     submitQuestion,
     decideAttempt,
+    acceptRepeatCharge,
   };
 }
 

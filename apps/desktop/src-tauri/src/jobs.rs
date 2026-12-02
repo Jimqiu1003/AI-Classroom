@@ -1,9 +1,9 @@
 use super::worker::{Worker, WorkerFailure};
 use super::{err, job_control::JobControl, settle_attempt, validate_route, Result, Store};
 use classroom_storage::{
-    begin_attempt, fingerprint_reuses, latest_attempt_for_fingerprint, load, read_fingerprint,
-    request_fingerprint, save, write_fingerprint, AttemptOutcome, CloudAttemptState,
-    FingerprintInputs, FingerprintModel, FingerprintPrompt, FingerprintWorker, NewAttempt, Stage,
+    begin_attempt, fingerprint_reuses, load, read_fingerprint, request_fingerprint, save,
+    write_fingerprint, AttemptOutcome, CloudAdmission, CloudAttemptState, FingerprintInputs,
+    FingerprintModel, FingerprintPrompt, FingerprintWorker, NewCloudRequest, Stage,
     StageFingerprint, Workflow,
 };
 use serde_json::{json, Value};
@@ -141,7 +141,24 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             classroom_storage::verify_external_source(asset)?;
         }
 
-        let meta = RunMeta::new(&workflow.profile, &initial, prompt_digest(&app));
+        // Read once per run, not per stage: measuring identities is a deliberate
+        // action, this only reads what it recorded. A library that was never
+        // measured yields an empty map, and every fingerprint is built without a
+        // digest exactly as it was before — no silent claim of tracking.
+        let identities: std::collections::BTreeMap<_, _> = {
+            let db = state.db.lock().map_err(err)?;
+            classroom_storage::load_model_identities(&db)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|identity| (identity.id.clone(), identity))
+                .collect()
+        };
+        let meta = RunMeta::new(
+            &workflow.profile,
+            &initial,
+            prompt_digest(&app),
+            identities,
+        );
         let mut worker = Worker::for_profile(&app, workflow.profile.clone(), Arc::clone(&control));
         while let Some(stage) = workflow.next_ready()?.cloned() {
             control.check()?;
@@ -215,7 +232,24 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 }
                 None => None,
             };
-
+            // A stage that runs on this machine buys nothing, but it still has to
+            // leave a record: issue #22 could only be diagnosed by noticing that
+            // `cleanup` had no attempt at all. A cloud stage already wrote its row
+            // in the same transaction as the bill, under the same id.
+            let execution = if attempt.is_some() {
+                None
+            } else {
+                let db = state.db.lock().map_err(err)?;
+                let sha = asset.and_then(|asset| asset["sha256"].as_str());
+                classroom_storage::begin_local_execution(
+                    &db,
+                    &id,
+                    stage.asset.as_deref(),
+                    &stage.operation,
+                    sha,
+                    None,
+                )?
+            };
 
             let started = std::time::Instant::now();
             let reply = {
@@ -236,6 +270,20 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             if let Some(attempt) = &attempt {
                 let outcome = stage_outcome(&reply, &attempt.model);
                 let _ = settle_attempt(&state, &attempt.id, &outcome);
+            } else if let Some(execution) = &execution {
+                let (state_name, error_class) = match &reply {
+                    Ok(_) => ("succeeded", None),
+                    Err(failure) => (failure.class.terminal_state().as_str(), Some(failure.class.as_str())),
+                };
+                if let Ok(db) = state.db.lock() {
+                    if let Err(error) =
+                        classroom_storage::finish_execution(&db, execution, state_name, error_class)
+                    {
+                        // The row stays `running`; startup converges it to
+                        // `unknown`, which is the honest reading.
+                        eprintln!("阶段执行记录未能结算：{error}");
+                    }
+                }
             }
             let mut output = reply.map_err(String::from)?;
             // The worker can be replaced on its own, so the record names the
@@ -281,6 +329,14 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             write_fingerprint(&mut latest, &stage.key, &fingerprint)?;
             workflow.finish(&stage.key, hash)?;
             write_workflow(&mut latest, &workflow)?;
+            // The file is on disk; now index it. A failure here is logged and not
+            // fatal: the file is already published and `backfill_artifacts` repairs
+            // the registry at startup. Failing the stage would throw away work the
+            // user already paid for.
+            match classroom_storage::register_lesson_artifacts(&db, &latest) {
+                Ok(_) => {}
+                Err(error) => eprintln!("课堂产物未登记，启动时会补：{error}"),
+            }
             save(&db, &latest)?;
         }
 
@@ -377,6 +433,12 @@ struct CloudCharge {
     fingerprint: String,
     text_chars: i64,
     images: bool,
+    /// The lesson and asset the money is spent on, so the ledger row can answer
+    /// "which lesson is stuck, and what did it cost" later.
+    lesson_id: String,
+    asset_id: Option<String>,
+    /// Content hash of the asset the stage reads, for the execution record.
+    source_sha: Option<String>,
 }
 
 /// Only a lesson with a cloud route pays a provider, and only `notes`, `cleanup`
@@ -420,6 +482,19 @@ fn cloud_charge(
         ),
         text_chars: sent_text_chars(lesson, stage),
         images: stage.operation == "vision",
+        lesson_id: lesson["id"].as_str().unwrap_or_default().to_owned(),
+        asset_id: stage.asset.clone(),
+        source_sha: stage
+            .asset
+            .as_deref()
+            .and_then(|id| {
+                lesson["assets"]
+                    .as_array()?
+                    .iter()
+                    .find(|asset| asset["id"] == id)
+            })
+            .and_then(|asset| asset["sha256"].as_str())
+            .map(str::to_owned),
     })
 }
 
@@ -436,39 +511,49 @@ fn sent_text_chars(lesson: &Value, stage: &Stage) -> i64 {
 }
 
 /// One recorded pipeline attempt, kept so it can be settled after the answer.
+#[derive(Debug)]
 struct StageAttempt {
     id: String,
     /// The route's model, used when the reply does not name one.
     model: String,
 }
 
-/// Write the pending row and return what settling it will need. `retry_of` names
-/// the previous attempt under the same fingerprint, so a stage that really reruns
-/// leaves a chain instead of a pile of indistinguishable rows.
+/// Write the pending row and return what settling it will need.
+///
+/// This goes through the same gate as the tutor command: a stage whose previous
+/// attempt is still in flight, unprovable, or already billed-but-unusable is
+/// **not** sent. Without this the pipeline had no duplicate-charge protection at
+/// all — it recorded every resend and then made it anyway.
 fn begin_stage_attempt(
     db: &mut rusqlite::Connection,
     charge: &CloudCharge,
 ) -> Result<StageAttempt> {
-    let attempt_id = uuid::Uuid::new_v4().to_string();
-    let retry_of = latest_attempt_for_fingerprint(db, &charge.fingerprint)?
-        .and_then(|previous| previous.attempt_id);
-    begin_attempt(
+    match begin_attempt(
         db,
-        &NewAttempt {
-            attempt_id: &attempt_id,
-            retry_of: retry_of.as_deref(),
+        &NewCloudRequest {
             stage: &charge.stage,
             provider: &charge.provider,
             model: &charge.model,
             fingerprint: &charge.fingerprint,
             text_chars: charge.text_chars,
             images: charge.images,
+            lesson_id: Some(&charge.lesson_id),
+            asset_id: charge.asset_id.as_deref(),
+            source_sha: charge.source_sha.as_deref(),
         },
-    )?;
-    Ok(StageAttempt {
-        id: attempt_id,
-        model: charge.model.clone(),
-    })
+    )? {
+        CloudAdmission::Allowed(admission) => Ok(StageAttempt {
+            id: admission.attempt_id,
+            model: charge.model.clone(),
+        }),
+        CloudAdmission::Blocked { reason, previous } => Err(format!(
+            "{}（{} · {} · {}）",
+            reason.message(),
+            previous.stage,
+            previous.provider.as_deref().unwrap_or("未知服务"),
+            previous.model.as_deref().unwrap_or("未知模型"),
+        )),
+    }
 }
 
 /// How one pipeline call settled. The class of a failure decides between
@@ -538,15 +623,26 @@ struct RunMeta {
     local_llm: String,
     cloud: Option<Value>,
     prompt_digest: Option<String>,
+    /// Measured model identities, keyed by directory name. Empty until the user
+    /// has asked for a measurement, which is the honest default: an unmeasured
+    /// model has no digest, and a fingerprint without one reuses results exactly
+    /// as it did before identity existed.
+    identities: std::collections::BTreeMap<String, classroom_storage::ModelIdentity>,
 }
 
 impl RunMeta {
-    fn new(profile: &str, lesson: &Value, prompt_digest: Option<String>) -> Self {
+    fn new(
+        profile: &str,
+        lesson: &Value,
+        prompt_digest: Option<String>,
+        identities: std::collections::BTreeMap<String, classroom_storage::ModelIdentity>,
+    ) -> Self {
         Self {
             profile: profile.into(),
             local_llm: local_llm(),
             cloud: (!lesson["llm_route"].is_null()).then(|| lesson["llm_route"].clone()),
             prompt_digest,
+            identities,
         }
     }
 
@@ -587,11 +683,93 @@ impl RunMeta {
             },
             _ => None,
         };
+        let identity = self.identity_for(operation);
         FingerprintModel {
             id,
-            revision: None,
-            digest: None,
+            revision: identity.as_ref().map(|identity| identity.revision.clone()),
+            digest: identity.map(|identity| identity.digest),
         }
+    }
+
+    /// The model identity a stage actually depends on, folded into one digest.
+    ///
+    /// `None` whenever anything the stage needs has not been measured. Filling a
+    /// partial answer in would be worse than leaving it out: the fingerprint
+    /// would claim to know the model while a weight swap went unnoticed, which is
+    /// exactly the defect this exists to remove.
+    ///
+    /// A cloud stage has no local weights — the route's model string is its whole
+    /// identity, and the provider is the one who decides what runs.
+    fn identity_for(&self, operation: &str) -> Option<classroom_storage::ModelIdentity> {
+        if self.cloud.is_some() && runs_on_provider(operation) {
+            return None;
+        }
+        let needed = stage_models(operation, &self.profile);
+        if needed.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(needed.len());
+        for name in needed {
+            parts.push(self.identities.get(name)?);
+        }
+        // One model: keep its own digest, so a stage fingerprint can be traced back
+        // to exactly one row in `model_catalog`. Folding a single value would make
+        // every recorded digest differ from the one the measurement produced.
+        if parts.len() == 1 {
+            return Some(parts[0].clone());
+        }
+        Some(fold_identities(&parts))
+    }
+}
+
+/// Which model directories a stage loads. Read from `workers/ai/worker.py`, where
+/// the stage picks its own weights — a mismatch here means the fingerprint
+/// records the wrong model, so the two have to be kept in step.
+fn stage_models(operation: &str, profile: &str) -> Vec<&'static str> {
+    match operation {
+        "asr" => vec![match profile {
+            "starter" => "faster-whisper-small.en",
+            "whisper" => "faster-whisper-large-v3",
+            _ => "Qwen3-ASR-1.7B",
+        }],
+        // The verifier is a whisper pass over the ASR output, plus the aligner.
+        "verify" => vec!["faster-whisper-large-v3", "Qwen3-ForcedAligner-0.6B"],
+        "speakers" => vec!["speaker-diarization-community-1"],
+        // The local LLM is served by Ollama from outside the model store, so this
+        // build cannot identify it. Naming it without a digest would be a claim it
+        // cannot back.
+        _ => Vec::new(),
+    }
+}
+
+/// Combine several model identities into one, so a stage that loads two models
+/// invalidates when either changes.
+fn fold_identities(parts: &[&classroom_storage::ModelIdentity]) -> classroom_storage::ModelIdentity {
+    use sha2::{Digest, Sha256};
+    let mut fold = Sha256::new();
+    let mut files = 0i64;
+    let mut bytes = 0i64;
+    let mut names = Vec::with_capacity(parts.len());
+    for part in parts {
+        fold.update(part.id.as_bytes());
+        fold.update(b"\n");
+        fold.update(part.digest.as_bytes());
+        fold.update(b"\n");
+        files += part.files;
+        bytes += part.bytes;
+        names.push(part.id.clone());
+    }
+    let digest = format!("{:x}", fold.finalize());
+    classroom_storage::ModelIdentity {
+        id: names.join("+"),
+        revision: digest.chars().take(16).collect(),
+        digest,
+        files,
+        bytes,
+        computed_at: parts
+            .first()
+            .map(|part| part.computed_at.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -814,34 +992,130 @@ pub(super) fn start_dispatcher(app: tauri::AppHandle, pending: std::sync::mpsc::
                 let slot = Arc::clone(slot);
                 let app = app.clone();
                 std::thread::spawn(move || {
+                    // Releasing the lane is `Drop`, not a statement at the end of
+                    // the body. The old code reset the flag inside `if let Ok(db)`
+                    // and after two `let _ =` calls, so a panic — or a poisoned
+                    // database mutex — left this lane occupied for the rest of the
+                    // session, silently halving the scheduler.
+                    let _lane = LaneSlot(slot);
                     let result = tauri::async_runtime::block_on(process_lesson(
                         app.clone(),
                         id.clone(),
                         Arc::clone(&control),
                     ));
                     let state = app.state::<Store>();
-                    if let Ok(db) = state.db.lock() {
-                        if let Ok(mut lesson) = load(&db, &id) {
-                            if control.is_stopped() && lesson["status"] != "完成" {
-                                mark_stopped(&mut lesson);
-                                let _ = save(&db, &lesson);
-                            } else if let Err(error) = result {
-                                lesson["status"] = json!(format!("处理暂停 · {error}"));
-                                lesson["active_step"] = Value::Null;
-                                let _ = save(&db, &lesson);
-                            }
-                        }
-                        let _ = db.execute("DELETE FROM jobs WHERE lesson=?1", [&id]);
-                        if let Ok(mut running) = state.running_jobs.lock() {
-                            running.remove(&id);
-                        }
+                    match settle_finished_job(&state, &id, result, control.is_stopped()) {
+                        Ok(()) => {}
+                        Err(error) => eprintln!(
+                            "课堂 {id} 的中断状态没能保存，队列记录已保留，下次启动会重试：{error}"
+                        ),
                     }
-                    slot.store(false, Ordering::Release);
+                    if let Ok(mut running) = state.running_jobs.lock() {
+                        running.remove(&id);
+                    }
                     let _ = state.queue.send(String::new());
                 });
             }
         }
     });
+}
+
+/// Releases one dispatcher lane when the job thread ends, by any route.
+struct LaneSlot(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for LaneSlot {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Save what happened to a finished job and drop its queue row — together, or
+/// not at all.
+///
+/// The two writes answer one question ("is there anything left to resume?"), and
+/// splitting them is how a lesson ends up stuck on 「处理中 4/6」 forever: the
+/// status write fails, the queue row is deleted anyway, and nothing will ever
+/// look at that lesson again. Either both land, or the row survives and the next
+/// start resumes it.
+fn settle_finished_job(
+    state: &Store,
+    id: &str,
+    result: Result<()>,
+    stopped: bool,
+) -> Result<()> {
+    let mut db = state.db.lock().map_err(err)?;
+    settle_finished(&mut db, id, result.err().map(|error| error.to_string()), stopped)
+}
+
+/// The transactional core of [`settle_finished_job`], split out so a test can
+/// drive it with a plain connection and force the write to fail.
+fn settle_finished(
+    db: &mut rusqlite::Connection,
+    id: &str,
+    failure: Option<String>,
+    stopped: bool,
+) -> Result<()> {
+    let tx = db.transaction().map_err(err)?;
+    // A lesson that is gone cannot be resumed; deleting its row is the whole
+    // point of this call, so a missing lesson is not an error.
+    if let Ok(mut lesson) = load(&tx, id) {
+        let changed = if stopped && lesson["status"] != "完成" {
+            mark_stopped(&mut lesson);
+            true
+        } else if let Some(error) = failure {
+            lesson["status"] = json!(format!("处理暂停 · {error}"));
+            lesson["active_step"] = Value::Null;
+            true
+        } else {
+            false
+        };
+        if changed {
+            // `write_lesson`, not `save`: this already holds a transaction, and
+            // `save` would open a second one.
+            classroom_storage::write_lesson(&tx, &lesson)?;
+        }
+    }
+    tx.execute("DELETE FROM jobs WHERE lesson=?1", [id])
+        .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+/// Lessons whose status claims work is happening while nothing is queued for
+/// them.
+///
+/// Nothing runs at startup, so every such lesson is residue from a process that
+/// died mid-stage. Left alone it reads 「处理中 4/6」 forever with no job behind
+/// it and no way back (issue #22). The caller moves them to a paused state so the
+/// user can press continue.
+///
+/// The queue table is the authority, not the status text: a lesson with a job row
+/// is resumed by that row and must not be reported here as well.
+pub(super) fn interrupted_lessons(db: &mut rusqlite::Connection) -> Result<Vec<String>> {
+    let tx = db.transaction().map_err(err)?;
+    let stranded: Vec<String> = {
+        let mut statement = tx
+            .prepare(
+                "SELECT id FROM lessons
+                  WHERE (status LIKE '处理中%' OR status = '等待恢复')
+                    AND id NOT IN (SELECT lesson FROM jobs)
+                  ORDER BY updated_at, id",
+            )
+            .map_err(err)?;
+        let rows = statement.query_map([], |row| row.get(0)).map_err(err)?;
+        rows.collect::<std::result::Result<Vec<String>, _>>()
+            .map_err(err)?
+    };
+    for id in &stranded {
+        // A cloud attempt left in flight lives in its own table and is settled by
+        // `converge_stale_attempts`, which runs before this. Turning it into a
+        // runnable job here would send the request a second time.
+        let mut lesson = load(&tx, id)?;
+        lesson["status"] = json!("处理暂停 · 上次处理被中断");
+        lesson["active_step"] = Value::Null;
+        classroom_storage::write_lesson(&tx, &lesson)?;
+    }
+    tx.commit().map_err(err)?;
+    Ok(stranded)
 }
 
 #[cfg(test)]
@@ -850,6 +1124,118 @@ mod tests {
     use classroom_storage::CloudErrorClass;
 
     const AID: &str = "asset-1";
+
+    /// A migrated library with one claimed lesson. `claimed` matters: a lesson
+    /// with no `library_id` is skipped by `sync_lesson`, so its `status` column
+    /// would never be written and these tests would pass for the wrong reason.
+    fn library_with(id: &str, status: &str, active_step: Option<&str>) -> rusqlite::Connection {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        classroom_storage::migrate_library_schema(&mut db, None).unwrap();
+        db.execute(
+            "INSERT INTO libraries(id, name, root_path) VALUES('lib', '课堂库', 'C:\\classroom')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO lessons(id, data, library_id, title, status, active_step, updated_at)
+             VALUES(?1, ?2, 'lib', 'volume of revolution', ?3, ?4, '2026-11-30 12:18:02')",
+            rusqlite::params![id, json!({"id": id}).to_string(), status, active_step],
+        )
+        .unwrap();
+        db
+    }
+
+    fn status_of(db: &rusqlite::Connection, id: &str) -> (Option<String>, Option<String>) {
+        db.query_row(
+            "SELECT status, active_step FROM lessons WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn queued(db: &rusqlite::Connection, id: &str) -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE lesson=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    }
+
+    /// The exact shape issue #22 had: a status that says a stage is running, and
+    /// no queue row behind it. Nothing would ever look at that lesson again.
+    #[test]
+    fn a_lesson_that_claims_to_be_processing_without_a_queue_row_is_marked_interrupted() {
+        let id = "volume-of-revolution";
+        let mut db = library_with(id, "处理中 4/6 · 整理转录", Some("asset-1/cleanup"));
+
+        let stranded = interrupted_lessons(&mut db).unwrap();
+        assert_eq!(stranded, vec![id.to_owned()]);
+
+        let (status, step) = status_of(&db, id);
+        assert_eq!(status.as_deref(), Some("处理暂停 · 上次处理被中断"));
+        assert_eq!(step, None, "a stale active_step is what made it read as live");
+    }
+
+    /// A lesson that still has its queue row is resumed by that row. Reporting it
+    /// here as well would reset a job that is about to run.
+    #[test]
+    fn a_lesson_with_a_queue_row_is_left_to_the_resume_path() {
+        let id = "still-queued";
+        let mut db = library_with(id, "处理中 2/6 · 转录", Some("asset-1/asr"));
+        db.execute("INSERT INTO jobs(lesson) VALUES(?1)", [id]).unwrap();
+
+        assert!(interrupted_lessons(&mut db).unwrap().is_empty());
+        assert_eq!(
+            status_of(&db, id).0.as_deref(),
+            Some("处理中 2/6 · 转录"),
+            "the resume path owns this lesson"
+        );
+    }
+
+    #[test]
+    fn a_finished_lesson_is_never_rewritten() {
+        let id = "finished";
+        let mut db = library_with(id, "完成", None);
+        assert!(interrupted_lessons(&mut db).unwrap().is_empty());
+        assert_eq!(status_of(&db, id).0.as_deref(), Some("完成"));
+    }
+
+    /// The whole point of doing both writes in one transaction: when the status
+    /// cannot be saved, the queue row must survive so the next start resumes it.
+    #[test]
+    fn a_status_write_that_fails_keeps_the_queue_row() {
+        let id = "cannot-save";
+        let mut db = library_with(id, "处理中 4/6 · 整理转录", Some("asset-1/cleanup"));
+        db.execute("INSERT INTO jobs(lesson) VALUES(?1)", [id]).unwrap();
+        // Force the status write to fail.
+        db.execute_batch(
+            "CREATE TRIGGER refuse_update BEFORE UPDATE ON lessons
+             BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+        )
+        .unwrap();
+
+        let settled = settle_finished(&mut db, id, None, true);
+        assert!(settled.is_err(), "the write really did fail");
+        assert!(
+            queued(&db, id),
+            "deleting the queue row without saving the status is how a lesson gets stranded"
+        );
+    }
+
+    #[test]
+    fn a_finished_job_saves_its_status_and_drops_the_queue_row_together() {
+        let id = "genuinely-finished";
+        let mut db = library_with(id, "处理中 6/6 · 整课笔记", None);
+        db.execute("INSERT INTO jobs(lesson) VALUES(?1)", [id]).unwrap();
+
+        settle_finished(&mut db, id, Some("服务商拒绝".into()), false).unwrap();
+        assert!(!queued(&db, id));
+        let (status, step) = status_of(&db, id);
+        assert_eq!(status.as_deref(), Some("处理暂停 · 服务商拒绝"));
+        assert_eq!(step, None);
+    }
 
     /// Whether a second job could take the lane right now. Runs on its own
     /// thread because that is what the other job is: the dispatcher gives every
@@ -1028,7 +1414,132 @@ mod tests {
             local_llm: "qwen3.5:4b".into(),
             cloud: None,
             prompt_digest: Some(digest.into()),
+            identities: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// A measured model, the way `identity_from_dir` would produce it.
+    fn measured(id: &str, digest: &str) -> classroom_storage::ModelIdentity {
+        classroom_storage::ModelIdentity {
+            id: id.into(),
+            revision: digest.chars().take(16).collect(),
+            digest: digest.into(),
+            files: 1,
+            bytes: 1024,
+            computed_at: "2026-12-01 10:00:00".into(),
+        }
+    }
+
+    #[test]
+    fn a_measured_model_puts_its_digest_into_the_stage_fingerprint() {
+        let mut meta = meta("prompt-a");
+        meta.identities.insert(
+            "Qwen3-ASR-1.7B".into(),
+            measured("Qwen3-ASR-1.7B", &"a".repeat(64)),
+        );
+        let asr = meta.model("asr");
+        assert_eq!(asr.digest.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(asr.revision.as_deref(), Some("a".repeat(16).as_str()));
+    }
+
+    /// The defect this exists for: swapping the weights behind the same model name
+    /// has to invalidate the stage. Before identities existed, nothing changed.
+    #[test]
+    fn swapping_the_weights_behind_one_model_invalidates_the_stage() {
+        let lesson = json!({"assets": [{"id": AID, "sha256": "s"}], "llm_route": Value::Null});
+        let stage = stage(&format!("{AID}/asr"), "asr", &[]);
+
+        let mut before = meta("prompt-a");
+        before.identities.insert(
+            "Qwen3-ASR-1.7B".into(),
+            measured("Qwen3-ASR-1.7B", &"a".repeat(64)),
+        );
+        let recorded = before.fingerprint(&lesson, &stage);
+
+        let mut after = meta("prompt-a");
+        after.identities.insert(
+            "Qwen3-ASR-1.7B".into(),
+            measured("Qwen3-ASR-1.7B", &"b".repeat(64)),
+        );
+        let current = after.fingerprint(&lesson, &stage);
+
+        assert_ne!(
+            recorded, current,
+            "换权重必须让 asr 阶段的指纹改变，否则旧转录会被当成仍然有效"
+        );
+        assert!(
+            !classroom_storage::fingerprint_reuses(Some(&recorded), &current),
+            "指纹不同就不能复用检查点"
+        );
+    }
+
+    /// A stage that loads two models must react to either of them changing.
+    #[test]
+    fn a_two_model_stage_reacts_to_either_model_changing() {
+        let lesson = json!({"assets": [{"id": AID, "sha256": "s"}], "llm_route": Value::Null});
+        let stage = stage(&format!("{AID}/verify"), "verify", &[]);
+
+        let mut base = meta("prompt-a");
+        base.identities.insert(
+            "faster-whisper-large-v3".into(),
+            measured("faster-whisper-large-v3", &"1".repeat(64)),
+        );
+        base.identities.insert(
+            "Qwen3-ForcedAligner-0.6B".into(),
+            measured("Qwen3-ForcedAligner-0.6B", &"2".repeat(64)),
+        );
+        let recorded = base.fingerprint(&lesson, &stage);
+
+        let mut swapped = meta("prompt-a");
+        swapped.identities.insert(
+            "faster-whisper-large-v3".into(),
+            measured("faster-whisper-large-v3", &"1".repeat(64)),
+        );
+        swapped.identities.insert(
+            "Qwen3-ForcedAligner-0.6B".into(),
+            measured("Qwen3-ForcedAligner-0.6B", &"3".repeat(64)),
+        );
+        assert_ne!(recorded, swapped.fingerprint(&lesson, &stage));
+    }
+
+    /// Half a measurement is not a measurement: the fingerprint stays without a
+    /// digest rather than claiming a model it has not seen.
+    #[test]
+    fn a_partially_measured_stage_records_no_digest() {
+        let mut meta = meta("prompt-a");
+        meta.identities.insert(
+            "faster-whisper-large-v3".into(),
+            measured("faster-whisper-large-v3", &"1".repeat(64)),
+        );
+        let verify = meta.model("verify");
+        assert!(verify.digest.is_none(), "缺一个模型就不能声称知道模型");
+        assert!(verify.revision.is_none());
+    }
+
+    /// An unmeasured library behaves exactly as before: no digest, results reuse.
+    #[test]
+    fn an_unmeasured_library_keeps_the_old_reuse_behaviour() {
+        let lesson = json!({"assets": [{"id": AID, "sha256": "s"}], "llm_route": Value::Null});
+        let stage = stage(&format!("{AID}/asr"), "asr", &[]);
+        let recorded = meta("prompt-a").fingerprint(&lesson, &stage);
+        let current = meta("prompt-a").fingerprint(&lesson, &stage);
+        assert!(recorded.model.as_ref().unwrap().digest.is_none());
+        assert!(classroom_storage::fingerprint_reuses(Some(&recorded), &current));
+    }
+
+    /// A cloud stage has no local weights, so measuring the model store must not
+    /// make it look identified.
+    #[test]
+    fn a_cloud_stage_carries_no_local_model_digest() {
+        let mut meta = meta("prompt-a");
+        meta.cloud = Some(json!({"provider": "OpenAI", "model": "gpt-4.1-mini"}));
+        meta.identities.insert(
+            "Qwen3-ASR-1.7B".into(),
+            measured("Qwen3-ASR-1.7B", &"a".repeat(64)),
+        );
+        let notes = meta.model("notes");
+        assert_eq!(notes.id.as_deref(), Some("gpt-4.1-mini"));
+        assert!(notes.digest.is_none());
     }
 
     /// A lesson whose stage `key` already finished, plus the upstream artifact
@@ -1312,7 +1823,32 @@ mod tests {
                 .unwrap();
             assert_eq!(open, 0, "no stage may leave its ledger row pending");
 
+            // This is the case the gate exists for: the previous attempt may have
+            // been billed, so the pipeline must stop instead of sending again.
+            let blocked = begin_stage_attempt(&mut db, &charge)
+                .expect_err("an unresolved attempt must not be resent on its own");
+            assert!(
+                blocked.contains("未自动重发"),
+                "{} should explain why it stopped, got: {blocked}",
+                stage.key
+            );
+
+            // The user decides they are not retrying, which releases the gate.
+            classroom_storage::record_user_decision(
+                &db,
+                &second.id,
+                CloudAttemptState::Abandoned,
+            )
+            .unwrap();
             let third = begin_stage_attempt(&mut db, &charge).unwrap();
+            let numbered: i64 = db
+                .query_row(
+                    "SELECT attempt_no FROM cloud_requests WHERE attempt_id=?1",
+                    [&third.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(numbered, 3, "{} keeps numbering across the decision", stage.key);
             let answered = stage_outcome(
                 &Ok(json!({"answer": "ok", "usage": {"total_tokens": 12}})),
                 &third.model,

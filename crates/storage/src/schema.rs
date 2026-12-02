@@ -14,7 +14,11 @@ use uuid::Uuid;
 /// 8：重建 `artifacts`。`object_sha NOT NULL REFERENCES objects` 对
 ///    `derived/artifacts/<hash>.json` 不成立——那条约束永远无法满足，等于这张表
 ///    不能用。改成可选的 `source_sha` 加 `path`。见 `schema_v8.rs`。
-pub const SCHEMA_VERSION: u32 = 8;
+/// 9：`cloud_requests` 补上 `lesson_id` / `asset_id`。账本此前记不出钱花在哪节
+///    课上，云端未决请求无法按课堂排查，诊断报告也接不上。见 `schema_v9.rs`。
+/// 10：两个 FTS5 索引换成 `trigram` 分词器。`unicode61` 不切中文，一整句算一个
+///    token，中文搜索完全不可用。见 `schema_v10.rs`。
+pub const SCHEMA_VERSION: u32 = 10;
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY);
@@ -199,6 +203,8 @@ pub fn migrate_library_schema(
         5 => {}
         6 => {}
         7 => {}
+        8 => {}
+        9 => {}
         newer => return Err(format!("此课堂库的版本为 {newer}，请用支持它的应用打开")),
     }
 
@@ -271,6 +277,25 @@ pub fn migrate_library_schema(
     if version < 8 {
         rebuild_artifacts(&tx)?;
     }
+    if version < 9 {
+        // Columns only. Existing rows keep NULL for both: they never recorded
+        // which lesson the money was spent on, and inventing one is worse than
+        // an honest gap.
+        add_missing_columns(
+            &tx,
+            "cloud_requests",
+            super::schema_v9::CLOUD_REQUEST_COLUMNS_V9,
+        )?;
+        tx.execute_batch(super::schema_v9::CLOUD_REQUEST_INDEX_V9)
+            .map_err(err)?;
+    }
+    if version < 10 {
+        // The tokenizer lives in the CREATE statement, so the index is rebuilt
+        // rather than altered. FTS5 reads the content tables itself, so this does
+        // not copy any user text.
+        tx.execute_batch(super::schema_v10::REBUILD_FTS_SCHEMA)
+            .map_err(err)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(err)?;
     tx.commit().map_err(err)
@@ -310,7 +335,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 8);
+        assert_eq!(version, SCHEMA_VERSION, "库必须停在当前版本，而不是写死的某个数字" );
     }
 
     #[test]
@@ -435,7 +460,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, SCHEMA_VERSION, "库必须停在当前版本，而不是写死的某个数字" );
 
         // 旧数据一行不少，一个字不改。
         let data: String = db
@@ -467,7 +492,7 @@ mod tests {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, SCHEMA_VERSION, "库必须停在当前版本，而不是写死的某个数字" );
     }
 
     #[test]

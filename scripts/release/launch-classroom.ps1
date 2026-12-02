@@ -47,14 +47,24 @@ function Confirm-Library([object]$slot, [string]$library, [switch]$RequireIdle) 
     if (!$folder.PSIsContainer -or $db.PSIsContainer -or
         ($db.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid classroom library.' }
     $mode = if ($RequireIdle) { '--candidate-check-idle-library' } else { '--candidate-check-library' }
-    $check = Start-Process -FilePath $slot.executable -ArgumentList (
-        '{0} {1} "{2}"' -f $mode, $slot.schema, $db.FullName
-    ) -WindowStyle Hidden -PassThru
+    # `Start-Process -PassThru` does not populate `ExitCode` for a windows-subsystem
+    # child under Windows PowerShell 5.1 — it reads as empty, and empty compares
+    # unequal to 0, so every compatible library was reported incompatible.
+    # `Process.Start` keeps a handle with the right access and reads it correctly.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $slot.executable
+    $psi.Arguments = '{0} {1} "{2}"' -f $mode, $slot.schema, $db.FullName
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $check = [System.Diagnostics.Process]::Start($psi)
     if (!$check.WaitForExit(30000)) {
-        if (!$check.HasExited) { $check.Kill() }
+        try { $check.Kill() } catch {}
         throw 'The library compatibility check timed out.'
     }
-    if ($check.ExitCode -ne 0) {
+    $check.WaitForExit()
+    $exitCode = $check.ExitCode
+    $check.Dispose()
+    if ($exitCode -ne 0) {
         throw 'The library is incompatible or has unfinished jobs. Keep the current library and finish queued tasks before switching.'
     }
 }
@@ -130,11 +140,27 @@ try {
             $env:CLASSROOM_DATA = $state.library
             # 捕获 stderr：companion 失败时会写一句具体原因，不 redirected 就只剩退出码。
             $companionLog = Join-Path ([IO.Path]::GetTempPath()) ('classroom-companion-' + [guid]::NewGuid().ToString('N') + '.log')
-            $process = Start-Process -FilePath $current.executable -PassThru -Wait -RedirectStandardError $companionLog
-            if ($process.ExitCode -ne 0) {
+            # Same exit-code caveat as the compatibility check above: this is a
+            # windows-subsystem binary, so `Start-Process -Wait` reads an empty
+            # code under Windows PowerShell 5.1.
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $current.executable
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $false
+            $process = [System.Diagnostics.Process]::Start($psi)
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            $exitCode = $process.ExitCode
+            $stderrText = [string]$stderrTask.Result
+            $process.Dispose()
+            if ($stderrText) {
+                [IO.File]::WriteAllText($companionLog, $stderrText)
+            }
+            if ($exitCode -ne 0) {
                 $detail = Get-Content -LiteralPath $companionLog -Raw -ErrorAction SilentlyContinue
-                if ($detail) { throw "AI Classroom Companion exited with status $($process.ExitCode): $detail" }
-                throw "AI Classroom Companion exited with status $($process.ExitCode)."
+                if ($detail) { throw "AI Classroom Companion exited with status ${exitCode}: $detail" }
+                throw "AI Classroom Companion exited with status $exitCode."
             }
             Remove-Item -LiteralPath $companionLog -Force -ErrorAction SilentlyContinue
         } finally { $env:CLASSROOM_DATA = $oldLibrary }

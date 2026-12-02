@@ -80,8 +80,10 @@ $public = Join-Path $update 'trusted-public.xml'
 $files = @(Get-ChildItem -LiteralPath $payload -File -Recurse | ForEach-Object {
     @{ path=$_.FullName.Substring($payload.Length+1).Replace('\','/'); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName).Hash }
 })
-$rsa = [Security.Cryptography.RSA]::Create()
-$rsa.KeySize = 3072
+# `RSA::Create()` hands back an implementation whose `KeySize` cannot be assigned
+# on this runtime ("'KeySize' is a ReadOnly property"), so the size is passed to
+# the factory instead of set afterwards.
+$rsa = [Security.Cryptography.RSA]::Create(3072)
 $launch = Join-Path $releaseScripts 'launch-classroom.ps1'
 $stage = Join-Path $releaseScripts 'stage-candidate.ps1'
 $selection = Join-Path $update 'current.json'
@@ -116,7 +118,16 @@ function Test-ManagedWindow([string]$directory) {
     try {
         $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'webview'
         $launcherLog = Join-Path $root 'launcher-error.log'
-        $launcher = Start-Process -FilePath $entry -PassThru -RedirectStandardError $launcherLog -WindowStyle Hidden
+        # `$entry` is the companion executable itself, so `Start-Process -PassThru`
+        # never yields an `ExitCode` here (windows subsystem + Windows PowerShell
+        # 5.1). `Process.Start` does, and the check below depends on it.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $entry
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $launcher = [System.Diagnostics.Process]::Start($psi)
+        $launcherStderr = $launcher.StandardError.ReadToEndAsync()
         $expected = Join-Path $directory 'payload/classroom-companion.exe'
         $ready = $false
         for ($attempt = 0; $attempt -lt 120 -and !$launcher.HasExited; $attempt++) {
@@ -127,8 +138,7 @@ function Test-ManagedWindow([string]$directory) {
         if (!$ready) {
             $detail = Get-Content -LiteralPath $launcherLog -Raw -ErrorAction SilentlyContinue
             throw "The active program did not open its managed desktop window. $detail"
-        }
-        $locked = $false
+        }        $locked = $false
         try { [IO.File]::Open((Join-Path $update 'update.lock'), 'Open', 'ReadWrite', 'None').Dispose() }
         catch [IO.IOException] { $locked = $true }
         if (!$locked) { throw 'The launcher released the update lock while the window was open.' }
@@ -140,9 +150,20 @@ function Test-ManagedWindow([string]$directory) {
         }
         if ($launcher -and !$launcher.WaitForExit(10000)) { $launcher.Kill() }
     }
-    if ($launcher.ExitCode -ne 0) {
+    # Read the code through the parameterless overload, then compare. `ExitCode`
+    # is only populated once the process object has actually reaped the child; a
+    # bare `WaitForExit(ms)` leaves it empty, and empty compares unequal to 0 —
+    # which reported a successful launch as a startup failure.
+    if ($launcher) { $launcher.WaitForExit() }
+    $launcherExit = if ($launcher) { $launcher.ExitCode } else { 0 }
+    if ($launcherStderr) {
+        $text = [string]$launcherStderr.Result
+        if ($text) { [IO.File]::WriteAllText($launcherLog, $text) }
+    }
+    if ($launcher) { $launcher.Dispose() }
+    if ($launcherExit -ne 0) {
         $detail = Get-Content -LiteralPath $launcherLog -Raw -ErrorAction SilentlyContinue
-        throw "The launcher observed a desktop startup failure (exit $($launcher.ExitCode)). $detail"
+        throw "The launcher observed a desktop startup failure (exit $launcherExit). $detail"
     }
 }
 

@@ -38,6 +38,7 @@ export function TutorPanel({
     questionBox,
     submitQuestion,
     decideAttempt,
+    acceptRepeatCharge,
   } = tutor;
   return (
     <form
@@ -117,7 +118,12 @@ export function TutorPanel({
           <ul>
             {cloudAttempts.map((entry) => (
               <li key={entry.attempt_id ?? entry.sent_at}>
-                {entry.state === "pending" ? "进行中" : "状态未定"} ·{" "}
+                {entry.state === "pending"
+                  ? "进行中"
+                  : entry.state === "failed"
+                    ? "已结算，未重发"
+                    : "状态未定"}{" "}
+                ·{" "}
                 {entry.provider ?? "未知服务"} · {entry.model ?? "未知模型"} ·{" "}
                 {entry.sent_at} · 发送约 {entry.text_chars ?? 0} 字
                 {entry.images ? "，含图片" : ""}
@@ -142,6 +148,19 @@ export function TutorPanel({
                     </button>
                   </span>
                 )}
+                {entry.state === "failed" &&
+                  entry.error_class === "result_unusable" &&
+                  entry.attempt_id && (
+                    <span className="inline-actions">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => run(() => acceptRepeatCharge(entry))}
+                      >
+                        已知会再收费，允许重发
+                      </button>
+                    </span>
+                  )}
               </li>
             ))}
           </ul>

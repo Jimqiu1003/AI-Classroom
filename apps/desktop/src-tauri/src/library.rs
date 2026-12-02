@@ -191,7 +191,7 @@ fn open(config: &Path, data_dir: &Path, root: PathBuf, initialize: bool) -> Resu
 
 /// 绑定库根到已打开的数据库：登记归属、恢复中断的导入。
 fn attach(
-    mut db: Connection,
+    db: Connection,
     message: Option<String>,
     root: PathBuf,
     initialize: bool,
@@ -567,7 +567,22 @@ pub(super) async fn restore_data() -> Result<Option<PathBuf>> {
         uuid::Uuid::new_v4().simple()
     ));
     tauri::async_runtime::spawn_blocking(move || {
-        classroom_storage::restore_library_backup(&source, &destination)?;
+        let report = classroom_storage::restore_library_backup(&source, &destination)?;
+        // Reported, not swallowed: material outside the library cannot be checked
+        // by the bundle, and an asset the user believes is available is worse than
+        // one they know they have to find.
+        if !report.external_missing.is_empty() {
+            eprintln!(
+                "恢复完成，但有 {} 份库外资料不在原位置，需要重新关联：{}",
+                report.external_missing.len(),
+                report
+                    .external_missing
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            );
+        }
         Ok(Some(destination))
     })
     .await

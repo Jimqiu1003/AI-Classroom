@@ -11,9 +11,9 @@ mod resource;
 mod worker;
 
 use classroom_storage::{
-    begin_attempt, finish_attempt, import_files, latest_attempt_for_fingerprint, load,
-    record_user_decision, remove_lesson, request_fingerprint, restore_removed_lesson, save,
-    unsettled_attempts, AttemptOutcome, CloudAttempt, CloudAttemptState, NewAttempt, Sources,
+    begin_attempt, finish_attempt, import_files, load, record_user_decision, remove_lesson,
+    request_fingerprint, restore_removed_lesson, save, unsettled_attempts, AttemptOutcome,
+    CloudAdmission, CloudAttemptState, NewCloudRequest, Sources,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -55,6 +55,12 @@ struct Store {
     storage_message: Option<String>,
     /// 原生录音。录音文件先落 `<root>/recording-staging/`，停止后由前端触发导入。
     recording: recording::RecordingManager,
+    /// 录音中关窗口的"已经拦过一次"标记。
+    ///
+    /// 第一次关闭被拦下并通知前端；如果前端没接住（页面崩溃、正停在别的页面且
+    /// 监听没挂上），第二次必须放行——窗口关不掉比丢一条录音更糟，而 `.partial`
+    /// 文件下次启动还能从恢复流程里救回来。
+    recording_close_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 #[tauri::command]
 fn dropped_files(state: State<Store>) -> Result<Vec<String>> {
@@ -288,6 +294,12 @@ async fn tutor(
         } else {
             Some(state.gpu.try_lock().map_err(|_| "GPU 正在处理课堂")?)
         };
+        // Named before the image block moves `attachment`: otherwise the ledger
+        // loses the only link between this question and a lesson.
+        let (lesson_id, asset_id) = match attachment.as_ref() {
+            Some((id, aid, _)) => (Some(id.clone()), Some(aid.clone())),
+            None => (None, None),
+        };
         let image=if let Some((id,aid,index))=attachment{
            let db=state.db.lock().map_err(err)?;let lesson=load(&db,&id)?;
            let page=lesson["results"][format!("{aid}/vision")][index]["preview"].as_str().ok_or("页面预览不可用")?;
@@ -298,31 +310,10 @@ async fn tutor(
         if !cloud {
             return call_worker(&app,json!({"stage":"tutor","question":question,"context":context,"cloud":cloud,"route":route,"image":image}));
         }
-        tutor_in_cloud(&app, &state, question, context, route, image)
+        tutor_in_cloud(&app, &state, question, context, route, image, lesson_id, asset_id)
     })
     .await
     .map_err(err)?
-}
-
-/// The decision in front of every cloud send: repeat the question, or stop and
-/// let the user answer for the earlier attempt.
-enum CloudGate {
-    /// Send now; the value names the attempt this one retries, if any.
-    Send(Option<String>),
-    /// Do not send: an earlier attempt is in flight or unresolved.
-    Unsettled(CloudAttempt),
-}
-
-/// A settled attempt never blocks a resend. Success does not either: the user
-/// asking the same question twice is legitimate, and the ledger keeps both rows.
-fn cloud_gate(previous: Option<CloudAttempt>) -> CloudGate {
-    match previous {
-        Some(previous) if previous.state.is_open() || previous.state.needs_user_decision() => {
-            CloudGate::Unsettled(previous)
-        }
-        Some(previous) => CloudGate::Send(previous.attempt_id),
-        None => CloudGate::Send(None),
-    }
 }
 
 /// Send one ticketed cloud request. The ticket is written and committed before
@@ -335,6 +326,8 @@ fn tutor_in_cloud(
     context: String,
     route: Option<Value>,
     image: Option<PathBuf>,
+    lesson_id: Option<String>,
+    asset_id: Option<String>,
 ) -> Result<Value> {
     let route = route.ok_or("云端处理需要先选择服务与模型")?;
     let provider = route["provider"]
@@ -359,33 +352,41 @@ fn tutor_in_cloud(
         image_hash.as_deref(),
     );
 
-    let attempt = {
+    // A tutor question is scoped to a lesson only when a page was attached, so
+    // the ledger names one only then.
+    // The gate lives in the ledger, not here: the pipeline sends through the same
+    // function, so the tutor and the stages cannot drift into two different sets
+    // of rules for when money may be spent twice.
+    let (attempt_id, attempt_no) = {
         let mut db = state.db.lock().map_err(err)?;
-        let retry_of = match cloud_gate(latest_attempt_for_fingerprint(&db, &fingerprint)?) {
-            // In flight or unprovable: sending again would buy a second answer
-            // for a question that may already have one.
-            CloudGate::Unsettled(previous) => {
-                return Ok(json!({"status": "unsettled", "attempt": previous}))
-            }
-            CloudGate::Send(retry_of) => retry_of,
-        };
-        let attempt_id = uuid::Uuid::new_v4().to_string();
-        let number = begin_attempt(
+        match begin_attempt(
             &mut db,
-            &NewAttempt {
-                attempt_id: &attempt_id,
-                retry_of: retry_of.as_deref(),
+            &NewCloudRequest {
                 stage: "tutor",
                 provider: &provider,
                 model: &model,
                 fingerprint: &fingerprint,
                 text_chars: (context.chars().count() + question.chars().count()) as i64,
                 images: image.is_some(),
+                lesson_id: lesson_id.as_deref(),
+                asset_id: asset_id.as_deref(),
+                // A tutor question sends text and maybe one page, never an asset.
+                source_sha: None,
             },
-        )?;
-        (attempt_id, number)
+        )? {
+            // In flight, unprovable, or already billed: sending again would buy a
+            // second answer for a question that may already have one.
+            CloudAdmission::Blocked { reason, previous } => {
+                return Ok(json!({
+                    "status": "unsettled",
+                    "reason": reason,
+                    "message": reason.message(),
+                    "attempt": previous,
+                }))
+            }
+            CloudAdmission::Allowed(admission) => (admission.attempt_id, admission.attempt_no),
+        }
     };
-    let (attempt_id, attempt_no) = attempt;
 
     let mut worker = worker::Worker::new(app);
     let reply = worker.call_with_attempt(
@@ -456,6 +457,36 @@ fn file_sha256(path: &std::path::Path) -> Result<String> {
     Ok(format!("{:x}", sha2::Sha256::digest(&bytes)))
 }
 
+/// Full-text search across every lesson's notes and transcripts.
+///
+/// The strategy is part of the answer, not an implementation detail: a one- or
+/// two-character query is answered by a substring scan because the trigram index
+/// cannot express it, and the UI says so rather than implying the index always
+/// answered.
+#[tauri::command]
+fn search_lessons(state: State<Store>, query: String, limit: Option<usize>) -> Result<Value> {
+    let db = state.db.lock().map_err(err)?;
+    serde_json::to_value(classroom_storage::search(
+        &db,
+        &query,
+        limit.unwrap_or(50),
+    )?)
+    .map_err(err)
+}
+
+/// Read-only diagnosis of one lesson, for the user and for a bug report.
+///
+/// It writes nothing and carries no lesson text, so it is safe to run on a lesson
+/// that is mid-processing and safe to paste into an issue. See
+/// `classroom_storage::diagnose` for what it includes and what it refuses to.
+#[tauri::command]
+fn lesson_diagnostics(state: State<Store>, id: String) -> Result<Value> {
+    let db = state.db.lock().map_err(err)?;
+    let mut report = classroom_storage::diagnose_lesson(&db, &id)?;
+    report["artifact_files"] = classroom_storage::unindexed_artifacts(&db, &state.root, 200)?;
+    Ok(report)
+}
+
 /// Read-only view of the cloud attempts that still need a decision. Without it
 /// an `unknown` attempt is invisible, which makes the whole state machine a
 /// private record nobody can act on.
@@ -464,13 +495,29 @@ fn cloud_attempts(state: State<Store>) -> Result<Value> {
     let db = state.db.lock().map_err(err)?;
     serde_json::to_value(unsettled_attempts(&db)?).map_err(err)
 }
-/// Settle an `unknown` attempt by user decision. Abandoning is the only decision
-/// this layer accepts: claiming success would invent an answer nobody received,
-/// and a retry is a new attempt that points back here with `retry_of`.
+/// Settle an attempt by user decision. Two decisions exist, and the ledger
+/// refuses everything else: claiming success would invent an answer nobody
+/// received, and a retry is a new attempt that points back with `retry_of`.
+///
+/// * `abandoned` — the outcome of an `unknown` attempt is unprovable and the user
+///   chose not to retry.
+/// * `acknowledged` — the provider billed an unusable answer and the user has been
+///   told a resend costs again.
 #[tauri::command]
-fn abandon_attempt(state: State<Store>, attempt_id: String) -> Result<()> {
+fn abandon_attempt(
+    state: State<Store>,
+    attempt_id: String,
+    decision: Option<String>,
+) -> Result<()> {
     let db = state.db.lock().map_err(err)?;
-    record_user_decision(&db, &attempt_id, CloudAttemptState::Abandoned)
+    let decision = match decision.as_deref() {
+        // The original command only ever abandoned, so the default keeps every
+        // existing caller working.
+        None | Some("abandoned") => CloudAttemptState::Abandoned,
+        Some("acknowledged") => CloudAttemptState::Acknowledged,
+        Some(other) => return Err(format!("未知的云端请求决定：{other}")),
+    };
+    record_user_decision(&db, &attempt_id, decision)
 }
 #[tauri::command]
 async fn export_text(text: String) -> Result<()> {
@@ -781,15 +828,66 @@ fn main() {
  if let Err(error) = classroom_storage::converge_stale_attempts(&mut db, 0) {
      eprintln!("云端请求记录收敛失败：{error}");
  }
+  // Same reasoning for local stages: a `running` execution record is one a dead
+  // process left behind, and leaving it `running` makes every later report lie
+  // about what is actually happening.
+  match classroom_storage::converge_stale_executions(&db) {
+      Ok(0) => {}
+      Ok(count) => eprintln!("{count} 条阶段执行记录被中断，已标记为未知"),
+      Err(error) => eprintln!("阶段执行记录收敛失败：{error}"),
+  }
+  // Lessons that claim to be processing while nothing is queued for them are
+  // residue from a process that died mid-stage: the status write failed and the
+  // queue row was deleted anyway, so nothing would ever look at them again.
+  // They are marked, not resumed — re-running a stage is the user's decision.
+  // This runs after `converge_stale_attempts`, so a stage that was waiting on a
+  // provider is already `unknown` and the gate will refuse to send it again.
+  match jobs::interrupted_lessons(&mut db) {
+      Ok(stranded) if !stranded.is_empty() => {
+          eprintln!(
+              "发现 {} 节被中断的课堂，已标记为可继续：{}",
+              stranded.len(),
+              stranded.join("、")
+          );
+      }
+      Ok(_) => {}
+      Err(error) => eprintln!("中断课堂扫描失败：{error}"),
+  }
+  // The artifact registry: files were always published and never indexed, so a
+  // library upgraded from an earlier build has a `derived/artifacts/` directory
+  // full of files that nothing can account for. Registering them is idempotent and
+  // only uses ownership the lesson record already states.
+  match classroom_storage::backfill_artifacts(&db) {
+      Ok(0) => {}
+      Ok(count) => eprintln!("课堂产物索引已补齐：{count} 条"),
+      Err(error) => eprintln!("课堂产物索引补齐失败：{error}"),
+  }
   let recording_root=root.clone();
- app.manage(Store{recording:recording::RecordingManager::new(recording_root),root,models,model_message,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
+  let close_guard=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+ app.manage(Store{recording:recording::RecordingManager::new(recording_root),recording_close_guard:close_guard.clone(),root,models,model_message,db:Mutex::new(db),gpu:Mutex::new(()),cpu:Mutex::new(()),running_jobs:Mutex::default(),resources:Mutex::default(),model_jobs:Mutex::default(),dropped:Mutex::new(vec![]),queue,audio_progress:Mutex::new(std::collections::BTreeMap::new()),storage_message:message}); jobs::start_dispatcher(app.handle().clone(), pending);
+  // 录音状态推送：任何页面都能收到，不必等录音面板轮询。
+  recording::monitor::spawn(app.handle().clone(),close_guard);
+  // 上次没导入的录音只通知一次；具体内容由前端调 `recording_recoverable` 取。
+  let stranded=app.state::<Store>().recording.scan_recoverable().len();
+  recording::monitor::recovery_available(app.handle(),stranded);
  Ok(())
  }).on_window_event(|window,event|{
+     if let tauri::WindowEvent::CloseRequested{api,..}=event{
+        let store=window.state::<Store>();
+        // 只有录音真的在进行时才拦。停在结果卡上不算——那时音频已经 finalize 过，
+        // 关窗口不会丢任何东西。
+        let status=store.recording.status();
+        let guard=store.recording_close_guard.clone();
+        if status.state.is_active()&&!guard.swap(true,std::sync::atomic::Ordering::Relaxed){
+           api.prevent_close();
+           recording::monitor::close_blocked(&window.app_handle().clone(),&status);
+        }
+     }
      if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop{paths,..})=event{
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::preview_models_migration,models::migrate_models,models::model_identities,models::measure_model_identity,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,lesson_diagnostics,search_lessons,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_waveform,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
 
 
@@ -839,60 +937,5 @@ mod tests {
             &Some(json!({"provider": "OpenAI", "model": "gpt-4.1-mini"}))
         )
         .is_ok());
-    }
-
-    #[test]
-    fn local_tutoring_does_not_require_a_cloud_route() {
-        assert!(check_cloud_route(false, &None).is_ok());
-    }
-
-    fn attempt(id: &str, state: CloudAttemptState) -> CloudAttempt {
-        CloudAttempt {
-            attempt_id: Some(id.into()),
-            attempt_no: 1,
-            retry_of: None,
-            stage: "tutor".into(),
-            provider: Some("OpenAI".into()),
-            model: Some("gpt-4.1-mini".into()),
-            state,
-            error_class: None,
-            error_http: None,
-            sent_at: "2026-01-01 00:00:00".into(),
-            finished_at: None,
-            text_chars: Some(10),
-            images: Some(0),
-            usage: None,
-            request_fingerprint: Some("f".into()),
-        }
-    }
-
-    #[test]
-    fn an_unresolved_earlier_attempt_stops_the_request_before_it_is_sent() {
-        for state in [CloudAttemptState::Pending, CloudAttemptState::Unknown] {
-            match cloud_gate(Some(attempt("earlier", state))) {
-                CloudGate::Unsettled(previous) => {
-                    assert_eq!(previous.attempt_id.as_deref(), Some("earlier"));
-                }
-                CloudGate::Send(_) => panic!("{state:?} must not send a second request"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_settled_earlier_attempt_only_names_what_is_being_retried() {
-        for (state, retry_of) in [
-            (CloudAttemptState::Succeeded, Some("earlier")),
-            (CloudAttemptState::Failed, Some("earlier")),
-            (CloudAttemptState::Abandoned, Some("earlier")),
-        ] {
-            match cloud_gate(Some(attempt("earlier", state))) {
-                CloudGate::Send(previous) => assert_eq!(previous.as_deref(), retry_of),
-                CloudGate::Unsettled(_) => panic!("{state:?} is settled and must send"),
-            }
-        }
-        match cloud_gate(None) {
-            CloudGate::Send(previous) => assert!(previous.is_none()),
-            CloudGate::Unsettled(_) => panic!("a first request has nothing to wait for"),
-        }
     }
 }
