@@ -138,7 +138,36 @@ try:
             time.sleep(0.65)
         time.sleep(1.5)
         raise ValueError("Synthetic ASR failure")
-    from worker import run
+    if req.get("stage") == "speech_connection":
+        from worker import cloud_api
+        config = req["request"]
+        root = Path(__file__).with_name("mock-speech-vault")
+        if config["action"] == "sample":
+            selected = next(c for c in cloud_api.speech_connection(root, {"action": "list"})
+                            if c["id"] == config["id"])
+            assert selected["label"] == "Fixture Second"
+            assert config["model"] == "qwen-audio-3.1-asr-flash-filetrans"
+            marker = Path(__file__).with_name("mock-dashscope-submitted")
+            if not config.get("taskId"):
+                assert not marker.exists(), "sample was unexpectedly submitted twice"
+                marker.touch()
+                print(json.dumps({"status": "PENDING", "taskId": "mock-task-1"}))
+            else:
+                assert marker.exists() and config["taskId"] == "mock-task-1"
+                print(json.dumps({"status": "SUCCEEDED", "taskId": "mock-task-1",
+                                  "text": "Synthetic English sample.", "usage": {"total_tokens": 59}}))
+        else:
+            print(json.dumps(cloud_api.speech_connection(root, config)))
+        sys.exit(0)
+    from worker import cloud_api, ollama, run
+    if req.get("route"):
+        # Exercise real prompt generation via the loopback fixture without a paid API.
+        def complete(config, prompt, image=None, structured=False):
+            assert config["provider"] == "OpenCode Go"
+            assert config["model"] == "synthetic-test-model"
+            assert config["protocol"] == "responses"
+            return {"answer": ollama(prompt, image, structured)}
+        cloud_api.complete = complete
     print(json.dumps(run(req), ensure_ascii=True))
 except Exception as error:
     sys.exit(str(error))
@@ -271,6 +300,71 @@ try {
     "课堂学习伴侣",
   );
   assert.equal((await invoke("catalog")).lessons.length, 0);
+  await click("设置");
+  await until(() => click("添加 API"), "Speech API settings missing");
+  async function addSpeech(name, key) {
+    await evaluate(`(() => {
+      const fields = [
+        ["连接名称", ${JSON.stringify(name)}],
+        ["Workspace ID（业务空间 ID）", "llm-fixture"],
+        ["API Key", ${JSON.stringify(key)}]
+      ];
+      for (const [label, value] of fields) {
+        const input = [...document.querySelectorAll("label")]
+          .find(element => element.textContent.trim() === label).querySelector("input");
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    })()`);
+    await click("加密保存 API");
+    await until(
+      () => evaluate(`[...document.querySelectorAll('option')].some(o => o.text.includes(${JSON.stringify(name)}))`),
+      "Speech API did not save",
+    );
+  }
+  await addSpeech("Fixture First", "sk-ws-ASDFGHJKLZXCVBNMWERTYU");
+  assert.ok(await evaluate("document.body.innerText.includes('sk-ws-AS******************YU')"));
+  await until(() => click("添加 API"), "Could not add a second API");
+  await addSpeech("Fixture Second", "sk-ws-AS" + "X".repeat(400) + "22");
+  assert.ok(await evaluate(`["Fixture First", "Fixture Second"].every(name =>
+    [...document.querySelectorAll("option")].some(option => option.text.includes(name)))`));
+  for (const width of [1120, 620]) {
+    await cdp("Emulation.setDeviceMetricsOverride", {
+      width, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await until(() => evaluate(`(() => {
+      const card = document.querySelector(".speech-api-settings");
+      const select = card.querySelector(".speech-api-connections");
+      const mask = card.querySelector(".speech-api-key code");
+      const page = card.closest(".app-main");
+      return card.scrollWidth === card.clientWidth && page.scrollWidth <= page.clientWidth + 1 &&
+        select.getBoundingClientRect().right <= card.getBoundingClientRect().right &&
+        mask.textContent === "sk-ws-AS******************22" &&
+        select.selectedOptions[0].textContent.includes("尾号 22") &&
+        !select.selectedOptions[0].textContent.includes("*");
+    })()`), `Speech API card overflowed at ${width}px`);
+  }
+  await cdp("Emulation.clearDeviceMetricsOverride");
+  console.log("PASS speech API layout with a 410-character key at 1120px and 620px");
+  await evaluate("window.sampleConfirm = window.confirm; window.confirm = () => true;");
+  await click("测试语音识别");
+  await evaluate("window.confirm = window.sampleConfirm;");
+  try {
+    await until(
+      () => evaluate("document.body.innerText.includes('Synthetic English sample.') && document.body.innerText.includes('59 Token')"),
+      "DashScope did not show the transcript and usage",
+      15000,
+    );
+  } catch (error) {
+    const statuses = await evaluate("[...document.querySelectorAll('[role=status],[role=alert]')].map(node => node.textContent)");
+    throw Error(`${error.message}: ${JSON.stringify(statuses)}`);
+  }
+  await click("查询上次测试");
+  await until(
+    () => evaluate("document.body.innerText.includes('语音识别测试成功')"),
+    "DashScope could not recover the sample result",
+  );
+  await click("首页");
   const lessonInput = {
     id: null,
     title: "Synthetic smoke test",
@@ -373,6 +467,46 @@ try {
     (await invoke("catalog")).lessons[0].edits["speaker-test"],
     "老师",
   );
+  const cloudJob = {
+    id: lesson.id,
+    profile: "qwen",
+    route: {
+      provider: "OpenCode Go",
+      model: "synthetic-test-model",
+      protocol: "responses",
+    },
+  };
+  const preview = await invoke("preview_cloud_lesson", cloudJob);
+  assert.deepEqual(preview.assets, [lesson.assets[0].name]);
+  await assert.rejects(invoke("enqueue", cloudJob), /重新授权/);
+  await invoke("revise", {
+    id: lesson.id,
+    key: "speaker-test",
+    value: "老师（核对后修改）",
+  });
+  await assert.rejects(
+    invoke("enqueue", { ...cloudJob, approval: preview.approval }),
+    /重新授权/,
+  );
+  assert.equal((await invoke("catalog")).lessons[0].queued, false);
+  await invoke("revise", { id: lesson.id, key: "speaker-test", value: "老师" });
+  const approved = await invoke("preview_cloud_lesson", cloudJob);
+  await assert.rejects(
+    invoke("enqueue", {
+      ...cloudJob,
+      route: { ...cloudJob.route, model: "another-test-model" },
+      approval: approved.approval,
+    }),
+    /重新授权/,
+  );
+  await assert.rejects(
+    invoke("enqueue", {
+      ...cloudJob,
+      route: { ...cloudJob.route, protocol: "chat-completions" },
+      approval: approved.approval,
+    }),
+    /重新授权/,
+  );
   // Open the meter before starting the run. The synthetic worker reports four
   // progress events in about four seconds and then fails; on a hosted runner the
   // UI work below takes longer than that, so a run started first can finish
@@ -387,7 +521,7 @@ try {
   await evaluate(
     "[...document.querySelectorAll('summary')].find(e => e.textContent.includes('处理详情')).click()",
   );
-  await invoke("enqueue", { id: lesson.id });
+  await invoke("enqueue", { ...cloudJob, approval: approved.approval });
   await assert.rejects(
     invoke("archive_lesson", { id: lesson.id, archive: true }),
     /课堂正在/,
@@ -472,8 +606,8 @@ db.commit()`,
     lesson.id,
     fixtureSource,
   ]);
-  async function complete() {
-    await invoke("enqueue", { id: lesson.id });
+  async function complete(options = {}) {
+    await invoke("enqueue", { id: lesson.id, ...options });
     for (let i = 0; i < 120; i++) {
       await delay(100);
       const current = (await invoke("catalog")).lessons[0];
@@ -482,12 +616,17 @@ db.commit()`,
     }
     throw Error("Queue timeout");
   }
-  const finished = await complete();
+  const finalApproval = await invoke("preview_cloud_lesson", cloudJob);
+  const finished = await complete({ ...cloudJob, approval: finalApproval.approval });
   // Hand the read path back to the tables for the remaining scenarios.
   execFileSync("python", [
     "-c",
     `import sqlite3,sys
-db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='migration.read_from'");db.commit()`,
+db=sqlite3.connect(sys.argv[1])
+recorded = db.execute("SELECT stage FROM cloud_requests WHERE model='synthetic-test-model' AND state='succeeded'").fetchall()
+assert sorted(stage for stage, in recorded) == ["cleanup", "notes", "summary"], recorded
+db.execute("delete from app_settings where key='migration.read_from'")
+db.commit()`,
     path.join(dir, ".classroom-data", "classroom.db"),
   ]);
   assert.equal(finished.results[fixtureSource + "/notes"][0].source, 0);
@@ -513,6 +652,7 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
     "submit questions one to three",
   );
   assert.ok(regenerated.history.length >= 3);
+  await click("课堂");
   await until(() => click("转录"), "Transcript tab not visible");
   await until(
     () =>
@@ -643,6 +783,7 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
     "Source button did not regain keyboard focus",
   );
   await click("设置");
+
   await until(
     () => evaluate("document.body.innerText.includes('外观与阅读')"),
     "Settings not visible",
@@ -752,7 +893,7 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
   assert.equal((await invoke("catalog")).lessons.length, 0);
   assert.deepEqual(await fs.readFile(original), wav);
   console.log(
-    "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor and cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
+    "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor, rejecting stale cloud approval and accepting the approved mock workflow, cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
   );
 } catch (error) {
   failed = true;

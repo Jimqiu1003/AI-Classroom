@@ -1,5 +1,5 @@
 use classroom_storage::{
-    fingerprint_reuses, read_fingerprint, write_fingerprint, FingerprintInputs, FingerprintPrompt,
+    fingerprint_reuses, read_fingerprint, write_fingerprint, CloudPlan, FingerprintInputs, FingerprintPrompt,
     StageFingerprint, Workflow,
 };
 use serde_json::json;
@@ -55,6 +55,47 @@ fn cloud_resume_requires_manual_approval_after_an_uncertain_request() {
     assert!(flow
         .check_input(&json!({"assets":[{"id":"deck","kind":"slides","sha256":"after"}]}))
         .is_err());
+}
+
+#[test]
+fn a_cloud_approval_survives_reload_and_rejects_changed_inputs() {
+    let lesson = json!({
+        "id": "lesson",
+        "title": "Chapter 2",
+        "course": "English",
+        "assets": [{
+            "id": "deck", "name": "Lesson.pdf", "kind": "pdf", "sha256": "a".repeat(64)
+        }],
+        "edits": {"deck/note/0": "Reviewed"}
+    });
+    let route = json!({"provider": "OpenAI", "model": "example", "reuse_console": false});
+    let plan = CloudPlan::for_lesson(&lesson, "qwen", &route).unwrap();
+    let mut workflow = Workflow::for_lesson(&lesson, "qwen").unwrap();
+    let legacy: Workflow = serde_json::from_value(serde_json::to_value(&workflow).unwrap()).unwrap();
+    assert!(legacy.cloud_plan.is_none());
+
+    workflow.cloud_plan = Some(plan.clone());
+    let stored = serde_json::to_value(&workflow).unwrap();
+    assert!(!stored.to_string().contains("Reviewed"));
+    let resumed: Workflow = serde_json::from_value(stored).unwrap();
+    let approval = resumed.cloud_plan.unwrap();
+    assert_eq!(approval, plan);
+    assert_eq!(approval.route(), &route);
+    approval.check(&lesson, "qwen").unwrap();
+
+    let mut changed = lesson.clone();
+    changed["edits"]["deck/note/0"] = json!("Different revision");
+    assert!(approval.check(&changed, "qwen").is_err());
+    changed = lesson.clone();
+    changed["assets"][0]["sha256"] = json!("b".repeat(64));
+    assert!(approval.check(&changed, "qwen").is_err());
+    changed["assets"][0]["sha256"] = json!(null);
+    assert!(CloudPlan::for_lesson(&changed, "qwen", &route).is_err());
+    assert!(approval.check(&lesson, "whisper").is_err());
+
+    let other_route = json!({"provider": "DeepSeek", "model": "example"});
+    let other_plan = CloudPlan::for_lesson(&lesson, "qwen", &other_route).unwrap();
+    assert_ne!(approval.approval(), other_plan.approval());
 }
 
 #[test]

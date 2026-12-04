@@ -454,6 +454,8 @@ def dispatch(req):
     stage = req["stage"]
     if stage == "credential_status":
         return cloud_api.key_status(req["provider"])
+    if stage == "speech_connection":
+        return cloud_api.speech_connection(req["credentials"], req["request"])
     if stage == "go_usage":
         return cloud_api.go_usage(req.get("reuse_console") is True)
     if stage == "credential":
@@ -615,7 +617,7 @@ def watch_desktop():
 
 # Kept in step with the version in workers/ai/pyproject.toml: a run record names
 # the worker build that produced an artifact, so both must move together.
-WORKER_VERSION = "2.3.0"
+WORKER_VERSION = "2.4.0-rc.1"
 
 IPC_VERSION = 2
 MAX_IPC_FRAME = 32 * 1024 * 1024

@@ -56,8 +56,9 @@ pub use source::{import_files, recover_source_imports, remove_lesson, restore_re
 pub use subset::{export_library_subset, subset_is_sound, subset_lesson_count, SubsetReport};
 
 pub use workflow::{
-    fingerprint_reuses, read_fingerprint, write_fingerprint, FingerprintInputs, FingerprintModel,
-    FingerprintPrompt, FingerprintWorker, Stage, StageFingerprint, Workflow,
+    fingerprint_reuses, read_fingerprint, runs_on_provider, write_fingerprint, CloudPlan,
+    FingerprintInputs, FingerprintModel, FingerprintPrompt, FingerprintWorker, Stage,
+    StageFingerprint, Workflow,
 };
 
 use rusqlite::{params, Connection, OptionalExtension};

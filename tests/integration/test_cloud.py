@@ -4,6 +4,7 @@ import json
 import socket
 import ssl
 import sys
+import tempfile
 from pathlib import Path
 import unittest
 import urllib.error
@@ -12,6 +13,107 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"workers/ai"))
 import worker
 import cloud_api
+
+
+class DashScopeSample(unittest.TestCase):
+    def test_user_bound_vault_never_stores_a_plaintext_key(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows DPAPI")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials" / "dashscope.dpapi"
+            self.assertFalse(path.exists())
+            self.assertEqual(cloud_api.dashscope_key(path, "synthetic-test-key"), "saved")
+            self.assertNotIn(b"synthetic-test-key", path.read_bytes())
+            self.assertEqual(cloud_api.dashscope_key(path), "synthetic-test-key")
+            self.assertEqual(cloud_api.dashscope_key(path, "replacement-key"), "saved")
+            self.assertEqual(cloud_api.dashscope_key(path), "replacement-key")
+            path.write_bytes(b"corrupt encrypted credential")
+            with self.assertRaises(ValueError):
+                cloud_api.dashscope_key(path)
+
+    def test_long_key_mask_keeps_the_ends_in_a_bounded_display(self):
+        self.assertEqual(cloud_api.mask_key("sk-ws-AS" + "x" * 400 + "YU"),
+                         "sk-ws-AS" + "*" * 18 + "YU")
+
+    def test_multiple_connections_and_legacy_are_kept_encrypted_and_listed_masked(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows DPAPI")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = "sk-ws-ASDFGHJKLZXCVBNMWERTYU"
+            cloud_api.dashscope_key(root / "dashscope-cn-beijing.dpapi", legacy)
+            keys = ["gsk-first-00123456789", "gsk-second-9876543210"]
+            for index, key in enumerate(keys):
+                item = cloud_api.speech_connection(root, {
+                    "action": "add", "label": f"Account {index}", "provider": "Groq", "key": key,
+                })
+                self.assertEqual(item["maskedKey"], key[:8] + "*" * (len(key) - 10) + key[-2:])
+                self.assertNotIn("key", item)
+            listed = cloud_api.speech_connection(root, {"action": "list"})
+            self.assertEqual(len({item["id"] for item in listed}), 3)
+            self.assertEqual(listed[0]["maskedKey"], "sk-ws-AS" + "*" * (len(legacy) - 10) + "YU")
+            for path in root.glob("*.dpapi"):
+                for key in [legacy, *keys]:
+                    self.assertNotIn(key.encode(), path.read_bytes())
+            for item in listed[1:]:
+                with patch.object(cloud_api, "_upload_speech_sample") as submit:
+                    cloud_api.speech_connection(root, {"action": "sample", "id": item["id"],
+                                                       "model": "whisper-large-v3-turbo"})
+                    submit.assert_called_once_with("Groq", "whisper-large-v3-turbo",
+                                                   keys[int(item["label"][-1])])
+
+    @patch.object(cloud_api, "send")
+    def test_each_upload_provider_uses_its_protocol_and_never_sends_key_to_sample_host(self, send):
+        send.return_value = {"text": "Example"}
+        opener = Mock()
+        for provider, (url, models) in cloud_api.SPEECH_UPLOADS.items():
+            opener.open.return_value = io.BytesIO(b"RIFF0000WAVEexample")
+            with patch.object(cloud_api.urllib.request, "build_opener", return_value=opener):
+                result = cloud_api._upload_speech_sample(provider, models[0], "synthetic-key")
+            self.assertEqual(result["text"], "Example")
+            opener.open.assert_called_with(cloud_api.DASHSCOPE_SAMPLE, timeout=15)
+            name, endpoint, key, payload = send.call_args.args
+            self.assertEqual((name, endpoint, key), (provider, url, "synthetic-key"))
+            self.assertIn(b'name="file"; filename="sample.wav"', payload)
+            self.assertEqual(b'name="model"' in payload, provider != "DeepSeek")
+
+    @patch.object(cloud_api, "dashscope_key", return_value="synthetic-key")
+    @patch.object(cloud_api, "send")
+    def test_submits_only_the_public_sample_and_polls_without_resubmission(self, send, credential):
+        send.side_effect = [
+            {"output": {"task_id": "task-1"}},
+            {"output": {"task_status": "RUNNING"}},
+            {"output": {"task_status": "SUCCEEDED", "results": [{
+                "subtask_status": "SUCCEEDED",
+                "transcription_url": "https://result.oss-cn-beijing.aliyuncs.com/sample.json",
+            }]}, "usage": {"total_tokens": 59}},
+        ]
+        parameters = ("unused.dpapi", "cn-beijing", "llm-fixture", "paraformer-v2")
+        result = cloud_api.dashscope_sample(*parameters)
+        self.assertEqual(result["taskId"], "task-1")
+        submit = send.call_args
+        self.assertTrue(submit.args[1].startswith("https://llm-fixture.cn-beijing.maas.aliyuncs.com/"))
+        self.assertEqual(submit.kwargs["extra_headers"], {"X-DashScope-Async": "enable"})
+        self.assertEqual(submit.args[3]["input"], {"file_urls": [cloud_api.DASHSCOPE_SAMPLE]})
+        self.assertEqual(cloud_api.dashscope_sample(*parameters, "task-1")["status"], "RUNNING")
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(b'{"transcripts":[{"text":"Example."}]}')
+        with patch.object(cloud_api.urllib.request, "build_opener", return_value=opener):
+            result = cloud_api.dashscope_sample(*parameters, "task-1")
+        self.assertEqual(result["text"], "Example.")
+        self.assertEqual(result["usage"], {"total_tokens": 59})
+        opener.open.assert_called_once_with(
+            "https://result.oss-cn-beijing.aliyuncs.com/sample.json", timeout=15
+        )
+        self.assertEqual([len(call.args) for call in send.call_args_list], [4, 3, 3])
+
+    @patch.object(cloud_api, "dashscope_key")
+    def test_rejects_untrusted_workspace_and_unsupported_model_before_reading_key(self, credential):
+        with self.assertRaises(ValueError):
+            cloud_api.dashscope_sample("unused", "cn-beijing", "foo.invalid/path", "paraformer-v2")
+        with self.assertRaises(ValueError):
+            cloud_api.dashscope_sample("unused", "ap-southeast-1", "llm-fixture", "paraformer-v2")
+        credential.assert_not_called()
 
 
 class InterruptedBody(io.BytesIO):

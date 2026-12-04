@@ -1,10 +1,10 @@
 use super::worker::{Worker, WorkerFailure};
 use super::{err, job_control::JobControl, settle_attempt, validate_route, Result, Store};
 use classroom_storage::{
-    begin_attempt, fingerprint_reuses, load, read_fingerprint, request_fingerprint, save,
-    write_fingerprint, AttemptOutcome, CloudAdmission, CloudAttemptState, FingerprintInputs,
-    FingerprintModel, FingerprintPrompt, FingerprintWorker, NewCloudRequest, Stage,
-    StageFingerprint, Workflow,
+    begin_attempt, fingerprint_reuses, load, read_fingerprint, request_fingerprint,
+    runs_on_provider, save, write_fingerprint, AttemptOutcome, CloudAdmission, CloudAttemptState,
+    CloudPlan, FingerprintInputs, FingerprintModel, FingerprintPrompt, FingerprintWorker,
+    NewCloudRequest, Stage, StageFingerprint, Workflow,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -12,11 +12,56 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{Manager, State};
 
 #[tauri::command]
+pub(super) fn preview_cloud_lesson(
+    state: State<Store>,
+    id: String,
+    route: Value,
+    profile: Option<String>,
+) -> Result<Value> {
+    let db = state.db.lock().map_err(err)?;
+    let lesson = load(&db, &id)?;
+    let profile = profile.unwrap_or_else(selected_profile);
+    let plan = plan_cloud_lesson(&lesson, &profile, &route)?;
+    let names: Vec<_> = lesson["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|asset| &asset["name"])
+        .collect();
+    Ok(json!({
+        "approval": plan.approval(),
+        "title": lesson["title"],
+        "course": lesson["course"],
+        "assets": names,
+    }))
+}
+
+fn plan_cloud_lesson(lesson: &Value, profile: &str, route: &Value) -> Result<CloudPlan> {
+    validate_route(route)?;
+    match profile {
+        "qwen" | "whisper" => {}
+        "starter" => return Err("Starter 只运行本地音频转录，请选择 Full 再授权云端处理".into()),
+        _ => return Err("未知处理配置".into()),
+    }
+    let protocol = match route["protocol"].as_str() {
+        Some(value @ ("responses" | "chat-completions")) => Some(value),
+        None if route["protocol"].is_null() => None,
+        _ => return Err("云端协议无效".into()),
+    };
+    // Retain only fields the existing BYOK adapter consumes.
+    let route = json!({
+        "provider": route["provider"], "model": route["model"],
+        "protocol": protocol, "reuse_console": route["reuse_console"] == true,
+    });
+    CloudPlan::for_lesson(lesson, profile, &route)
+}
+
+#[tauri::command]
 pub(super) fn enqueue(
     state: State<Store>,
     id: String,
     route: Option<Value>,
-    assets: Option<Vec<String>>,
+    approval: Option<String>,
     priority: Option<u8>,
     profile: Option<String>,
 ) -> Result<()> {
@@ -27,34 +72,41 @@ pub(super) fn enqueue(
         return Err("请先恢复已归档课堂".into());
     }
 
-    if let Some(cfg) = &route {
-        validate_route(cfg)?;
-        let actual: Vec<_> = current["assets"]
-            .as_array()
-            .ok_or("资料无效")?
-            .iter()
-            .filter_map(|a| a["id"].as_str())
-            .collect();
-        if assets.as_ref().is_none_or(|ids| *ids != actual) {
-            return Err("资料已变更，请重新核对发送范围".into());
-        }
+    let profile = profile.unwrap_or_else(selected_profile);
+    if !matches!(profile.as_str(), "starter" | "whisper" | "qwen") {
+        return Err("未知处理配置".into());
     }
+    let plan = if let Some(route) = route {
+        let plan = plan_cloud_lesson(&current, &profile, &route)?;
+        if approval.as_deref() != Some(plan.approval()) {
+            return Err("发送范围或云端设置已变更，请重新授权云端处理".into());
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
     if tx
         .execute("INSERT OR IGNORE INTO jobs(lesson) VALUES(?1)", [&id])
         .map_err(err)?
         == 1
     {
         classroom_storage::rank_job(&tx, &id, priority.unwrap_or(1))?;
-        let profile = profile.unwrap_or_else(selected_profile);
-        if !matches!(profile.as_str(), "starter" | "whisper" | "qwen") {
-            return Err("未知处理配置".into());
-        }
-        if profile == "starter" && route.is_some() {
-            return Err("Starter 只运行本地音频转录，请关闭云端处理或选择 Full".into());
-        }
-        let workflow = retry_workflow(&current, &profile, route.is_none())?;
-        current["approved_assets"] = json!(assets);
-        current["llm_route"] = json!(route);
+        let mut workflow = retry_workflow(&current, &profile, plan.is_none())?;
+        // Keep the legacy fields readable by 2.3 and storage diagnostics.
+        current["approved_assets"] = if plan.is_some() {
+            let ids: Vec<_> = current["assets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|asset| &asset["id"])
+                .collect();
+            json!(ids)
+        } else {
+            Value::Null
+        };
+        current["llm_route"] = plan.as_ref().map_or(Value::Null, |plan| plan.route().clone());
+        workflow.cloud_plan = plan;
         current["status"] = json!("已排队");
         current["active_step"] = Value::Null;
 
@@ -124,18 +176,14 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         };
         workflow.check_input(&initial)?;
         let resource = if workflow.profile == "starter" { &state.cpu } else { &state.gpu };
-        let cloud = !initial["llm_route"].is_null();
-        if cloud {
-            let ids: Vec<_> = initial["assets"]
-                .as_array()
-                .ok_or("课堂资料无效")?
-                .iter()
-                .map(|asset| &asset["id"])
-                .collect();
-            if json!(ids) != initial["approved_assets"] {
-                return Err("资料已变更，请重新授权云端处理".into());
-            }
+        let plan = workflow.cloud_plan.clone();
+        if let Some(plan) = &plan {
+            validate_route(plan.route())?;
+            plan.check(&initial, &workflow.profile)?;
+        } else if !initial["llm_route"].is_null() {
+            return Err("旧云端任务需要重新核对发送范围并授权".into());
         }
+        let cloud = plan.is_some();
         workflow.recover(cloud)?;
         for asset in initial["assets"].as_array().into_iter().flatten() {
             classroom_storage::verify_external_source(asset)?;
@@ -155,7 +203,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         };
         let meta = RunMeta::new(
             &workflow.profile,
-            &initial,
+            plan.as_ref().map(|plan| plan.route().clone()),
             prompt_digest(&app),
             identities,
         );
@@ -203,6 +251,8 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
 
 
             // A reused checkpoint runs nothing, so it must not hold the lane.
+            let stage_plan = plan.as_ref().filter(|_| runs_on_provider(&stage.operation));
+            let stage_route = stage_plan.map_or(&Value::Null, CloudPlan::route);
             let lane = match begin_stage(resource, checkpoint, holds_lane(&stage.operation, cloud))? {
                 StageWork::Reused(artifact) => {
                     let db = state.db.lock().map_err(err)?;
@@ -219,18 +269,22 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
 
             // Record the cloud request before it exists, so a crash between here
             // and the provider still leaves evidence that it may be billed.
-            let attempt = match cloud_charge(
-                cloud,
-                &initial["llm_route"],
-                &lesson,
-                &stage,
-                &stage_fingerprint,
-            ) {
-                Some(charge) => {
-                    let mut db = state.db.lock().map_err(err)?;
-                    Some(begin_stage_attempt(&mut db, &charge)?)
+            let attempt = if let Some(plan) = stage_plan {
+                if stage.operation == "vision" {
+                    if let Some(asset) = asset {
+                        classroom_storage::verify_external_source(asset)?;
+                    }
                 }
-                None => None,
+                let mut db = state.db.lock().map_err(err)?;
+                control.check()?;
+                let latest = load(&db, &id)?;
+                plan.check(&latest, &workflow.profile)?;
+                plan.check(&lesson, &workflow.profile)?;
+                let charge = cloud_charge(true, stage_route, &lesson, &stage, &stage_fingerprint)
+                    .ok_or("云端处理缺少有效路由")?;
+                Some(begin_stage_attempt(&mut db, &charge)?)
+            } else {
+                None
             };
             // A stage that runs on this machine buys nothing, but it still has to
             // leave a record: issue #22 could only be diagnosed by noticing that
@@ -257,7 +311,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 let _lane = lane;
                 worker.call_with_attempt(
                     json!({
-                        "stage":stage.operation, "route":initial["llm_route"], "asset":asset, "run_id":workflow.id(),
+                        "stage":stage.operation, "route":stage_route, "asset":asset, "run_id":workflow.id(),
                         "lesson":lesson, "root":state.root,
                     }),
                     attempt.as_ref().map(|attempt| attempt.id.as_str()),
@@ -310,8 +364,8 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                     &workflow.profile,
                     json!(std::env::var("CLASSROOM_LLM").unwrap_or_else(|_| "qwen3.5:4b".into())),
                 );
-                if cloud && runs_on_provider(&stage.operation) {
-                    latest["runs"][&stage.key]["llm"] = initial["llm_route"].clone();
+                if stage_plan.is_some() {
+                    latest["runs"][&stage.key]["llm"] = stage_route.clone();
                 }
                 latest["artifacts"][&stage.key] = json!(hash);
                 latest["results"][&stage.key] = output;
@@ -410,11 +464,6 @@ fn begin_stage<'a>(
     }
 }
 
-/// Stages the cloud route can answer instead of a local model.
-fn runs_on_provider(operation: &str) -> bool {
-    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
-}
-
 /// Whether a stage needs the lane before it runs.
 ///
 /// A provider-answered stage uploads text or pages and then waits on a network
@@ -455,10 +504,7 @@ fn cloud_charge(
     stage: &Stage,
     fingerprint: &StageFingerprint,
 ) -> Option<CloudCharge> {
-    if !cloud || !matches!(
-        stage.operation.as_str(),
-        "notes" | "cleanup" | "vision" | "summary"
-    ) {
+    if !cloud || !runs_on_provider(&stage.operation) {
         return None;
     }
     let provider = route["provider"].as_str()?;
@@ -589,7 +635,10 @@ fn retry_workflow(lesson: &Value, profile: &str, local: bool) -> Result<Workflow
     {
         if let Ok(mut previous) = serde_json::from_value::<Workflow>(lesson["workflow_run"].clone())
         {
-            if previous.profile == profile && previous.check_input(lesson).is_ok() {
+            if previous.cloud_plan.is_none()
+                && previous.profile == profile
+                && previous.check_input(lesson).is_ok()
+            {
                 previous.recover(false)?;
                 return Ok(previous);
             }
@@ -633,14 +682,14 @@ struct RunMeta {
 impl RunMeta {
     fn new(
         profile: &str,
-        lesson: &Value,
+        cloud: Option<Value>,
         prompt_digest: Option<String>,
         identities: std::collections::BTreeMap<String, classroom_storage::ModelIdentity>,
     ) -> Self {
         Self {
             profile: profile.into(),
             local_llm: local_llm(),
-            cloud: (!lesson["llm_route"].is_null()).then(|| lesson["llm_route"].clone()),
+            cloud,
             prompt_digest,
             identities,
         }

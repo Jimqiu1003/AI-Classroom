@@ -1,10 +1,71 @@
 use super::{err, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const WORKFLOW_VERSION: u32 = 1;
+const CLOUD_APPROVAL_VERSION: u32 = 1;
+
+/// A reviewed BYOK text/vision plan. Audio inference is local in this contract.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CloudPlan {
+    version: u32,
+    route: Value,
+    scope_digest: String,
+}
+
+impl CloudPlan {
+    pub fn for_lesson(lesson: &Value, profile: &str, route: &Value) -> Result<Self> {
+        let assets: Vec<_> = lesson["assets"]
+            .as_array()
+            .ok_or("课堂资料无效")?
+            .iter()
+            .map(|asset| {
+                if !asset["sha256"].as_str().is_some_and(|sha| {
+                    sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) {
+                    return Err("资料缺少完整性记录，请重新导入后再授权云端处理".into());
+                }
+                Ok(json!({
+                    "id": asset["id"], "kind": asset["kind"], "name": asset["name"],
+                    "sha256": asset["sha256"]
+                }))
+            })
+            .collect::<Result<_>>()?;
+        let scope = json!({
+            "version": CLOUD_APPROVAL_VERSION,
+            "lesson": lesson["id"], "title": lesson["title"], "course": lesson["course"],
+            "assets": assets, "edits": lesson["edits"], "profile": profile, "route": route,
+        });
+        Ok(Self {
+            version: CLOUD_APPROVAL_VERSION,
+            route: route.clone(),
+            scope_digest: format!("{:x}", Sha256::digest(scope.to_string().as_bytes())),
+        })
+    }
+
+    pub fn approval(&self) -> &str {
+        &self.scope_digest
+    }
+
+    pub fn route(&self) -> &Value {
+        &self.route
+    }
+
+    pub fn check(&self, lesson: &Value, profile: &str) -> Result<()> {
+        if *self != Self::for_lesson(lesson, profile, &self.route)? {
+            return Err("资料、课程或人工修订已变更，请重新授权云端处理".into());
+        }
+        Ok(())
+    }
+}
+
+/// Stages the BYOK text and vision route can answer.
+pub fn runs_on_provider(operation: &str) -> bool {
+    matches!(operation, "cleanup" | "notes" | "vision" | "summary")
+}
 
 /// Lesson key that holds one recorded fingerprint per stage key.
 const FINGERPRINTS: &str = "stage_fingerprints";
@@ -106,6 +167,8 @@ pub struct Workflow {
     id: String,
     version: u32,
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_plan: Option<CloudPlan>,
     inputs: Vec<(String, Value)>,
     pub nodes: Vec<Stage>,
     pub active: Option<String>,
@@ -126,6 +189,7 @@ impl Workflow {
             id: Uuid::new_v4().to_string(),
             version: WORKFLOW_VERSION,
             profile: profile.into(),
+            cloud_plan: None,
             inputs: inputs(lesson)?,
             nodes: Vec::new(),
             active: None,
@@ -223,7 +287,7 @@ impl Workflow {
                 .ok_or("找不到上次执行的阶段")?
                 .operation
                 .as_str();
-            if cloud && matches!(operation, "cleanup" | "notes" | "vision" | "summary") {
+            if cloud && runs_on_provider(operation) {
                 return Err("上次云端请求的结果未经确认，请核对后重新授权".into());
             }
         }

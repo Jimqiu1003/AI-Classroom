@@ -681,6 +681,17 @@ async fn check_go_usage(app: tauri::AppHandle, reuse_console: bool) -> Result<Va
     .await
     .map_err(err)?
 }
+#[tauri::command]
+async fn speech_connection(app: tauri::AppHandle, request: Value) -> Result<Value> {
+    let credentials = app.path().app_local_data_dir().map_err(err)?.join("credentials");
+    tauri::async_runtime::spawn_blocking(move || {
+        call_worker(&app, json!({
+            "stage": "speech_connection", "credentials": credentials, "request": request,
+        }))
+    })
+    .await
+    .map_err(err)?
+}
 fn validate_route(cfg: &Value) -> Result<()> {
     if !matches!(
         cfg["provider"].as_str(),
@@ -887,7 +898,7 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::preview_models_migration,models::migrate_models,models::model_identities,models::measure_model_identity,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,lesson_diagnostics,search_lessons,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_waveform,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::preview_cloud_lesson,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::preview_models_migration,models::migrate_models,models::model_identities,models::measure_model_identity,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,speech_connection,lesson_diagnostics,search_lessons,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_waveform,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
 
 

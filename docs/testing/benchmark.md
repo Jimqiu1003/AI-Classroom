@@ -149,3 +149,23 @@ Ground Truth 必须记录标注者、标注日期、版本和争议处理方式�
 - 错误、恢复和人工修订情况：
 - 结论：PASS / FAIL / BLOCKED / NOT RUN
 - 限制与后续行动：
+
+## 2.4 云端 ASR 初筛（2026-12-04）
+
+以下是公开报价及可见接口能力，尚未在本项目进行真实课堂对照或账号账单核验。成本以 90 分钟输入量计算，不含免费抵扣、分段重叠与取整、存储、流量和后续 LLM。
+
+| 方案 | 公开 ASR 价格 | 90 分钟 | 免费层与适配重点 |
+|---|---:|---:|---|
+| DeepSeek ASR | ¥0.39/小时限时，刊例 ¥0.78 | ¥0.585，刊例 ¥1.17 | 支持中英，单请求最多 120 秒、8 MiB。接口返回整窗文本与时长，缺词时标和说话人。专用免费额度待核验。 |
+| 阿里云百炼 Paraformer-v2（北京） | ¥0.288/小时 | ¥0.432 | 中国站价目列每月 10 小时免费额度。支持词时标、单声道说话人分离和查询异步作业。需要可获取的 URL/OSS 临时链接，建议分离样本不超过两小时。 |
+| Groq Whisper Large V3 Turbo | $0.04/小时 | $0.06 | 公示免费层限 7,200 音频秒/小时、28,800 音频秒/天和 25 MB 上传。支持词/段时标。云分离另配。 |
+| AssemblyAI Universal-2 | $0.15/小时，分离另加 $0.02/小时 | $0.225，含分离 $0.255 | 公示 $50 新账号额度，作为带分离的质量对照。查验适用账号、区域、模型与额度规则后启用。 |
+
+官方资料：[DeepSeek ASR](https://api-docs.deepseek.com/zh-cn/guides/asr/) · [百炼中国站定价](https://help.aliyun.com/zh/model-studio/model-pricing) · [Paraformer API](https://www.alibabacloud.com/help/en/model-studio/paraformer-recorded-speech-recognition-restful-api) · [Groq ASR](https://console.groq.com/docs/speech-to-text) · [Groq 限流](https://console.groq.com/docs/rate-limits) · [AssemblyAI 定价](https://www.assemblyai.com/pricing?sid=2fc6abb4-ed95-4ccd-a605-46e9b8bb75a4)
+
+优先验证两条路线：
+
+1. 全课堂云处理先测北京区 Paraformer-v2。按同一作业联合获取转录、词级时标和说话人数据。音频放在私有对象中，只给短期、范围受限的读取权限。验证两小时建议限制、作业 ID 可查询期限、词时间偏差、转写的敏感词过滤表现、响应丢失后的恢复，以及实际计费时长。价目与 API 对输入时长和有效说话时长的表述有差异，按测试账单收敛估算。
+2. 纯转录 BYOK 先测 Groq Turbo。用同一合成素材测分窗、末尾、断网、429、词时标及实际账户上限。核实网络可达性、录音数据地点与保留选项。完整课堂成本需加上独立分离。DeepSeek 保留作同语料文本质量与价格对照。
+
+先对短合成样本做协议冒烟，再用同源 60/90 分钟授权课堂与本地 Full 比较。记录账号侧实耗、字节数、窗口数、复用数，以及 WER、数学和 Java 术语、否定和作业、DER 和词边界 P95。云供应商候选进入默认推荐前须通过 2.4 质量和隐私闸门。
