@@ -134,18 +134,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          SRC="${{ github.ref_name }}"
-          SRC="${SRC#v}"
-          # 这个作业没有 checkout，gh 无法从本地 .git 推断仓库，必须显式给 --repo，
-          # 否则会以 "fatal: not a git repository" 失败。
-          REPO="${{ github.repository }}"
-          # 发布可能已经手工做过（本地验过的那个包）。这时只补传产物，不要报错：
-          # 一次「Release 已存在」的失败会让 tag 上的 CI 永远是红的。
-          if gh release view "${SRC}" --repo "${REPO}" >/dev/null 2>&1; then
-            echo "release ${SRC} exists; uploading assets"
-            gh release upload "${SRC}" --repo "${REPO}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 --clobber
+          TAG="$GITHUB_REF_NAME"
+          REPO="$GITHUB_REPOSITORY"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; preserving its verified artifacts"
           else
-            gh release create "${SRC}" --repo "${REPO}" out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
-              --title "AI Classroom ${SRC}" \
-              --notes "安装包：AI-Classroom-Setup-x64.exe（含 SHA-256 校验文件）。AI 推理运行时与模型权重不包含在内，首次启动后由应用内下载。"
+            OPTIONS=()
+            if [[ "$TAG" == *-* ]]; then OPTIONS+=(--prerelease); fi
+            gh release create "$TAG" --repo "$REPO" --verify-tag \
+              out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
+              --title "AI Classroom ${TAG#v}" \
+              --notes "Windows x64 安装包及 SHA-256 校验。完整课堂云端处理仍在开发。" \
+              "${OPTIONS[@]}"
           fi

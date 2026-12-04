@@ -49,26 +49,26 @@ export function useJobQueue({
 
   async function queueLesson(l: Pick<Lesson, "id" | "assets">, local = false) {
     const useCloud = cloudLessons && !local && processingProfile !== "starter";
-    if (
-      useCloud &&
-      !confirm(
-        "授权 " +
-          providerLabel(provider) +
-          " / " +
-          model +
-          " 处理本节课的转录、提取结果、课件文字和渲染页面？原始音频保留在本机。\n" +
-          l.assets.map((a) => a.name).join("\n"),
-      )
-    ) {
-      setLocalOffer(l.id);
-      return;
+    const profile = processingProfile || null;
+    let approval: string | null = null;
+    if (useCloud) {
+      const preview = await invoke<{ approval: string; title: string; course: string; assets: string[] }>(
+        "preview_cloud_lesson",
+        { id: l.id, route, profile },
+      );
+      if (
+        !confirm(
+          `授权 ${providerLabel(provider)} / ${model}（使用你自己的 API 账户）处理「${preview.title}」？\n` +
+            `课程：${preview.course}\n发送所列资料的转录、人工修订、提取结果、课件文字和渲染页面。原始音频保留在本机。\n` +
+            preview.assets.join("\n"),
+        )
+      ) {
+        setLocalOffer(l.id);
+        return;
+      }
+      approval = preview.approval;
     }
-    await invoke("enqueue", {
-      id: l.id,
-      route: useCloud ? route : null,
-      assets: l.assets.map((a) => a.id),
-      profile: processingProfile || null,
-    });
+    await invoke("enqueue", { id: l.id, route: useCloud ? route : null, approval, profile });
     setLocalOffer("");
   }
 

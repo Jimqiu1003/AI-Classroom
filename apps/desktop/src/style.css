@@ -429,6 +429,26 @@ article {
 .settings-group select {
   display: block;
 }
+.speech-api-settings select {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  text-overflow: ellipsis;
+}
+.speech-api-connections {
+  inline-size: 100%;
+}
+.speech-api-key {
+  overflow-wrap: anywhere;
+}
+.speech-api-key code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.9em;
+}
+.speech-api-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
