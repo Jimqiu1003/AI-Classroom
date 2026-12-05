@@ -45,7 +45,7 @@ scripts/release/build-unified.py
 ### 1.4 已存在的真实缺陷
 
 1. **升级时找不到原安装**。`ClassroomDetectInstall` 只剥掉 `InstallLocation` 的前引号，
-   留下尾引号，`"C:\X"` 变成 `C:\X"`，随后的 `FileExists "$R8\classroom-companion.exe"`
+   留下尾引号，安装路径残留尾引号，随后的 `FileExists "$R8\classroom-companion.exe"`
    永远失败。表现是升级时提示「程序文件已不在该目录，请修复」。已在本机注册表上确认
    该值确实是带引号形式。
 2. **静默安装会挂死**。所有拒绝路径都走 `MessageBox`；`/S` 下没有人点「确定」，安装器
@@ -71,9 +71,9 @@ scripts/release/build-unified.py
 | 应用 | `$LOCALAPPDATA\AI Classroom Companion`（约 12.4 MiB） | 是 |
 | 内置 Python 基础运行时 | 安装目录 `runtime\`（CPython 3.12.10 embed，约 11 MiB） | 是 |
 | AI 运行时（torch / CUDA / worker 依赖） | 部署在应用外，约 5.5 GB | 否 |
-| 模型库 | `storage.models.root` 可配，默认 `%LOCALAPPDATA%\local.jim.aiclassroom\models`；本机为 `D:\...\models` 14.5 GB | 否 |
+| 模型库 | `storage.models.root` 可配，默认 `%LOCALAPPDATA%\local.jim.aiclassroom\models`；本机为 自选模型目录 14.5 GB | 否 |
 | 课堂数据库 | `%LOCALAPPDATA%\local.jim.aiclassroom\classroom.db` | 否 |
-| 课堂库（录音/课件/笔记） | 用户自选，本机 `C:\Users\Jim\Documents\录音` | 否 |
+| 课堂库（录音/课件/笔记） | 用户自选，本机 `<课堂库>` | 否 |
 
 `prepare-runtime.ps1` 只解压 CPython embed 包（并校验 SHA-256），不会拉 torch，也不会
 覆盖 AI 运行时——这一点与任务书担心的「误删基础运行时」相反：它是**唯一**提供基础
@@ -178,7 +178,7 @@ Tauri 只生成英文包。新增 `scripts/release/installer-zh.nsh`，把模板
 
 `installer-smoke.ps1` 实际验证到的东西（这是本机真机，不是模拟）：
 
-- 干净状态下静默安装到 `D:\AI Classroom Install Test\课堂 中文 路径\AI Classroom Companion`
+- 干净状态下静默安装到 `<含中文和空格的测试安装目录>`
   （中文 + 空格 + 非系统盘），退出码 0，主程序 / `runtime\python.exe` / `worker.py` /
   `updater\launch-classroom.ps1` / `uninstall.exe` 全部就位，安装目录下没有 `models/`。
 - 注册表 `DisplayVersion=2.3.0`、`InstallLocation` 与安装路径一致；开始菜单与桌面

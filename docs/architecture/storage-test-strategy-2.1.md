@@ -60,8 +60,9 @@
 ### 3.1 D2 的具体做法
 
 ```powershell
-# 用真实库的副本，不用构造的假数据
-Copy-Item "C:\Users\Jim\Documents\录音\database\classroom.db" $env:TEMP\v4-test.db
+# 将变量指向本机的旧版测试课堂库，再复制数据库
+$libraryRoot = (Resolve-Path -LiteralPath '<旧版测试课堂库>').Path
+Copy-Item -LiteralPath (Join-Path $libraryRoot 'database/classroom.db') -Destination (Join-Path $env:TEMP 'v4-test.db')
 # 跑迁移
 .\target\release\classroom-cli.exe migrate --db $env:TEMP\v4-test.db
 # 对照

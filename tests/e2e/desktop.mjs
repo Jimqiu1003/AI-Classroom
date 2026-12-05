@@ -42,7 +42,22 @@ await new Promise((resolve) => server.close(resolve));
 const http = await import("node:http");
 let fixtureSource = "";
 let tutorCalls = 0;
+let ollamaDownloads = 0;
 const inferenceFixture = http.createServer(async (req, res) => {
+  if (req.url === "/api/show" || req.url === "/api/pull") {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    assert.equal(JSON.parse(raw).model, "qwen3.5:4b");
+    if (req.url === "/api/show") {
+      res.writeHead(ollamaDownloads ? 200 : 404);
+      res.end();
+    } else {
+      ollamaDownloads++;
+      res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      res.end('{"status":"pulling weights","total":128,"completed":128}\n{"status":"success"}\n');
+    }
+    return;
+  }
   if (req.url === "/api/tags") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ models: [{ name: "qwen3.5:4b" }] }));
@@ -127,6 +142,17 @@ sys.path.insert(0, ${JSON.stringify(path.dirname(exe).replaceAll("\\", "/"))})
 # succeeding first.
 req = json.load(sys.stdin)
 try:
+    if req.get("stage") == "asr" and (req.get("route") or {}).get("provider") == "DashScope":
+        assert req["route"]["model"] == "qwen-audio-3.1-asr-flash-filetrans"
+        print(json.dumps({
+            "rows": [{"start":0, "end":0.4, "text":"submit questions one to three"},
+                     {"start":0.4, "end":0.6, "text":"roll call and weekend chatter"},
+                     {"start":0.6, "end":0.8, "text":"a derivative is an instantaneous rate of change"},
+                     {"start":0.8, "end":1, "text":"reminder submit questions one to three"}],
+            "speakers": [{"start":0,"end":0.8,"speaker":"SPEAKER_00"}],
+            "usage": {"total_tokens":17},
+        }))
+        sys.exit(0)
     if req.get("stage") == "asr":
         marker = Path(__file__).with_name("asr-attempted")
         if marker.exists():
@@ -163,9 +189,12 @@ try:
     if req.get("route"):
         # Exercise real prompt generation via the loopback fixture without a paid API.
         def complete(config, prompt, image=None, structured=False):
-            assert config["provider"] == "OpenCode Go"
-            assert config["model"] == "synthetic-test-model"
-            assert config["protocol"] == "responses"
+            if config["provider"] == "DashScope":
+                assert config["model"] == "qwen3.6-plus"
+            else:
+                assert config["provider"] == "OpenCode Go"
+                assert config["model"] == "synthetic-test-model"
+                assert config["protocol"] == "responses"
             return {"answer": ollama(prompt, image, structured)}
         cloud_api.complete = complete
     print(json.dumps(run(req), ensure_ascii=True))
@@ -178,13 +207,14 @@ except Exception as error:
 // here means the suite exercises a different interpreter than CI, so drop it.
 const hostEnv = { ...process.env };
 delete hostEnv.CLASSROOM_PYTHON;
-const launch = () =>
+const launch = (root = dir) =>
   spawn(binary, [], {
     env: {
       ...hostEnv,
-      CLASSROOM_DATA: dir,
+      CLASSROOM_DATA: root,
+      CLASSROOM_LLM: "qwen3.5:4b",
       CLASSROOM_OLLAMA_PORT: String(inferenceFixture.address().port),
-      WEBVIEW2_USER_DATA_FOLDER: path.join(dir, "webview"),
+      WEBVIEW2_USER_DATA_FOLDER: path.join(root, "webview"),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + port,
     },
     windowsHide: true,
@@ -193,6 +223,7 @@ const launch = () =>
 let socket;
 let app = launch();
 let failed = false;
+let modelRoot;
 try {
   async function connect() {
     let target,
@@ -316,7 +347,12 @@ try {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     })()`);
-    await click("加密保存 API");
+    await until(() => evaluate(`(() => {
+      const save = [...document.querySelectorAll("button")].find(b => b.textContent.trim() === "加密保存 API");
+      if (!save || save.disabled) return false;
+      save.click();
+      return true;
+    })()`), "Speech API form did not become ready");
     await until(
       () => evaluate(`[...document.querySelectorAll('option')].some(o => o.text.includes(${JSON.stringify(name)}))`),
       "Speech API did not save",
@@ -416,6 +452,40 @@ try {
       }),
     ]);
   }
+  function driveModelFolder() {
+    const folderUi = `Add-Type -AssemblyName UIAutomationClient
+Add-Type 'using System;using System.Runtime.InteropServices;public static class FolderPicker {
+ [DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr hwnd);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr SendMessage(IntPtr hwnd,uint msg,IntPtr wp,string value);
+}'
+$root=[Windows.Automation.AutomationElement]::RootElement
+$process=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]${app.pid})
+for($i=0;$i -lt 60;$i++){
+  $win=$root.FindAll([Windows.Automation.TreeScope]::Children,$process) | Where-Object {$_.Current.ClassName -eq '#32770'} | Select-Object -First 1
+  if(!$win){Start-Sleep -Milliseconds 150;continue}
+  $hwnd=[IntPtr]$win.Current.NativeWindowHandle
+  [FolderPicker]::SetForegroundWindow($hwnd) | Out-Null
+  if([FolderPicker]::GetForegroundWindow() -ne $hwnd){throw 'Folder picker is not foreground'}
+  $keys=New-Object -ComObject WScript.Shell
+  $keys.SendKeys('%d')
+  Start-Sleep -Milliseconds 250
+  $edit=$win.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty,'Edit')) | Where-Object {$_.Current.HasKeyboardFocus} | Select-Object -First 1
+  if(!$edit){throw 'Folder address field is not active'}
+  [FolderPicker]::SendMessage([IntPtr]$edit.Current.NativeWindowHandle,12,[IntPtr]::Zero,$env:CLASSROOM_SMOKE_MODEL_ROOT) | Out-Null
+  if([FolderPicker]::GetForegroundWindow() -ne $hwnd){throw 'Folder picker lost focus'}
+  $keys.SendKeys('{ENTER}')
+  Start-Sleep -Milliseconds 500
+  [FolderPicker]::SendMessage($hwnd,273,[IntPtr]1,$null) | Out-Null
+  exit 0
+}
+throw 'Folder picker did not open'`;
+    execFileSync("powershell.exe", ["-NoProfile", "-Command", folderUi], {
+      env: { ...process.env, CLASSROOM_SMOKE_MODEL_ROOT: modelRoot },
+      windowsHide: true,
+      timeout: 20000,
+    });
+  }
   const cancelling = invoke("import_lesson", lessonInput);
   drivePicker(true);
   assert.equal(
@@ -434,6 +504,16 @@ try {
   assert.equal(lesson.title, "Synthetic smoke test");
   assert.equal(lesson.assets[0].sha256.length, 64);
   assert.deepEqual(await fs.readFile(lesson.assets[0].path), wav);
+  modelRoot = path.join(path.dirname(dir), path.basename(dir) + "-共享 模型");
+  await fs.mkdir(modelRoot);
+  const pickingModelRoot = invoke("choose_model_store");
+  driveModelFolder();
+  assert.equal(
+    await pickerResult(pickingModelRoot, "Model folder picker timed out"),
+    modelRoot,
+  );
+  assert.equal((await invoke("model_setup", { mode: "hybrid", profile: "starter" })).pending_folder, true);
+  await assert.rejects(invoke("install_model_setup", { mode: "hybrid", profile: "starter" }), /重启/);
   await evaluate(
     "[...document.querySelectorAll('nav button')].find(b=>b.textContent==='课堂').click()",
   );
@@ -789,6 +869,20 @@ db.commit()`,
     "Settings not visible",
   );
   await click("模型和资源中心");
+  const cloudModels = await invoke("model_setup", { mode: "cloud", profile: "qwen" });
+  assert.deepEqual(cloudModels.items, []);
+  assert.equal(cloudModels.remaining, 0);
+  const hybridModels = await invoke("model_setup", { mode: "hybrid", profile: "qwen" });
+  assert.equal(hybridModels.items.length, 3);
+  assert.equal(hybridModels.ollama_needed, false);
+  await until(
+    () => evaluate("document.body.innerText.includes('按处理方式安装模型')"),
+    "Settings did not expose the built-in model catalog",
+  );
+  assert.equal((await invoke("local_ollama_status")).state, "missing");
+  await invoke("pull_local_ollama_model");
+  assert.equal((await invoke("local_ollama_status")).state, "available");
+  assert.equal(ollamaDownloads, 1);
   await until(
     () => evaluate("document.body.innerText.includes('系统可用内存')"),
     "Windows resource data did not reach the Model Center",
@@ -842,7 +936,11 @@ db.commit()`,
       ),
     "Desktop did not finish loading after restart",
   );
-  const archivedLesson = (await invoke("catalog")).lessons[0];
+  const afterRestart = await invoke("catalog");
+  assert.equal(afterRestart.model_store.root, modelRoot);
+  assert.equal((await invoke("model_setup", { mode: "hybrid", profile: "starter" })).pending_folder, false);
+  console.log("PASS custom model store selected in the native picker and reused after restart");
+  const archivedLesson = afterRestart.lessons[0];
   assert.ok(archivedLesson.archived_at);
   assert.equal(
     archivedLesson.edits[fixtureSource + "/row/0"],
@@ -892,6 +990,92 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
   await invoke("delete_lesson", { id: lesson.id });
   assert.equal((await invoke("catalog")).lessons.length, 0);
   assert.deepEqual(await fs.readFile(original), wav);
+  // Launch the normal startup on a populated v4 library. Query relational
+  // tables directly so successful JSON fallback cannot hide a missed migration.
+  const legacyRoot = path.join(dir, "legacy-library");
+  const legacyDb = path.join(legacyRoot, ".classroom-data", "classroom.db");
+  await fs.mkdir(path.dirname(legacyDb), { recursive: true });
+  const legacy = JSON.parse(await fs.readFile(
+    new URL("../../apps/desktop/src-tauri/tests/fixtures/rc2.json", import.meta.url), "utf8",
+  ));
+  const legacyAudio = path.join(legacyRoot, "legacy.wav");
+  await fs.writeFile(legacyAudio, wav);
+  const legacyAsset = legacy.assets[0];
+  legacyAsset.path = legacyAudio;
+  legacyAsset.size = wav.byteLength;
+  legacyAsset.sha256 = (await import("node:crypto")).createHash("sha256").update(wav).digest("hex");
+  legacy.archived_at = null;
+  legacy.results[legacyAsset.id + "/asr"][0].text = "阅读第二章。 Read chapter two.";
+  legacy.results[legacyAsset.id + "/speakers"] = [{ start: 0, end: 1, speaker: "SPEAKER_00" }];
+  execFileSync("python", ["-c", `import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+      PRAGMA user_version=4;
+      CREATE TABLE lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE courses(name TEXT PRIMARY KEY);
+      CREATE TABLE jobs(lesson TEXT PRIMARY KEY);
+      CREATE TABLE source_imports(batch TEXT, lesson TEXT, asset TEXT PRIMARY KEY, extension TEXT);
+      CREATE TABLE removed_lessons(id TEXT PRIMARY KEY, data TEXT, removed_at TEXT);
+      CREATE TABLE job_queue_order(lesson TEXT PRIMARY KEY, priority INTEGER, queued_at INTEGER);
+      CREATE TABLE cloud_requests(
+        sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT, usage TEXT, text_chars INTEGER, images INTEGER,
+        attempt_id TEXT, retry_of TEXT, attempt_no INTEGER NOT NULL DEFAULT 1,
+        state TEXT NOT NULL DEFAULT 'succeeded', stage TEXT NOT NULL DEFAULT 'tutor', provider TEXT,
+        request_fingerprint TEXT, error_class TEXT, error_http INTEGER, finished_at TEXT);
+      CREATE UNIQUE INDEX cloud_attempt_id ON cloud_requests(attempt_id) WHERE attempt_id IS NOT NULL;
+      CREATE INDEX cloud_attempt_open ON cloud_requests(state, sent_at);
+    """)
+    item=json.loads(sys.argv[2])
+    db.execute("INSERT INTO courses VALUES (?)",(item["course"],))
+    db.execute("INSERT INTO lessons VALUES (?,?)",(item["id"],sys.argv[2]))
+`, legacyDb, JSON.stringify(legacy)]);
+  socket.close();
+  await new Promise((resolve) => { app.once("exit", resolve); app.kill(); });
+  app = launch(legacyRoot);
+  await connect();
+  socket.onmessage = receive;
+  await until(() => evaluate("!!window.__TAURI_INTERNALS__?.invoke"), "Legacy library did not start");
+  assert.equal((await invoke("catalog")).lessons.length, 1);
+  execFileSync("python", ["-c", `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert db.execute("SELECT legacy_json IS NOT NULL FROM lessons").fetchone() == (1,)
+    for table in ("assets", "notes", "transcript_segments", "speaker_segments"):
+        count = db.execute("SELECT count(*) FROM " + table).fetchone()
+        assert count == (1,), (table, count)
+`, legacyDb]);
+  for (const [query, strategy] of [["阅读", "substring"], ["阅读第二章", "index"], ["chapter", "index"]]) {
+    const found = await invoke("search_lessons", { query });
+    assert.equal(found.strategy, strategy);
+    assert.ok(found.hits.length, `Migrated lesson not found for ${query}`);
+  }
+  console.log("PASS nonempty v4 startup migration, relational counts and Chinese/English search");
+
+  const cloudConfig = {
+    id: legacy.id, profile: "cloud",
+    route: { provider: "DashScope", model: "qwen3.6-plus", asr_model: "qwen-audio-3.1-asr-flash-filetrans",
+             region: "cn-beijing", workspace: "llm-fixture", connection: "legacy-cn-beijing" },
+  };
+  fixtureSource = legacyAsset.id;
+  const cloudPreview = await invoke("preview_cloud_lesson", cloudConfig);
+  assert.equal(cloudPreview.uploadsAudio, true);
+  await assert.rejects(invoke("enqueue", cloudConfig), /重新授权/);
+  await invoke("enqueue", { ...cloudConfig, approval: cloudPreview.approval });
+  await until(async () => {
+    const current = (await invoke("catalog")).lessons[0];
+    if (current.status.startsWith("处理暂停")) throw Error(current.status);
+    return !current.queued && current.status === "完成";
+  }, "Cloud-only lecture did not finish", 30000);
+  const cloudLesson = (await invoke("catalog")).lessons[0];
+  assert.equal(cloudLesson.results[fixtureSource + "/asr"][0].text, "submit questions one to three");
+  assert.equal(cloudLesson.results[fixtureSource + "/speakers"][0].speaker, "SPEAKER_00");
+  assert.equal(cloudLesson.artifacts[fixtureSource + "/asr"].length, 64);
+  execFileSync("python", ["-c", `import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT count(*) FROM cloud_requests WHERE stage='asr' AND state='succeeded'").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM artifact_refs WHERE artifact_id=?", (sys.argv[2],)).fetchone()[0] > 0
+`, legacyDb, cloudLesson.artifacts[fixtureSource + "/asr"]]);
+  console.log("PASS approved cloud audio through notes and artifact ledger without local model weights");
   console.log(
     "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor, rejecting stale cloud approval and accepting the approved mock workflow, cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
   );
@@ -908,6 +1092,7 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
   if (failed || process.env.CLASSROOM_E2E_KEEP) {
     console.warn("E2E artifacts kept at", dir);
   } else {
+    if (modelRoot) await fs.rmdir(modelRoot);
     await fs
       .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
       .catch(() => console.warn("Temporary test directory:", dir));

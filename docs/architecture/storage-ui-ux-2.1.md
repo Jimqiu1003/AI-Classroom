@@ -145,7 +145,7 @@ AP Computer Science A
   Python 3.12               5.5 GB
   FFmpeg                    0.1 GB
 
-位置  C:\Users\Jim\AppData\Local\AI Classroom\models
+位置  %LOCALAPPDATA%\local.jim.aiclassroom\models
       [更改…]
 ```
 
@@ -167,7 +167,7 @@ AP Computer Science A
 备份                           最近一次：3 天前
 
 自动备份  每周一 02:00         [开启] [设置]
-位置      D:\Backups\AI Classroom
+位置      <自选备份目录>
           ⚠ 与课堂库在同一块盘，建议改到其他位置  [更改]
 
 历史

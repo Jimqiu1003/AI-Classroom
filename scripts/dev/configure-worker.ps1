@@ -1,14 +1,16 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Data')]
 param(
-    [Parameter(Mandatory)][string]$DataRoot,
-    [Parameter(Mandatory)][string]$TorchWheel
+    [Parameter(Mandatory, Position = 0, ParameterSetName = 'Data')][string]$DataRoot,
+    [Parameter(Mandatory, ParameterSetName = 'Models')][string]$ModelRoot,
+    [Parameter(Mandatory, Position = 1)][string]$TorchWheel
 )
 $ErrorActionPreference = 'Stop'
 $wheel = Get-Item -LiteralPath $TorchWheel
 if ($wheel.Name -ne 'torch-2.9.1+cu128-cp312-cp312-win_amd64.whl') {
     throw 'Expected the Windows x64 CPython 3.12 CUDA 12.8 wheel for torch 2.9.1.'
 }
-$envPath = Join-Path $DataRoot 'models/worker-env'
+if (!$ModelRoot) { $ModelRoot = Join-Path $DataRoot 'models' }
+$envPath = Join-Path $ModelRoot 'worker-env'
 $py = Join-Path $envPath 'Scripts/python.exe'
 if (!(Test-Path $py)) {
     py -3.12 -m venv $envPath

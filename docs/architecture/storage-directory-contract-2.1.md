@@ -99,7 +99,7 @@ Tauri 的 `app_local_data_dir()` 由 `tauri.conf.json` 的 `identifier` 决定�
 本项目 `identifier` 是 `local.jim.aiclassroom`，因此实际路径为：
 
 ```
-C:\Users\<用户>\AppData\Local\local.jim.aiclassroom\
+%LOCALAPPDATA%\local.jim.aiclassroom\
 ```
 
 文档早期写的是 `%LOCALAPPDATA%\AI Classroom\`，与实现不符，已更正为符号形式。
@@ -204,13 +204,13 @@ C:\Users\<用户>\AppData\Local\local.jim.aiclassroom\
                   ┌─────────────────────────┐
                   │  classroom.db (全局)     │
                   │  libraries 表：          │
-                  │    lib-A → C:\录音       │
-                  │    lib-B → E:\备份\课堂  │
+                  │    lib-A → <录音库目录>       │
+                  │    lib-B → <备份库目录>  │
                   └─────────────────────────┘
                             │
         ┌───────────────────┴───────────────────┐
         ▼                                       ▼
-   C:\录音\                               E:\备份\课堂\
+   <录音库目录>\                               <备份库目录>\
    ├── objects\                           ├── objects\
    ├── artifacts\                         ├── artifacts\
    └── cache\                             └── cache\
@@ -286,8 +286,8 @@ state = 'online'
 
 | 规则 | 做法 | 反例 |
 |---|---|---|
-| 不硬编码用户名 | `%LOCALAPPDATA%` / `%USERPROFILE%` 环境变量 | `C:\Users\Jim\...` |
-| 不硬编码盘符 | 用 `app_data_dir()` 等 API | `D:\AI Classroom\...` |
+| 不硬编码用户名 | `%LOCALAPPDATA%` / `%USERPROFILE%` 环境变量 | `<用户目录>` |
+| 不硬编码盘符 | 用 `app_data_dir()` 等 API | 固定盘符的应用目录 |
 | 用 `PathBuf` 拼接 | `root.join("objects")` | `format!("{root}\\objects")` |
 | 相对路径入库存 | 数据库存 `objects/sha256/xx/hash` | 存绝对路径 |
 | 长路径 | 声明 `longPathAware` + 超 240 字符报错 | 静默失败 |
@@ -296,7 +296,7 @@ state = 'online'
 
 **[事实]** 现有代码已经基本遵守：`source.rs:59` 用 `to_string_lossy()`（只用于显示名，可接受），路径拼接用 `join()`。
 
-**一个现存问题**：数据库里存的是**绝对路径**（lesson JSON 的 `assets[].path` 是 `C:\Users\Jim\...`）。这在 Library 移动后会全部失效。2.1 的 `object_locations.relative_path` 就是为了修这个。
+**一个现存问题**：数据库里存的是**绝对路径**（lesson JSON 的 `assets[].path` 是 `<用户目录>`）。这在 Library 移动后会全部失效。2.1 的 `object_locations.relative_path` 就是为了修这个。
 
 ## 8. 迁移现有目录
 
@@ -315,7 +315,7 @@ state = 'online'
 
 | 项 | 方法 | 通过标准 |
 |---|---|---|
-| 路径不含用户名 | 全量搜代码 `C:\Users\` | 0 命中（测试除外） |
+| 路径不含用户名 | 检查代码中的硬编码用户目录 | 0 命中（测试除外） |
 | 相对路径入库 | 查 `object_locations.relative_path` | 全部非绝对路径 |
 | Library 移动 | 移动目录后打开 | 提示重新定位，定位后可用 |
 | 盘符变化 | 改盘符后打开 | `volume_id` 识别成功，自动修正 |

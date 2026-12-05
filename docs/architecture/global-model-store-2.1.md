@@ -40,7 +40,7 @@ directory(&root.join("models"))?;
 
 `root` 是课堂库路径。所以：
 
-- **[事实]** 当前库 `C:\Users\Jim\Documents\录音` 里有 **14.5 GB** 模型
+- **[事实]** 当前库 `<课堂库>` 里有 **14.5 GB** 模型
 - 新建一个库 → 重新下载 14.5 GB
 - 备份一个库 → 要处理 14.5 GB（当前 `backup_library` 已排除 `models`，所以备份是残的：还原后模型缺失且**没有任何记录告诉用户缺了什么**）
 
@@ -292,7 +292,7 @@ WHERE released_at IS NULL
 
 ## 9. 迁移现有 14.5 GB
 
-**[事实]** 当前模型在 `C:\Users\Jim\Documents\录音\models\`，共 14.5 GB（Qwen3-ASR 4.38 + faster-whisper 2.88 + ForcedAligner 1.71 + diarization 0.03 + worker-env 5.50）。
+**[事实]** 当前模型在 `<课堂库>\models\`，共 14.5 GB（Qwen3-ASR 4.38 + faster-whisper 2.88 + ForcedAligner 1.71 + diarization 0.03 + worker-env 5.50）。
 
 **Q3 未决**：移动还是复制后校验再删。
 
@@ -326,7 +326,7 @@ WHERE released_at IS NULL
 
 ```
 设置 → 存储 → 模型位置
-  当前：C:\Users\Jim\AppData\Local\AI Classroom\models  (14.5 GB)
+  当前：%LOCALAPPDATA%\local.jim.aiclassroom\models  (14.5 GB)
   [更改…]  [校验完整性]  [清理未使用版本]
 ```
 

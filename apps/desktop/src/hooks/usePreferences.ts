@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { defaults, type Provider } from "../lib/providers";
-import type { GoUsage } from "../types";
+import type { GoUsage, Route } from "../types";
 
 /** 提供商、模型、云端开关、外观与阅读设置。 */
 export function usePreferences() {
@@ -15,6 +15,25 @@ export function usePreferences() {
   const [cloudLessons, setCloudLessons] = useState(
     localStorage.getItem("classroom.cloudLessons") === "true",
   );
+  const [mode, setMode] = useState<"local" | "hybrid" | "cloud" | null>(() => {
+    const value = localStorage.getItem("classroom.processingMode");
+    return value === "local" || value === "hybrid" || value === "cloud" ? value : null;
+  });
+  const [classroomRoute, setClassroomRoute] = useState<Extract<Route, { provider: "DashScope" }> | null>(() => {
+    try {
+      return JSON.parse(localStorage.getItem("classroom.processingConnection") ?? "null");
+    } catch {
+      return null;
+    }
+  });
+  function selectMode(next: "local" | "hybrid" | "cloud") {
+    localStorage.setItem("classroom.processingMode", next);
+    setMode(next);
+  }
+  function selectClassroomConnection(connection: Extract<Route, { provider: "DashScope" }>) {
+    localStorage.setItem("classroom.processingConnection", JSON.stringify(connection));
+    setClassroomRoute(connection);
+  }
   const [apiStatus, setApiStatus] = useState("");
   const [keyStatus, setKeyStatus] = useState("");
   const [goUsage, setGoUsage] = useState<GoUsage | null>(null);
@@ -62,6 +81,10 @@ export function usePreferences() {
   }, [theme]);
 
   return {
+    mode,
+    selectMode,
+    classroomRoute,
+    selectClassroomConnection,
     provider,
     setProvider,
     model,

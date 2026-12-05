@@ -6,8 +6,8 @@ export const defaults = {
 };
 export type Provider = keyof typeof defaults;
 
-export const providerLabel = (provider: Provider) =>
-  provider === "OpenCode" ? "OpenCode Console" : provider;
+export const providerLabel = (provider: Provider | "DashScope") =>
+  provider === "DashScope" ? "阿里云百炼" : provider === "OpenCode" ? "OpenCode Console" : provider;
 
 export const usageLabels: Record<string, string> = {
   rolling: "5 小时",

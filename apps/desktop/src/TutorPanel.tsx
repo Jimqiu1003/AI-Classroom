@@ -14,7 +14,7 @@ export function TutorPanel({
   run,
 }: {
   view: string;
-  provider: Provider;
+  provider: Provider | "DashScope";
   model: string;
   cloudLessons: boolean;
   busy: boolean;

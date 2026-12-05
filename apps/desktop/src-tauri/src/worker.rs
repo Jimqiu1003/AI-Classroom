@@ -128,10 +128,14 @@ impl<'a> Worker<'a> {
         profile: String,
         control: Arc<JobControl>,
     ) -> Self {
-        let mut worker = Self::new(app);
-        worker.profile = Some(profile);
+        let mut worker = Self::new(app).with_profile(profile);
         worker.control = Some(control);
         worker
+    }
+
+    pub(super) fn with_profile(mut self, profile: String) -> Self {
+        self.profile = Some(profile);
+        self
     }
 
     pub(super) fn call(&mut self, request: Value) -> std::result::Result<Value, WorkerFailure> {
@@ -314,7 +318,7 @@ fn command(app: &tauri::AppHandle, profile: Option<&str>) -> Result<Command> {
     } else {
         None
     }
-    .or_else(|| environment(&state, "worker-env"));
+    .or_else(|| (selected != Some("cloud")).then(|| environment(&state, "worker-env")).flatten());
     let python = std::env::var_os("CLASSROOM_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| local.unwrap_or_else(|| resources.join("runtime/python.exe")));
@@ -343,6 +347,11 @@ fn with_model_store(app: &tauri::AppHandle, request: &Value) -> Value {
     let mut request = request.clone();
     if request.is_object() && request.get("root").is_some() {
         request["models"] = json!(app.state::<Store>().models);
+    }
+    if request["route"]["provider"] == "DashScope" {
+        if let Ok(root) = app.path().app_local_data_dir() {
+            request["credentials"] = json!(root.join("credentials"));
+        }
     }
     request
 }

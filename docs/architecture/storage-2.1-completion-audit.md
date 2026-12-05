@@ -196,7 +196,7 @@ ReparsePoint 不是普通目录项），所以判断时要顺着 `fs::metadata` 
 
 ### 5.7 模型 14.5 GB 未迁移（**仍开，等 Q3**）
 
-`models::resolve` 会优先用全局位置，回退到库内。本机走的是回退分支，14.5 GB 还在 `C:\Users\Jim\Documents\录音\models`（junction 到 D 盘）。
+`models::resolve` 会优先用全局位置，回退到库内。本机走的是回退分支，14.5 GB 还在 `<课堂库>\models`（junction 到 D 盘）。
 
 **没动**，因为文档把这件事列为 Q3 待决。
 

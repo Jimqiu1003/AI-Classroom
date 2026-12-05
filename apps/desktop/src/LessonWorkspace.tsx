@@ -39,7 +39,7 @@ export type LessonWorkspaceProps = {
   sourceIssue: (asset: Asset) => string | null;
   lessonActions: LessonActions;
   tutor: TutorSession;
-  provider: Provider;
+  provider: Provider | "DashScope";
   model: string;
   cloudLessons: boolean;
   navigate: (next: string) => void;

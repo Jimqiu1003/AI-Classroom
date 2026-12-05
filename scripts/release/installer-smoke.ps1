@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Setup,
-    [string]$InstallDir = 'D:\AI Classroom Install Test\课堂 中文 路径\AI Classroom Companion',
+    [string]$InstallDir = (Join-Path ([IO.Path]::GetTempPath()) ("课堂 中文 路径-" + [guid]::NewGuid().ToString('N'))),
     [string]$DataRoot = (Join-Path $env:LOCALAPPDATA 'local.jim.aiclassroom'),
     [switch]$SkipRunningCheck,
     [switch]$Keep
@@ -31,6 +31,12 @@ function Record([string]$name, [string]$state, [string]$detail = '') {
 }
 
 $setup = (Resolve-Path -LiteralPath $Setup).Path
+$provider = $null
+$drive = $null
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir, [ref]$provider, [ref]$drive)
+if ($provider.Name -ne 'FileSystem' -or (Test-Path -LiteralPath $InstallDir)) {
+    throw '请选择尚未创建的本机测试目录。'
+}
 $backup = Join-Path ([IO.Path]::GetTempPath()) ("classroom-install-backup-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $backup | Out-Null
 $saved = @{ Uninstall = $false; Manu = $false; Desktop = $false; Start = $false }
@@ -132,13 +138,12 @@ try {
     foreach ($key in @($uninstallKey, $manuRoot)) {
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
     }
-    if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
     foreach ($link in @($desktopLink, $startLink)) {
         if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
     }
     Record 'fresh: 清理环境' 'PASS' '注册表项 / 目标目录 / 快捷方式已清空'
 
-    # --- 1. 全新静默安装（路径含中文、空格、非系统盘） ----------------------
+    # --- 1. 全新静默安装（默认路径含中文和空格） ----------------------------
     $run = Invoke-Exe $setup ("/S /D=" + $InstallDir)
     Record 'install: 退出码 0' ($(if ($run.ExitCode -eq 0) { 'PASS' } else { 'FAIL' })) ("exit=" + $run.ExitCode + ' ' + $run.StdErr.Trim())
     Record 'install: 主程序就位' ($(if (Test-Path -LiteralPath (Join-Path $InstallDir 'classroom-companion.exe')) { 'PASS' } else { 'FAIL' }))
@@ -225,7 +230,7 @@ try {
     if ($appProcess -and !$appProcess.HasExited) { try { $appProcess.Kill() } catch {} }
     foreach ($name in @('classroom-companion', 'python')) {
         Get-Process -Name $name -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) } |
+            Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) } |
             ForEach-Object { try { $_.Kill() } catch {} }
     }
     Restore-State

@@ -42,10 +42,10 @@ jobs:
         run: ./scripts/release/build-windows.ps1
       # 安装界面靠替换 Tauri 生成的 NSIS 模板实现；锚点漂移不会让构建失败，
       # 只会产出界面残缺的安装包，所以模板回归必须跑在真正的模板上。
-      - name: Test installer template
+      - name: Test installer template and portable paths
         run: python -m unittest discover -s tests/release -v
       - name: Test install, upgrade and uninstall
-        # 用 runner 的临时盘而不是固定的 D:\：windows-2022 镜像不一定有 D 盘。
+        # 验收安装路径跟随当前 runner 的临时目录。
         run: |
           ./scripts/release/installer-smoke.ps1 `
             -Setup "./apps/desktop/src-tauri/target/release/distribution/AI-Classroom-Setup-x64.exe" `
@@ -125,6 +125,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: setup-x64
@@ -144,6 +145,6 @@ jobs:
             gh release create "$TAG" --repo "$REPO" --verify-tag \
               out/AI-Classroom-Setup-x64.exe out/AI-Classroom-Setup-x64.exe.sha256 \
               --title "AI Classroom ${TAG#v}" \
-              --notes "Windows x64 安装包及 SHA-256 校验。完整课堂云端处理仍在开发。" \
+              --notes-from-tag \
               "${OPTIONS[@]}"
           fi

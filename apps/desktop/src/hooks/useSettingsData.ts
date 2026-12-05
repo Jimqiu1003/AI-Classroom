@@ -12,6 +12,7 @@ export function useSettingsData({
   view,
   lessonCount,
   cloudLessons,
+  processingProfile,
   setData,
   busy,
   setBusy,
@@ -21,6 +22,7 @@ export function useSettingsData({
   view: string;
   lessonCount: number;
   cloudLessons: boolean;
+  processingProfile: string;
   setData: (value: Catalog) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
@@ -56,7 +58,7 @@ export function useSettingsData({
     let active = true;
     setChecks(null);
     setCheckError("");
-    invoke<ModelChecks>("diagnostics", { cloud: cloudLessons }).then(
+    invoke<ModelChecks>("diagnostics", { cloud: cloudLessons, profile: processingProfile }).then(
       (value) => {
         if (active) setChecks(value);
       },
@@ -67,7 +69,7 @@ export function useSettingsData({
     return () => {
       active = false;
     };
-  }, [view, cloudLessons, checkVersion]);
+  }, [view, cloudLessons, processingProfile, checkVersion]);
 
   async function storageAction(operation: () => Promise<void>, refocus = false) {
     if (storageOperation.current) return;

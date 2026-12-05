@@ -123,7 +123,7 @@
 
 当前本机数据根目录为：
 
-`D:\01_MyProjects\AI Classroom\AI Classroom Data`
+`<自选数据目录>`
 
 建议逻辑分区：
 - `assets/audio/`：原始录音。

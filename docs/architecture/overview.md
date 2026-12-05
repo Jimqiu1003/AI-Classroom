@@ -4,6 +4,8 @@
 - 平台：Windows 11 x64
 - 原则：本地优先、模块化单体、可替换模型、证据可追溯
 
+每节课堂在队列里保留一个待处理标记。阶段顺序、检查点和各次执行记录分别由工作流与执行账本维护。全本地、混合及全云端沿用同一调度模型，详见 [Issue #21](https://github.com/Jimqiu1003/AI-Classroom/issues/21) 和 [处理方式与准备步骤](../product/验收与模型下载.md#三种课堂处理方式)。
+
 ## 1. 架构目标
 
 V1 是单用户 Windows 桌面应用，不需要微服务或云端自建后端。桌面业务由 Rust 协调，AI 模型由独立 Python Worker 承载，数据保存在 SQLite 和本地文件系统。云端 AI 仅通过显式授权的 Provider Adapter 调用。

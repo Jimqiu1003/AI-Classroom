@@ -203,10 +203,15 @@ impl Workflow {
                 if profile == "starter" {
                     continue;
                 }
-                workflow.push(Some(id), "speakers", &[]);
-                workflow.push(Some(id), "verify", &["asr"]);
-                workflow.push(Some(id), "cleanup", &["asr", "verify"]);
-                workflow.push(Some(id), "notes", &["cleanup", "speakers"]);
+                if profile == "cloud" {
+                    workflow.push(Some(id), "cleanup", &["asr"]);
+                    workflow.push(Some(id), "notes", &["asr", "cleanup"]);
+                } else {
+                    workflow.push(Some(id), "speakers", &[]);
+                    workflow.push(Some(id), "verify", &["asr"]);
+                    workflow.push(Some(id), "cleanup", &["asr", "verify"]);
+                    workflow.push(Some(id), "notes", &["cleanup", "speakers"]);
+                }
             } else if profile != "starter" {
                 workflow.push(Some(id), "vision", &[]);
                 workflow.push(Some(id), "notes", &["vision"]);
@@ -287,7 +292,7 @@ impl Workflow {
                 .ok_or("找不到上次执行的阶段")?
                 .operation
                 .as_str();
-            if cloud && runs_on_provider(operation) {
+            if cloud && (runs_on_provider(operation) || (self.profile == "cloud" && operation == "asr")) {
                 return Err("上次云端请求的结果未经确认，请核对后重新授权".into());
             }
         }

@@ -1,6 +1,8 @@
 """Cloud LLM adapters using the Windows credential store and standard library."""
 import base64
 import ctypes
+import hashlib
+import itertools
 from ctypes import wintypes as wt
 import json
 import os
@@ -9,10 +11,11 @@ import re
 import socket
 import ssl
 import tempfile
+import time
 import uuid
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 ENDPOINTS = {
     "DeepSeek": "https://api.deepseek.com/chat/completions",
@@ -205,7 +208,7 @@ DASHSCOPE_MODELS = {
 }
 
 
-def dashscope_sample(key_path, region, workspace, model, task_id=None, *, key=None):
+def dashscope_sample(key_path, region, workspace, model, task_id=None, *, key=None, audio_url=None):
     if not isinstance(region, str) or region not in DASHSCOPE_MODELS:
         raise ValueError("请选择百炼工作空间的地域")
     if not isinstance(workspace, str) or not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", workspace):
@@ -221,9 +224,13 @@ def dashscope_sample(key_path, region, workspace, model, task_id=None, *, key=No
     if key is None:
         key = dashscope_key(key_path)
     if task_id is None:
+        headers = {"X-DashScope-Async": "enable"}
+        if audio_url:
+            headers["X-DashScope-OssResourceResolve"] = "enable"
         reply = send("DashScope", base + "/services/audio/asr/transcription", key, {
-            "model": model, "input": {"file_urls": [DASHSCOPE_SAMPLE]}, "parameters": {},
-        }, extra_headers={"X-DashScope-Async": "enable"}, timeout=25)
+            "model": model, "input": {"file_urls": [audio_url or DASHSCOPE_SAMPLE]},
+            "parameters": {"diarization_enabled": True} if audio_url else {},
+        }, extra_headers=headers, timeout=25)
         submitted = reply.get("output", {}).get("task_id")
         if not isinstance(submitted, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", submitted):
             raise CloudFailure("百炼未返回任务 ID，提交状态未知，请先在控制台核对用量", AMBIGUOUS)
@@ -253,9 +260,15 @@ def dashscope_sample(key_path, region, workspace, model, task_id=None, *, key=No
     # The signed result link is fetched without the API key.
     try:
         with urllib.request.build_opener(NoRedirect()).open(target.geturl(), timeout=15) as response:
-            transcript = json.loads(response.read(256_001))
+            limit = 32 * 1024 * 1024 if audio_url else 256_000
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("transcript too large")
+            transcript = json.loads(raw)
     except (OSError, ValueError):
         raise ValueError("样音已转写，但结果暂时无法下载。可再次查询本次任务。") from None
+    if audio_url:
+        return {"status": "SUCCEEDED", "transcript": transcript, "usage": reply.get("usage") or {}}
     text = "\n".join(
         track["text"] for track in transcript.get("transcripts", [])
         if isinstance(track, dict) and isinstance(track.get("text"), str)
@@ -333,18 +346,129 @@ def speech_connection(root, request):
     identifier = request.get("id") or ""
     model = request.get("model")
     task_id = request.get("taskId")
-    if identifier in (f"legacy-{region}" for region in DASHSCOPE_MODELS):
-        region = identifier.removeprefix("legacy-")
-        return dashscope_sample(root / f"dashscope-{region}.dpapi", region, request.get("workspace"), model, task_id)
-    if not re.fullmatch(r"[0-9a-f]{32}", identifier):
-        raise ValueError("请选择已保存的 API 连接")
-    profile = json.loads(_protect_key((root / f"speech-{identifier}.dpapi").read_bytes(), decrypt=True))
+    profile = _speech_profile(root, identifier, request.get("workspace"))
     provider = profile["provider"]
     if provider == "DashScope":
         return dashscope_sample(None, profile["region"], profile["workspace"], model, task_id, key=profile["key"])
     if task_id is not None:
         raise ValueError("该服务商使用同步转写")
     return _upload_speech_sample(provider, model, profile["key"])
+
+
+def _speech_profile(root, identifier, workspace=None):
+    for region in DASHSCOPE_MODELS:
+        if identifier == f"legacy-{region}":
+            return {
+                "provider": "DashScope", "region": region, "workspace": workspace,
+                "key": dashscope_key(Path(root) / f"dashscope-{region}.dpapi"),
+            }
+    if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        raise ValueError("请选择已保存的 API 连接")
+    path = Path(root) / f"speech-{identifier}.dpapi"
+    return json.loads(_protect_key(path.read_bytes(), decrypt=True))
+
+
+def classroom_connection(root, route):
+    try:
+        profile = _speech_profile(root, route["connection"], route.get("workspace"))
+        if profile["provider"] != "DashScope":
+            raise ValueError("请选择阿里云百炼连接")
+        _speech_config("DashScope", profile["region"], profile["workspace"])
+        if route.get("region") != profile["region"] or route.get("workspace") != profile["workspace"]:
+            raise ValueError("百炼地域或业务空间已改变，请重新选择连接并授权")
+        return profile
+    except (OSError, ValueError, KeyError) as exc:
+        raise CloudFailure("百炼连接不可用，请检查已保存的地域、业务空间与密钥", PRE_SEND) from exc
+
+
+def _upload_classroom_audio(profile, model, source, expected_sha):
+    # Use the official temporary upload service. The API key only reaches the
+    # API host; the signed form, with a generated filename, only reaches OSS.
+    regional = {
+        "cn-beijing": "dashscope.aliyuncs.com",
+        "ap-southeast-1": "dashscope-intl.aliyuncs.com",
+    }
+    endpoint = "https://" + regional[profile["region"]] + "/api/v1/uploads?"
+    policy = send("DashScope", endpoint + urlencode({"action": "getPolicy", "model": model}),
+                  profile["key"], timeout=20)["data"]
+    host = urlsplit(policy["upload_host"])
+    if (host.scheme != "https" or host.username or host.password or host.port not in (None, 443)
+            or host.query or host.fragment or not re.fullmatch(
+                r"[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com", host.hostname or "")):
+        raise ValueError("临时上传地址校验失败")
+    if policy["x_oss_object_acl"] != "private":
+        raise ValueError("百炼临时存储未提供私有上传权限")
+    limit = min(int(policy["max_file_size_mb"]) * 1024 * 1024, 1024**3)
+    if not 0 < source.stat().st_size <= limit:
+        raise ValueError(f"录音超过当前连接的临时上传限制（{limit // 1024**2} MiB），请导入较小的录音")
+    filename = uuid.uuid4().hex + source.suffix.lower()
+    object_key = policy["upload_dir"].rstrip("/") + "/" + filename
+    fields = {
+        "OSSAccessKeyId": policy["oss_access_key_id"],
+        "Signature": policy["signature"], "policy": policy["policy"],
+        "x-oss-object-acl": "private", "x-oss-forbid-overwrite": policy["x_oss_forbid_overwrite"],
+        "key": object_key, "success_action_status": "200",
+    }
+    boundary = uuid.uuid4().hex
+    prefix = "".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        for name, value in fields.items()
+    ).encode() + (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+    # Snapshot and verify the exact approved bytes before any upload.
+    with source.open("rb") as original, tempfile.TemporaryFile() as payload:
+        digest = hashlib.sha256()
+        size = 0
+        for block in iter(lambda: original.read(1024 * 1024), b""):
+            size += len(block)
+            if size > limit:
+                raise ValueError("录音超过临时上传限制")
+            digest.update(block)
+            payload.write(block)
+        if digest.hexdigest() != expected_sha:
+            raise ValueError("录音内容已改变，请重新导入并授权")
+        payload.seek(0)
+        body = itertools.chain([prefix], iter(lambda: payload.read(1024 * 1024), b""), [suffix])
+        upload = urllib.request.Request(host.geturl(), body, {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(prefix) + size + len(suffix)),
+        })
+        with urllib.request.build_opener(NoRedirect()).open(upload, timeout=90):
+            pass
+    return "oss://" + object_key
+
+
+def classroom_audio(root, route, audio, expected_sha):
+    profile = classroom_connection(root, route)
+    model = route["model"]
+    if model not in DASHSCOPE_MODELS[profile["region"]]:
+        raise CloudFailure("所选地域不支持此语音模型", PRE_SEND)
+    try:
+        url = _upload_classroom_audio(profile, model, audio, expected_sha)
+    except CloudFailure as exc:
+        raise CloudFailure(str(exc), PRE_SEND) from None
+    except (ValueError, KeyError, OSError):
+        raise CloudFailure("录音未能上传至百炼临时存储，请检查录音完整性、大小及网络", PRE_SEND) from None
+    args = (None, profile["region"], profile["workspace"], model)
+    options = {"key": profile["key"], "audio_url": url}
+    task = None
+    try:
+        task = dashscope_sample(*args, **options)["taskId"]
+        deadline = time.monotonic() + 15 * 60
+        while time.monotonic() < deadline:
+            result = dashscope_sample(*args, task, **options)
+            if result["status"] == "SUCCEEDED":
+                return result
+            time.sleep(4)
+    except (ValueError, OSError, KeyError, CloudFailure) as exc:
+        if isinstance(exc, CloudFailure) and task is None and exc.http in (400, 401, 403, 404, 429):
+            raise
+        message = f"百炼课堂请求结果未确认（任务 {task}）" if task else "百炼课堂提交状态未知"
+        raise CloudFailure(message + "，请先核对控制台", AMBIGUOUS) from None
+    raise CloudFailure(f"百炼课堂任务 {task} 仍未完成，请先核对控制台", AMBIGUOUS)
 
 
 def _public_connection(identifier, profile):
@@ -400,10 +524,16 @@ def _credential_for(provider, reuse_console=False):
 
 def complete(config,prompt,image=None,structured=False):
     provider,model=config["provider"],config["model"].strip()
-    if provider not in ENDPOINTS or not model:
+    if (provider not in ENDPOINTS and provider != "DashScope") or not model:
         raise CloudFailure("请选择服务商并填写模型 ID", PRE_SEND)
-    url=ENDPOINTS[provider]
-    protocol = "chat-completions" if provider == "DeepSeek" else "responses"
+    if provider == "DashScope":
+        account = classroom_connection(config["credentials"], config)
+        url = f"https://{account['workspace']}.{account['region']}.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        key = account["key"]
+    else:
+        url = ENDPOINTS[provider]
+        key = None
+    protocol = "chat-completions" if provider in ("DeepSeek", "DashScope") else "responses"
     if provider == "OpenCode Go":
         model = model.removeprefix("opencode-go/")
         protocol = config.get("protocol") or ("responses" if model.startswith("gpt-") else "chat-completions")
@@ -418,6 +548,8 @@ def complete(config,prompt,image=None,structured=False):
     if protocol=="chat-completions":
         content=prompt if not uri else [{"type":"text","text":prompt},{"type":"image_url","image_url":{"url":uri}}]
         body={"model":model,"messages":[{"role":"user","content":content}]}
+        if provider == "DashScope":
+            body["enable_thinking"] = False
         if structured:
             body["response_format"]={"type":"json_object"}
     else:
@@ -428,9 +560,9 @@ def complete(config,prompt,image=None,structured=False):
         if structured:
             body["text"]={"format":{"type":"json_object"}}
     if provider == "OpenCode Go":
-        key = _credential_for(provider, config.get("reuse_console") is True)
+        key = key or _credential_for(provider, config.get("reuse_console") is True)
     else:
-        key = _credential_for(provider)
+        key = key or _credential_for(provider)
     data = send(provider,url,key,body,config.get("session"))
     if protocol=="chat-completions":
         answer=data["choices"][0]["message"]["content"]

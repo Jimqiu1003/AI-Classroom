@@ -28,7 +28,7 @@ LANGUAGE = REPO / "scripts/release/installer-zh.nsh"
 TAURI_LANGUAGE = TEMPLATE.with_name("English.nsh")
 
 
-def transform(source, outfile="C:/build/AI-Classroom-Setup-x64.exe"):
+def transform(source, outfile="AI-Classroom-Setup-x64.exe"):
     return build_unified.transform(source, MACRO, LANGUAGE, outfile)
 
 

@@ -101,11 +101,51 @@ def model_status(models, name):
     return ("missing", "缺少或未下载完整："+", ".join(missing)) if missing else ("found", "找到所需文件")
 
 
+# Identity is checked once per unchanged installed version in a Worker session.
+# Older hand-installed directories have no size/digest inventory.
+_verified_models = {}
+
+
+def verify_managed_model(folder):
+    manifest = folder / ".classroom-model.json"
+    if not manifest.is_file():
+        return
+    root = folder.resolve()
+    try:
+        raw = manifest.read_bytes()
+        files = json.loads(raw)["files"]
+        if not isinstance(files, list) or not files:
+            raise ValueError("empty manifest")
+        records = []
+        for item in files:
+            relative = Path(item["path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("invalid path")
+            path = (folder / relative).resolve(strict=True)
+            if not path.is_relative_to(root):
+                raise ValueError("invalid location")
+            stat = path.stat()
+            if stat.st_size != item["bytes"]:
+                raise ValueError("wrong size")
+            records.append((path, stat.st_size, stat.st_mtime_ns, item["sha256"]))
+        identity = (hashlib.sha256(raw).hexdigest(), tuple(records))
+        if _verified_models.get(root) != identity:
+            for path, _, _, expected in records:
+                with path.open("rb") as file:
+                    if hashlib.file_digest(file, "sha256").hexdigest().lower() != expected.lower():
+                        raise ValueError("wrong digest")
+            _verified_models[root] = identity
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("已启用的模型与下载清单不一致，请在模型中心重新校验或安装") from None
+
+
 def local_model(models, name):
     status, detail = model_status(models,name)
     if status != "found":
         raise ValueError(f"{models / name} · {detail}")
-    return str(model_folder(models, name))
+    folder = model_folder(models, name)
+    verify_managed_model(folder)
+    return str(folder)
 
 
 def decoder():
@@ -280,6 +320,36 @@ def transcribe(path, models, checkpoint=None):
     return segments
 
 
+def classroom_transcript(result):
+    """Map provider sentences, aligned words and anonymous speakers to the local contract."""
+    rows, speakers = [], []
+    try:
+        for track in result["transcript"]["transcripts"]:
+            for sentence in track["sentences"]:
+                start = sentence["begin_time"] / 1000
+                end = sentence["end_time"] / 1000
+                if not 0 <= start < end or not isinstance(sentence["text"], str):
+                    raise ValueError("invalid sentence")
+                words = [
+                    [word["begin_time"] / 1000, word["end_time"] / 1000,
+                     word["text"] + word.get("punctuation", "")]
+                    for word in sentence.get("words", [])
+                ]
+                if any(not 0 <= left <= right for left, right, _ in words):
+                    raise ValueError("invalid word")
+                rows.append({"start": start, "end": end, "text": sentence["text"], "words": words})
+                speaker = sentence.get("speaker_id")
+                if type(speaker) is int and speaker >= 0:
+                    speakers.append({"start": start, "end": end, "speaker": f"SPEAKER_{speaker:02d}"})
+        if not rows:
+            raise ValueError("empty transcript")
+    except (KeyError, TypeError, ValueError):
+        raise cloud_api.CloudFailure("百炼转写结果缺少有效的文本或时间戳", cloud_api.RESPONSE_COMPLETE) from None
+    rows.sort(key=lambda item: (item["start"], item["end"]))
+    speakers.sort(key=lambda item: (item["start"], item["end"]))
+    return {"rows": rows, "speakers": speakers, "usage": result["usage"]}
+
+
 def diarize(path, models):
     import torch
     from pyannote.audio import Pipeline
@@ -294,23 +364,40 @@ def diarize(path, models):
             for s,_,who in result.speaker_diarization.itertracks(yield_label=True)]
 
 
+def find_soffice():
+    configured = os.environ.get("CLASSROOM_SOFFICE")
+    if configured:
+        return shutil.which(configured)
+    command = shutil.which("soffice")
+    if command:
+        return command
+    for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(variable)
+        if root:
+            candidate = Path(root) / "LibreOffice" / "program" / "soffice.exe"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 def inspect_pages(path):
-    import pymupdf as fitz
-    from PIL import Image
     with tempfile.TemporaryDirectory() as tmp:
         if path.suffix.lower() == ".pptx":
-            soffice = (os.getenv("CLASSROOM_SOFFICE") or shutil.which("soffice") or
-                       str(Path(os.getenv("ProgramFiles","C:/Program Files"))/"LibreOffice/program/soffice.exe"))
+            soffice = find_soffice()
+            if soffice is None:
+                raise ValueError("处理 PPTX 需先安装 LibreOffice，或将课件另存为 PDF")
             subprocess.run([soffice,
                             "-env:UserInstallation="+(Path(tmp)/"profile").as_uri(),
                             "--headless","--convert-to","pdf","--outdir",tmp,str(path)],check=True)
             path = Path(tmp)/(path.stem+".pdf")
         if path.suffix.lower() == ".pdf":
+            import pymupdf as fitz
             with fitz.open(path) as doc:
                 for page in doc:
                     scale = min(2,1600/max(page.rect.width,page.rect.height))
                     yield page.get_text(),page.get_pixmap(matrix=fitz.Matrix(scale,scale)).tobytes("png")
         else:
+            from PIL import Image
             if path.suffix.lower() == ".heic":
                 import pillow_heif
                 pillow_heif.register_heif_opener()
@@ -440,6 +527,9 @@ def publish_directory(staging, final):
 
 def run(req):
     cfg=req.get("route")
+    if cfg and cfg.get("provider") == "DashScope":
+        cfg = dict(cfg, credentials=req.get("credentials"))
+        req = dict(req, route=cfg)
     if cfg and req.get("lesson",{}).get("id"):
         cfg={**cfg,"session":req["lesson"]["id"]}
         req={**req,"route":cfg}
@@ -460,23 +550,40 @@ def dispatch(req):
         return cloud_api.go_usage(req.get("reuse_console") is True)
     if stage == "credential":
         return cloud_api.credential(req.get("provider","OpenAI"),req["key"])
+    if stage == "cloud_document_readiness":
+        from importlib.util import find_spec
+        suffixes = {Path(asset["path"]).suffix.lower() for asset in req["assets"] if asset["kind"] != "audio"}
+        if ".pptx" in suffixes and find_soffice() is None:
+            raise ValueError("处理 PPTX 需先安装 LibreOffice，或将课件另存为 PDF")
+        if suffixes.intersection({".pdf", ".pptx"}) and not find_spec("pymupdf"):
+            raise ValueError("缺少 PDF 预处理组件。可先单独导入录音，或配置课件预处理环境")
+        pictures = suffixes.difference({".pdf", ".pptx"})
+        if pictures and not find_spec("PIL"):
+            raise ValueError("缺少图片预处理组件。可先单独导入录音，或配置课件预处理环境")
+        if ".heic" in pictures and not find_spec("pillow_heif"):
+            raise ValueError("请先将 HEIC 图片转换为 JPEG 或配置 HEIC 预处理组件")
+        return True
     if stage == "diagnostics":
         from importlib.util import find_spec
-        root=Path(req["root"])
-        weights=model_store(req)
+        weights = model_store(req)
+        profile = os.getenv("CLASSROOM_ASR", "qwen")
+        if profile == "cloud":
+            names, dependencies = (), ()
+        elif profile == "starter":
+            names, dependencies = ("faster-whisper-small.en",), ("faster_whisper",)
+        elif profile == "whisper":
+            names = ("faster-whisper-large-v3", "speaker-diarization-community-1")
+            dependencies = ("torch", "pyannote", "faster_whisper")
+        else:
+            names = ("Qwen3-ASR-1.7B", "Qwen3-ForcedAligner-0.6B", "speaker-diarization-community-1")
+            dependencies = ("torch", "qwen_asr", "pyannote")
         found = []
-        starter = os.getenv("CLASSROOM_ASR") == "starter"
-        names = ["faster-whisper-small.en"] if starter else [
-            name for name in MODEL_FILES if name != "faster-whisper-small.en"
-        ]
         for name in names:
             status, detail = model_status(weights,name)
             found.append({"name":name,"status":status,"detail":detail})
-        packages = {p:bool(find_spec(p)) for p in ["torch","qwen_asr","pyannote","faster_whisper","PIL","pymupdf","pillow_heif"]}
-        if starter:
-            packages = {"faster_whisper": packages["faster_whisper"]}
+        packages = {name: bool(find_spec(name)) for name in dependencies}
         ollama_status = None
-        if not starter and not req.get("cloud"):
+        if profile not in ("starter", "cloud") and not req.get("cloud"):
             llm = os.getenv("CLASSROOM_LLM","qwen3.5:4b")
             port = int(os.getenv("CLASSROOM_OLLAMA_PORT","11434"))
             try:
@@ -532,6 +639,9 @@ def dispatch(req):
             output,_ = model.transcribe(sample,language="en")
             return " ".join(s.text.strip() for s in output)
     if stage == "asr":
+        if (req.get("route") or {}).get("provider") == "DashScope":
+            result = cloud_api.classroom_audio(req["credentials"], req["route"], path, asset["sha256"])
+            return classroom_transcript(result)
         checkpoint = checkpoint_directory(root, req.get("run_id"), asset["id"]) if (
             req.get("run_id") and os.getenv("CLASSROOM_ASR", "qwen") == "qwen"
         ) else None
@@ -617,7 +727,7 @@ def watch_desktop():
 
 # Kept in step with the version in workers/ai/pyproject.toml: a run record names
 # the worker build that produced an artifact, so both must move together.
-WORKER_VERSION = "2.4.0-rc.1"
+WORKER_VERSION = "2.5.0"
 
 IPC_VERSION = 2
 MAX_IPC_FRAME = 32 * 1024 * 1024

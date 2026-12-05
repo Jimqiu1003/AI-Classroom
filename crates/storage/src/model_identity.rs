@@ -388,7 +388,7 @@ mod real_store {
     /// 用**真实模型目录**计算一次身份。
     ///
     /// 默认跳过：它读一个外部目录，仓库里不该依赖本机模型。手动运行：
-    ///   `$env:CLASSROOM_MODEL_DIR="D:\...\models\speaker-diarization-community-1"`
+    ///   `$env:CLASSROOM_MODEL_DIR=(Resolve-Path -LiteralPath '<说话人模型目录>').Path`
     ///   `cargo test --manifest-path crates/storage/Cargo.toml -- --ignored real_model`
     ///
     /// 挑一个小模型跑，因为它证明的是"真实目录能被正确读取和摘要"，而不是

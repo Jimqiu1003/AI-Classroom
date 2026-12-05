@@ -19,13 +19,12 @@ V1 范围：
 
 ## 2. 项目路径与数据边界
 
-- 项目总目录：`D:\01_MyProjects\AI Classroom`
-- 代码工作区：`D:\01_MyProjects\AI Classroom\AI Classroom-workspace`
-- 课堂数据位置：由应用配置解析（`CLASSROOM_DATA` 环境变量优先，其次是 `%APPDATA%\local.jim.aiclassroom\location.json`）。不要假设固定盘符；当前开发机解析到用户目录下的一个课堂库。
-- 本机模型与 Worker 环境：`D:\01_MyProjects\AI Classroom\AI Classroom Data\models`，独立存放，不随课堂库迁移。
-- 本机安装与验收环境：`D:\01_MyProjects\AI Classroom\AI Classroom Lab`
+- 代码工作区：由当前 Git checkout 或 worktree 决定。
+- 课堂数据位置：由应用配置解析（`CLASSROOM_DATA` 优先，其次是当前用户配置目录中的 `location.json`）。
+- 模型与 Worker 环境：由 `storage.models.root` 或当前用户应用数据目录解析，所有课堂共用。
+- 本机安装和验收：使用安装登记或显式指定的测试目录。
 
-不要另建 `AIClassroomData` 等重复数据目录。源码不得写死开发机盘符；运行数据路径必须通过配置解析。发布版默认使用 Windows 用户应用数据目录，并允许用户指定存储位置。
+不要另建 `AIClassroomData` 等重复数据目录。运行代码、安装器、构建和验收脚本均须通过系统目录、仓库相对路径、安装登记或用户配置解析本地文件路径。本机专用绝对路径保存在本机配置中。发布版默认使用 Windows 用户应用数据目录，并允许用户指定存储位置。
 
 以下内容不得提交到 Git：
 - 真实课堂录音、课件、学生资料及其转录；
