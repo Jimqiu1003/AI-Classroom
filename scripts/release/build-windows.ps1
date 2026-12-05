@@ -19,6 +19,30 @@ if (!$Output) {
     $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 }
 
+$previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$separator = [string][char]0x1f
+[string[]]$flags = if ($null -ne $previousRustFlags) {
+    @($previousRustFlags -split $separator | Where-Object { $_ })
+} else {
+    @($env:RUSTFLAGS -split '\s+' | Where-Object { $_ })
+}
+# Rust embeds source filenames even in optimized builds. Referring to them by
+# origin keeps diagnostics useful without exposing the build machine's paths.
+foreach ($source in @(
+    @{ Path = $HOME; Label = 'build-home' },
+    @{ Path = $env:CARGO_HOME; Label = 'cargo' },
+    @{ Path = $env:RUSTUP_HOME; Label = 'rustup' },
+    @{ Path = $repo; Label = 'workspace' }
+)) {
+    if (!$source.Path) { continue }
+    $root = [IO.Path]::GetFullPath($source.Path)
+    if ($root -eq [IO.Path]::GetPathRoot($root)) { continue }
+    $root = $root.TrimEnd('\', '/')
+    $flags += "--remap-path-prefix=$root=$($source.Label)"
+    $flags += "--remap-path-prefix=$($root.Replace('\', '/'))=$($source.Label)"
+}
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join $separator
+
 Push-Location $desktop
 try {
     if ($SkipFrontendBuild) {
@@ -70,4 +94,5 @@ try {
     }
 } finally {
     Pop-Location
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousRustFlags
 }

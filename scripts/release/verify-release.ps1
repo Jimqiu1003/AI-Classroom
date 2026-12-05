@@ -34,9 +34,20 @@ $release = Join-Path $native 'target/release'
 $productVersion = (Get-Content -LiteralPath (Join-Path $native 'tauri.conf.json') -Raw | ConvertFrom-Json).version
 $results = [System.Collections.Generic.List[object]]::new()
 
-# MSVC 环境：cargo 需要 link.exe，未加载时会以 "link.exe not found" 失败。
-$vcvars = 'D:\05_Software\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
-$msvc = Test-Path -LiteralPath $vcvars
+# 优先复用已加载的开发者环境。普通 PowerShell 通过 Visual Studio 安装器发现 MSVC。
+$msvc = [bool]($env:VCToolsInstallDir -and (Get-Command link.exe -CommandType Application -ErrorAction SilentlyContinue))
+$msvcPrefix = ''
+if (!$msvc) {
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $vcvars = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC/Auxiliary/Build/vcvars64.bat' | Select-Object -First 1
+        if ($vcvars -and (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            $msvc = $true
+            $msvcPrefix = "call `"$vcvars`" >nul 2>&1 && "
+        }
+    }
+}
 
 function Add-Result([string]$name, [string]$status, [string]$detail = '') {
     $results.Add([pscustomobject]@{ Name = $name; Status = $status; Detail = $detail })
@@ -57,7 +68,7 @@ function Invoke-Step {
         Add-Result $Name 'FAIL' '找不到 vcvars64.bat，cargo 无法链接'
         return $false
     }
-    $prefix = if ($RequireMsvc) { "call `"$vcvars`" >nul 2>&1 && " } else { '' }
+    $prefix = if ($RequireMsvc) { $msvcPrefix } else { '' }
     Push-Location $WorkDir
     try {
         $out = cmd /c "$prefix$Command 2>&1"
@@ -127,8 +138,17 @@ foreach ($crate in @(
     @{ Name = 'desktop'; Path = 'apps/desktop/src-tauri/Cargo.toml' },
     @{ Name = 'storage'; Path = 'crates/storage/Cargo.toml' }
 )) {
-    $out = cmd /c "call `"$vcvars`" >nul 2>&1 && cargo check --manifest-path $($crate.Path) --all-targets 2>&1"
-    $code = $LASTEXITCODE
+    if (!$msvc) {
+        Add-Result "$($crate.Name) 编译" 'FAIL' '未发现 Visual Studio C++ 编译工具'
+        continue
+    }
+    Push-Location $repo
+    try {
+        $out = cmd /c "${msvcPrefix}cargo check --manifest-path $($crate.Path) --all-targets 2>&1"
+        $code = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
     $warnings = @($out | Where-Object { $_ -match $warnPattern })
     if ($code -ne 0) {
         Add-Result "$($crate.Name) 编译" 'FAIL' (($out | Select-Object -Last 8) -join "`n")
@@ -159,7 +179,7 @@ $null = Invoke-Step '前端构建' 'npm run build' -WorkDir $desktop
 
 # 安装界面靠替换 Tauri 生成的 NSIS 模板实现，锚点漂移不会让构建失败、只会产出
 # 一个界面残缺的安装包。这些用例把每条锚点钉住，跑在构建之前。
-$null = Invoke-Step '安装器模板回归' 'python -m unittest discover -s tests/release' -WorkDir $repo
+$null = Invoke-Step '源码路径回归' 'python -m unittest discover -s tests/release -p test_portable_paths.py -k shipped' -WorkDir $repo
 
 # ---------------------------------------------------------------- 6. Release 构建
 Write-Host "`n=== 6. Release 构建 ===" -ForegroundColor White
@@ -170,23 +190,10 @@ if ($SkipBuild) {
     Add-Result 'Release 构建' 'SKIP' '按参数跳过'
     Add-Result '安装包构建' 'SKIP' '按参数跳过'
 } else {
-    $built = Invoke-Step 'Release 构建' 'npm run tauri build -- --bundles nsis' -WorkDir $desktop -RequireMsvc
-
-    # Tauri 只生成模板；注入安装界面、语言与图标之后才是可发布的安装包。
-    Write-Host "`n>> 安装包构建" -ForegroundColor Cyan
-    $template = Join-Path $release 'nsis/x64/installer.nsi'
-    $makensis = Join-Path $env:LOCALAPPDATA 'tauri/NSIS/makensis.exe'
-    if (!(Test-Path -LiteralPath $template)) {
-        Add-Result '安装包构建' 'FAIL' "Tauri 没有生成 $template"
-    } else {
-        if (Test-Path -LiteralPath $distribution) { Remove-Item -LiteralPath $distribution -Force }
-        $out = & python -B (Join-Path $repo 'scripts/release/build-unified.py') `
-            --template $template --makensis $makensis --output $distribution 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Add-Result '安装包构建' 'PASS'
-        } else {
-            Add-Result '安装包构建' 'FAIL' ((($out | Select-Object -Last 6) -join "`n"))
-        }
+    if (Test-Path -LiteralPath $distribution) { Remove-Item -LiteralPath $distribution -Force }
+    $built = Invoke-Step 'Release 与安装包构建' 'pwsh -NoProfile -File scripts/release/build-windows.ps1' -RequireMsvc
+    if ($built) {
+        $null = Invoke-Step '安装器模板和产物路径回归' 'python -m unittest discover -s tests/release'
     }
 }
 

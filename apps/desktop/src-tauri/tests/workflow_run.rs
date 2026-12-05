@@ -99,6 +99,19 @@ fn a_cloud_approval_survives_reload_and_rejects_changed_inputs() {
 }
 
 #[test]
+fn cloud_graph_uses_provider_word_and_speaker_timings_without_local_stages() {
+    let lesson = json!({"assets":[{"id":"audio","kind":"audio"}]});
+    let mut cloud = Workflow::for_lesson(&lesson, "cloud").unwrap();
+    let steps: Vec<_> = cloud.nodes.iter().map(|node| node.operation.as_str()).collect();
+    assert_eq!(steps, ["asr", "cleanup", "notes", "summary"]);
+    cloud.start("audio/asr").unwrap();
+    assert!(cloud.recover(true).is_err());
+    let hybrid = Workflow::for_lesson(&lesson, "qwen").unwrap();
+    assert!(hybrid.nodes.iter().any(|node| node.operation == "speakers"));
+    assert!(hybrid.nodes.iter().any(|node| node.operation == "verify"));
+}
+
+#[test]
 fn starter_graph_never_requires_gpu_notes_or_cloud_nodes() {
     let lesson = json!({"assets":[{"id":"audio","kind":"audio"}, {"id":"deck","kind":"slides"}]});
     let flow = Workflow::for_lesson(&lesson, "starter").unwrap();

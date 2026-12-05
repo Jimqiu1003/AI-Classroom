@@ -154,7 +154,7 @@ if storage_operations.contains_pending_gc() {
   "library": {
     "id": "lib-uuid",
     "name": "主库",
-    "root_path": "C:\\Users\\Jim\\Documents\\录音"
+    "root_path": "<课堂库>"
   },
   "database": {
     "path": "database/classroom.db",
@@ -179,7 +179,7 @@ if storage_operations.contains_pending_gc() {
      "sha256": "…", "source_url": "…", "byte_size": 4592000000}
   ],
   "external_refs": [
-    {"asset_id": "…", "path": "D:\\外部\\录音.mp3",
+    {"asset_id": "…", "path": "<外部录音路径>",
      "sha256": "…", "included": false,
      "warning": "原文件未纳入备份，恢复后需重新关联"}
   ],
@@ -302,7 +302,7 @@ if storage_operations.contains_pending_gc() {
 - 数据库里的 `object_locations.relative_path` 是相对路径 ✓
 - **但** `external_refs` 里的绝对路径会失效 → 明确提示
 
-**这是 2.1 相较现状的改进**：**[事实]** 现在 lesson JSON 里存的是绝对路径 `C:\Users\Jim\...`，跨机器恢复后全部失效。
+**这是 2.1 相较现状的改进**：**[事实]** 现在 lesson JSON 里存的是绝对路径 `<用户目录>`，跨机器恢复后全部失效。
 
 ### 5.4 恢复后的验证报告
 
@@ -321,7 +321,7 @@ if storage_operations.contains_pending_gc() {
       qwen3-asr-1.7b 2025-09      [下载]
       faster-whisper-large-v3     [下载]
   ⚠ 外部引用 1 个未纳入备份
-      D:\外部\录音.mp3            [重新关联]
+      <外部录音路径>            [重新关联]
 ```
 
 ## 6. 备份损坏检测

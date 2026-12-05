@@ -236,7 +236,7 @@ FunctionEnd
 ;  已被安装过：原位升级 / 拒绝降级
 ;
 ;  Tauri 原版把 InstallLocation 读出来当目录用，但它自己写入时是带引号的
-;  （InstallLocation = "$\"$INSTDIR$\""），于是 "C:\X\" 变成 C:\X"，后面的
+;  （InstallLocation = "$\"$INSTDIR$\""），误去掉首引号会留下尾引号，后面的
 ;  FileExists 永远失败。这里两头都剥掉再判断。
 ; ---------------------------------------------------------------------------
 !macro ClassroomDetectInstall
@@ -525,7 +525,7 @@ Function ClassroomPageOptionsLeave
   ${EndIf}
   StrLen $R3 $R1
   ${If} $R3 < 4
-    MessageBox MB_ICONEXCLAMATION|MB_OK "不能直接装到磁盘根目录，请在一级文件夹里，例如 D:\Apps\AI Classroom。"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "不能直接装到磁盘根目录，请在所选磁盘上新建一个 AI Classroom 文件夹。"
     Abort
   ${EndIf}
   IntOp $R3 $R3 - 1

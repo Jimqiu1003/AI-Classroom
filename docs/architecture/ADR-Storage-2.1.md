@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS jobs(lesson TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS cloud_requests(...);
 ```
 
-**[事实]** 真实数据库（`C:\Users\Jim\Documents\录音\database\classroom.db`，`user_version = 4`）的表清单与行数：
+**[事实]** 真实数据库（`<课堂库>\database\classroom.db`，`user_version = 4`）的表清单与行数：
 
 | 表 | 列数 | 行数 | 职责 |
 |---|---|---|---|

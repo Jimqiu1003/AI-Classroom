@@ -32,18 +32,20 @@ import { LessonWorkspace } from "./LessonWorkspace";
 import { LessonItem } from "./LessonLibrary";
 import { TutorPanel } from "./TutorPanel";
 import { SettingsView } from "./SettingsView";
-import { FirstRunNotice } from "./FirstRunNotice";
+import { ProcessingModes } from "./FirstRunNotice";
 import type { LessonActions } from "./StudyNotes";
 
 function App() {
   const prefs = usePreferences();
-  const { provider, model, cloudLessons, compact, font, processingProfile } = prefs;
+  const { provider, model, compact, font, processingProfile, mode } = prefs;
+  const cloudLessons = mode === null ? prefs.cloudLessons : mode !== "local";
   const route = {
     provider,
     model: model.trim(),
     protocol: provider === "OpenCode Go" && prefs.goProtocol ? prefs.goProtocol : undefined,
     reuse_console: provider === "OpenCode Go" && prefs.reuseConsole,
   };
+  const classroomRoute = cloudLessons ? prefs.classroomRoute ?? route : route;
   const catalog = useCatalogData();
   const { data, pending, busy, error, setError, action } = catalog;
 
@@ -126,18 +128,23 @@ function App() {
   const queue = useJobQueue({
     cloudLessons,
     processingProfile,
-    provider,
-    model,
-    route,
+    mode,
+    route: classroomRoute,
+    onOpenSettings: () => setView("设置"),
     view,
     lessonId: lesson?.id,
     runningCount: running.length,
   });
-  const tutor = useTutorSession({ view, cloudLessons, provider, model, route });
+  const tutor = useTutorSession({
+    view, cloudLessons, provider: classroomRoute.provider,
+    model: classroomRoute.model, route: classroomRoute,
+    needsConnection: mode === "cloud" && !prefs.classroomRoute,
+  });
   const settings = useSettingsData({
     view,
     lessonCount: data.lessons.length,
     cloudLessons,
+    processingProfile: mode === "cloud" ? "cloud" : prefs.processingProfile,
     setData: catalog.setData,
     busy,
     setBusy: catalog.setBusy,
@@ -248,7 +255,8 @@ function App() {
       >
         <div role="alert">{error}</div>
         <RecordingExitGuard />
-        <FirstRunNotice onOpenSettings={() => setView("设置")} />
+        {view === "首页" && data.lessons.length === 0 &&
+          <ProcessingModes prefs={prefs} onOpenSettings={() => setView("设置")} />}
         {view === "首页" && (
           <HomeView
             activeLessons={activeLessons}
@@ -345,8 +353,8 @@ function App() {
             sourceIssue={sourceIssue}
             lessonActions={lessonActions}
             tutor={tutor}
-            provider={provider}
-            model={model}
+            provider={classroomRoute.provider}
+            model={classroomRoute.model}
             cloudLessons={cloudLessons}
             navigate={navigate}
             queueLesson={queue.queueLesson}
@@ -376,8 +384,8 @@ function App() {
         {view === "答疑" && (
           <TutorPanel
             view={view}
-            provider={provider}
-            model={model}
+            provider={classroomRoute.provider}
+            model={classroomRoute.model}
             cloudLessons={cloudLessons}
             busy={busy}
             tutor={tutor}

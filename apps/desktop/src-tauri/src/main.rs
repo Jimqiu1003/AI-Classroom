@@ -636,13 +636,16 @@ fn removed_lessons(state: State<Store>) -> Result<Vec<Value>> {
 }
 
 #[tauri::command]
-async fn diagnostics(app: tauri::AppHandle, cloud: Option<bool>) -> Result<Value> {
+async fn diagnostics(app: tauri::AppHandle, cloud: Option<bool>, profile: Option<String>) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Store>();
-        call_worker(
-            &app,
-            json!({"stage":"diagnostics","root":state.root,"cloud":cloud.unwrap_or(false)}),
-        )
+        let profile = profile.filter(|profile| !profile.is_empty()).unwrap_or_else(jobs::selected_profile);
+        if !matches!(profile.as_str(), "qwen" | "whisper" | "starter" | "cloud") {
+            return Err("课堂处理配置无效".into());
+        }
+        worker::Worker::new(&app).with_profile(profile).call(
+            json!({"stage":"diagnostics","root":state.root,"cloud":cloud.unwrap_or(false)})
+        ).map_err(String::from)
     })
     .await
     .map_err(err)?
@@ -693,6 +696,21 @@ async fn speech_connection(app: tauri::AppHandle, request: Value) -> Result<Valu
     .map_err(err)?
 }
 fn validate_route(cfg: &Value) -> Result<()> {
+    if cfg["provider"] == "DashScope" {
+        let allowed = |value: &Value| value.as_str().is_some_and(|id| (1..=63).contains(&id.len())
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id.as_bytes()[id.len() - 1].is_ascii_alphanumeric()
+            && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'));
+        if cfg["model"] != "qwen3.6-plus"
+            || !matches!(cfg["region"].as_str(), Some("cn-beijing" | "ap-southeast-1"))
+            || !allowed(&cfg["workspace"])
+            || !allowed(&cfg["connection"])
+            || cfg["asr_model"] != "qwen-audio-3.1-asr-flash-filetrans"
+        {
+            return Err("请在设置中选择有效的百炼课堂连接".into());
+        }
+        return Ok(());
+    }
     if !matches!(
         cfg["provider"].as_str(),
         Some("DeepSeek" | "OpenCode" | "OpenCode Go" | "OpenAI")
@@ -756,16 +774,18 @@ fn main() {
          library::recover(&cfg, &app.path().app_local_data_dir().map_err(|e| e.to_string())?, error)
      }).map_err(std::io::Error::other)?;
  let library::Library {root,db,message}=library;
- // 模型根可配（`storage.models.root`）：权重是 10 GB 级别的数据，通常在非系统盘。
- // 本机 14.5 GB 在 D 盘，而 `app_local_data_dir()` 在 C 盘，默认值对它是错的。
+ // 优先读取用户选定的模型库，否则跟随当前账户的应用数据目录。
  let model_default=app.path().app_local_data_dir()?.join("models");
  let model_shared=classroom_storage::model_root(&db,&model_default);
- let (models,model_message)=models::resolve(model_shared,&root);
+ let (models,model_message)=if classroom_storage::setting(&db,"storage.models.explicit").as_deref()==Some("true") {
+     (model_shared,None)
+ } else {
+     models::resolve(model_shared,&root)
+ };
  if let Some(note)=&model_message{eprintln!("模型库：{note}");}
  // 库内有模型而共享位置为空：把库内 `models` **真正所在**的位置登记成共享根。
  //
- // 这是零拷贝那条路。本机的库内 `models` 是 junction，指向 D 盘的 14.5 GB；
- // 复制到 C 盘既慢又占系统盘，而共享模型库要的本来就只是"一个稳定位置"。
+ // 旧模型库可能通过 junction 指向其他磁盘。记录其真实位置即可复用已有文件。
  // 登记它，下次 `resolve` 直接命中共享分支，库内那个 junction 变成可有可无。
  //
  // 只在两个条件同时成立时写：`resolve` 走了回退（说明共享位置是空的），
@@ -898,7 +918,7 @@ fn main() {
         let store=window.state::<Store>();
         if let Ok(mut pending)=store.dropped.lock(){*pending=paths.clone();};
      }
- }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::preview_cloud_lesson,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::inspect_model_manifest,models::preview_models_migration,models::migrate_models,models::model_identities,models::measure_model_identity,models::download_model,models::pause_model_download,models::resume_model_download,models::activate_model,models::model_jobs,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,speech_connection,lesson_diagnostics,search_lessons,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_waveform,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
+ }).invoke_handler(tauri::generate_handler![catalog,archive_lesson,processing_audio,create_course,rename_lesson,revision,dropped_files,import_lesson,revise,jobs::preview_cloud_lesson,jobs::enqueue,jobs::set_job_priority,jobs::stop_job,resource::resource_status,resource::optimize_resources,models::choose_model_store,models::inspect_model_manifest,models::preview_models_migration,models::migrate_models,models::model_identities,models::measure_model_identity,models::download_model,models::pause_model_download,models::resume_model_download,models::discard_model_download,models::activate_model,models::model_jobs,models::catalog::model_setup,models::catalog::install_model_setup,models::catalog::enable_model_setup,models::catalog::save_model_download_token,models::catalog::local_ollama_status,models::catalog::pull_local_ollama_model,save_manual_notes,save_manual_segment,tutor,cloud_attempts,abandon_attempt,export_text,choose_data,library::inspect_data,library::stage_data,library::cancel_data_switch,library::backup_data,library::restore_data,delete_lesson,restore_lesson,removed_lessons,prepare_external_sources,review_segment,diagnostics,store_cloud_key,cloud_key_status,check_go_usage,speech_connection,lesson_diagnostics,search_lessons,recording::commands::list_recording_devices,recording::commands::recording_permission_status,recording::commands::recording_status,recording::commands::recording_waveform,recording::commands::recording_start,recording::commands::recording_stop,recording::commands::recording_recoverable,recording::commands::recording_recover,recording::commands::recording_discard,recording::commands::recording_import]).run(tauri::generate_context!()).expect("无法启动课堂学习伴侣");
 }
 
 

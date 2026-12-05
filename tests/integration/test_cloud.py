@@ -31,6 +31,31 @@ class DashScopeSample(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cloud_api.dashscope_key(path)
 
+    def test_classroom_normalizes_words_and_anonymous_speakers(self):
+        result = {"usage": {"duration": 3}, "transcript": {"transcripts": [{"sentences": [{
+            "begin_time": 100, "end_time": 1300, "text": "Read chapter two.",
+            "speaker_id": 3, "words": [{"begin_time": 100, "end_time": 300, "text": "Read"}],
+        }]}]}}
+        output = worker.classroom_transcript(result)
+        self.assertEqual(output["rows"][0]["words"], [[0.1, 0.3, "Read"]])
+        self.assertEqual(output["speakers"], [{"start": 0.1, "end": 1.3, "speaker": "SPEAKER_03"}])
+        self.assertEqual(output["usage"], {"duration": 3})
+
+    @patch.object(cloud_api, "classroom_connection", return_value={"region": "cn-beijing", "workspace": "ws-test", "key": "test"})
+    @patch.object(cloud_api, "_upload_classroom_audio", return_value="oss://fixture/sample.wav")
+    @patch.object(cloud_api, "dashscope_sample")
+    def test_failed_task_query_does_not_make_classroom_upload_retryable(self, sample, upload, profile):
+        sample.side_effect = [
+            {"taskId": "known-id"},
+            cloud_api.CloudFailure("network", cloud_api.PRE_SEND),
+        ]
+        with self.assertRaises(cloud_api.CloudFailure) as error:
+            cloud_api.classroom_audio("fixture", {"model": "paraformer-v2"}, Path("fixture.wav"), "digest")
+        self.assertEqual(error.exception.phase, cloud_api.AMBIGUOUS)
+        self.assertIn("known-id", str(error.exception))
+        upload.assert_called_once()
+        self.assertEqual(sample.call_count, 2)
+
     def test_long_key_mask_keeps_the_ends_in_a_bounded_display(self):
         self.assertEqual(cloud_api.mask_key("sk-ws-AS" + "x" * 400 + "YU"),
                          "sk-ws-AS" + "*" * 18 + "YU")

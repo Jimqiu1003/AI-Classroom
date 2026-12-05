@@ -1,6 +1,7 @@
 import React from "react";
 import { StorageSettings } from "./StorageSettings";
 import { EnvironmentSettings } from "./EnvironmentSettings";
+import { ProcessingModes } from "./FirstRunNotice";
 import { CloudSettings } from "./CloudSettings";
 import type { Catalog, Route } from "./types";
 import type { Preferences } from "./hooks/usePreferences";
@@ -29,7 +30,8 @@ export function SettingsView({
   return (
     <>
       <h2>设置</h2>
-      <p className="page-lede">调整外观、数据位置与云端服务。</p>
+      <p className="page-lede">调整处理方式、外观、数据位置与云端服务。</p>
+      <ProcessingModes prefs={prefs} />
       <div className="settings-group">
         <h3>外观与阅读</h3>
         <label>
@@ -68,7 +70,6 @@ export function SettingsView({
         busy={busy}
         settings={settings}
       />
-      <EnvironmentSettings data={data} prefs={prefs} settings={settings} />
       <CloudSettings
         prefs={prefs}
         busy={busy}
@@ -77,6 +78,7 @@ export function SettingsView({
         setCloud={setCloud}
         refreshCloudAttempts={refreshCloudAttempts}
       />
+      <EnvironmentSettings data={data} prefs={prefs} settings={settings} />
     </>
   );
 }

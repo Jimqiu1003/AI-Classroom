@@ -142,21 +142,23 @@ export function CloudSettings({
           在 Go 中使用之前保存的 OpenCode Key
         </label>
       )}
-      <label>
-        <input
-          type="checkbox"
-          checked={cloudLessons}
-          onChange={(e) => {
-            setCloudLessons(e.target.checked);
-            setCloud(e.target.checked);
-            localStorage.setItem(
-              "classroom.cloudLessons",
-              String(e.target.checked),
-            );
-          }}
-        />
-        课堂整理与笔记使用云端模型
-      </label>
+      {prefs.mode === null && (
+        <label>
+          <input
+            type="checkbox"
+            checked={cloudLessons}
+            onChange={(e) => {
+              setCloudLessons(e.target.checked);
+              setCloud(e.target.checked);
+              localStorage.setItem(
+                "classroom.cloudLessons",
+                String(e.target.checked),
+              );
+            }}
+          />
+          课堂整理与笔记使用云端模型
+        </label>
+      )}
       <label>
         {provider} API Key
         <input
@@ -250,7 +252,7 @@ export function CloudSettings({
         和本地语言模型下载。语音识别、说话人分离和音频复核仍使用本机模型。处理课件图片时请选择支持视觉输入的模型。
       </p>
     </div>,
-    <SpeechSettings busy={busy} run={run} key="asr" />,
+    <SpeechSettings prefs={prefs} busy={busy} run={run} key="asr" />,
   ];
 }
 
@@ -286,7 +288,8 @@ const maskSpeechKey = (key: string) => key.length <= 12
   ? "*".repeat(key.length)
   : key.slice(0, 8) + "*".repeat(Math.min(key.length - 10, 18)) + key.slice(-2);
 
-function SpeechSettings({ busy, run }: {
+function SpeechSettings({ prefs, busy, run }: {
+  prefs: Preferences;
   busy: boolean;
   run: (fn: () => Promise<unknown>) => void;
 }) {
@@ -365,7 +368,7 @@ function SpeechSettings({ busy, run }: {
   const canTest = !busy && !!selected && (selected.provider !== "DashScope" || workspacePattern.test(selectedWorkspace));
 
   return (
-    <div className="settings-group speech-api-settings">
+    <div className="settings-group speech-api-settings" id="speech-api-settings">
       <h3>语音识别 API</h3>
       <button disabled={busy} onClick={() => { setKey(""); setAdding(!adding); }}>
         {adding ? "取消添加" : "添加 API"}
@@ -449,13 +452,26 @@ function SpeechSettings({ busy, run }: {
               {models.map((item) => <option key={item} value={item}>{item}</option>)}
             </select>
           </label>
+          {selected.provider === "DashScope" && (
+            <button disabled={!canTest} onClick={() => {
+              if (!selected.region) return;
+              prefs.selectClassroomConnection({
+                provider: "DashScope", model: "qwen3.6-plus", asr_model: "qwen-audio-3.1-asr-flash-filetrans",
+                connection: selected.id, region: selected.region, workspace: selectedWorkspace,
+              });
+              setStatus("已选为课堂云端连接");
+            }}>
+              {prefs.classroomRoute?.connection === selected.id &&
+                prefs.classroomRoute.workspace === selectedWorkspace ? "更新课堂连接" : "用于课堂处理"}
+            </button>
+          )}
           <div className="speech-api-actions">
             <button disabled={!canTest} onClick={() => testSample(false)}>测试语音识别</button>
             {taskId && <button disabled={!canTest} onClick={() => testSample(true)}>查询上次测试</button>}
           </div>
         </>
       )}
-      <p>测试使用公开英文样音，可能计入用量。课堂录音继续使用本地模型。</p>
+      <p>测试使用公开英文样音，可能计入用量。完全云端模式只使用已选择并授权的百炼课堂连接。</p>
       <p role="status">{status}</p>
       {result?.text && <p>{result.text}</p>}
       {result?.usage?.total_tokens != null && <p>服务商报告用量 {result.usage.total_tokens} Token</p>}

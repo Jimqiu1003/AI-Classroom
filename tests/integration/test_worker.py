@@ -15,6 +15,42 @@ spec.loader.exec_module(worker)
 
 class WorkerContract(unittest.TestCase):
 
+    def test_soffice_uses_configured_path_then_path_and_system_folders(self):
+        with tempfile.TemporaryDirectory(prefix="课堂 测试-") as directory:
+            root = Path(directory)
+            soffice = root / "LibreOffice" / "program" / "soffice.exe"
+            soffice.parent.mkdir(parents=True)
+            soffice.touch()
+            with patch.dict(os.environ, {"ProgramW6432": str(root)}, clear=True):
+                with patch.object(worker.shutil, "which", return_value=None):
+                    self.assertEqual(worker.find_soffice(), str(soffice))
+                with patch.object(worker.shutil, "which", return_value="soffice-on-path"):
+                    self.assertEqual(worker.find_soffice(), "soffice-on-path")
+            with patch.dict(os.environ, {"CLASSROOM_SOFFICE": str(soffice)}, clear=True):
+                with patch.object(worker.shutil, "which", return_value=str(soffice)) as which:
+                    self.assertEqual(worker.find_soffice(), str(soffice))
+                    which.assert_called_once_with(str(soffice))
+            with patch.dict(os.environ, {}, clear=True), patch.object(worker.shutil, "which", return_value=None):
+                self.assertIsNone(worker.find_soffice())
+
+    def test_installed_manifest_checks_equal_size_tampering_before_load(self):
+        import hashlib
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            weight = folder / "weight.bin"
+            weight.write_bytes(b"good")
+            (folder / ".classroom-model.json").write_text(json.dumps({"files": [{
+                "path": weight.name, "bytes": 4, "sha256": hashlib.sha256(b"good").hexdigest(),
+            }]}), encoding="utf-8")
+            worker.verify_managed_model(folder)
+            original = weight.stat()
+            weight.write_bytes(b"evil")
+            os.utime(weight, ns=(original.st_atime_ns, original.st_mtime_ns + 1_000_000_000))
+            with self.assertRaisesRegex(ValueError, "清单不一致"):
+                worker.verify_managed_model(folder)
+
     def test_weights_come_from_the_shared_store_the_request_names(self):
         """The desktop shares one model store across libraries; a request without
         the key still names the old in-library location."""

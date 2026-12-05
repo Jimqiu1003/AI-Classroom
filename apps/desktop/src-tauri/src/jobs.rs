@@ -33,6 +33,8 @@ pub(super) fn preview_cloud_lesson(
         "title": lesson["title"],
         "course": lesson["course"],
         "assets": names,
+        "uploadsAudio": profile == "cloud" && lesson["assets"].as_array()
+            .is_some_and(|assets| assets.iter().any(|asset| asset["kind"] == "audio")),
     }))
 }
 
@@ -40,8 +42,16 @@ fn plan_cloud_lesson(lesson: &Value, profile: &str, route: &Value) -> Result<Clo
     validate_route(route)?;
     match profile {
         "qwen" | "whisper" => {}
+        "cloud" if route["provider"] == "DashScope" => {}
+        "cloud" => return Err("完全云端处理需要百炼语音与整理连接".into()),
         "starter" => return Err("Starter 只运行本地音频转录，请选择 Full 再授权云端处理".into()),
         _ => return Err("未知处理配置".into()),
+    }
+    if route["provider"] == "DashScope" {
+        return CloudPlan::for_lesson(lesson, profile, &json!({
+            "provider": route["provider"], "model": route["model"], "connection": route["connection"],
+            "region": route["region"], "workspace": route["workspace"], "asr_model": route["asr_model"],
+        }));
     }
     let protocol = match route["protocol"].as_str() {
         Some(value @ ("responses" | "chat-completions")) => Some(value),
@@ -73,8 +83,11 @@ pub(super) fn enqueue(
     }
 
     let profile = profile.unwrap_or_else(selected_profile);
-    if !matches!(profile.as_str(), "starter" | "whisper" | "qwen") {
+    if !matches!(profile.as_str(), "starter" | "whisper" | "qwen" | "cloud") {
         return Err("未知处理配置".into());
+    }
+    if profile == "cloud" && route.is_none() {
+        return Err("请在设置中配置百炼连接并授权云端处理".into());
     }
     let plan = if let Some(route) = route {
         let plan = plan_cloud_lesson(&current, &profile, &route)?;
@@ -185,6 +198,16 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
         }
         let cloud = plan.is_some();
         workflow.recover(cloud)?;
+        if workflow.profile == "cloud" && initial["assets"].as_array()
+            .is_some_and(|assets| assets.iter().any(|asset| asset["kind"] != "audio"))
+        {
+            // Check document preprocessing before initiating any paid audio requests.
+            let prerequisites = Worker::for_profile(&app, "cloud".into(), Arc::clone(&control))
+                .call(json!({"stage":"cloud_document_readiness", "assets":initial["assets"]}))?;
+            if prerequisites != true {
+                return Err("课件预处理未就绪".into());
+            }
+        }
         for asset in initial["assets"].as_array().into_iter().flatten() {
             classroom_storage::verify_external_source(asset)?;
         }
@@ -251,9 +274,13 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
 
 
             // A reused checkpoint runs nothing, so it must not hold the lane.
-            let stage_plan = plan.as_ref().filter(|_| runs_on_provider(&stage.operation));
-            let stage_route = stage_plan.map_or(&Value::Null, CloudPlan::route);
-            let lane = match begin_stage(resource, checkpoint, holds_lane(&stage.operation, cloud))? {
+            let cloud_audio = workflow.profile == "cloud" && stage.operation == "asr";
+            let stage_plan = plan.as_ref().filter(|_| runs_on_provider(&stage.operation) || cloud_audio);
+            let mut stage_route = stage_plan.map_or(Value::Null, |plan| plan.route().clone());
+            if cloud_audio {
+                stage_route["model"] = stage_route["asr_model"].clone();
+            }
+            let lane = match begin_stage(resource, checkpoint, !cloud_audio && holds_lane(&stage.operation, cloud))? {
                 StageWork::Reused(artifact) => {
                     let db = state.db.lock().map_err(err)?;
                     control.check()?;
@@ -270,7 +297,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             // Record the cloud request before it exists, so a crash between here
             // and the provider still leaves evidence that it may be billed.
             let attempt = if let Some(plan) = stage_plan {
-                if stage.operation == "vision" {
+                if stage.operation == "vision" || cloud_audio {
                     if let Some(asset) = asset {
                         classroom_storage::verify_external_source(asset)?;
                     }
@@ -280,7 +307,7 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
                 let latest = load(&db, &id)?;
                 plan.check(&latest, &workflow.profile)?;
                 plan.check(&lesson, &workflow.profile)?;
-                let charge = cloud_charge(true, stage_route, &lesson, &stage, &stage_fingerprint)
+                let charge = cloud_charge(true, &stage_route, &lesson, &stage, &stage_fingerprint)
                     .ok_or("云端处理缺少有效路由")?;
                 Some(begin_stage_attempt(&mut db, &charge)?)
             } else {
@@ -352,6 +379,17 @@ async fn process_lesson(app: tauri::AppHandle, id: String, control: Arc<JobContr
             }
             let hash = if let Some(asset) = asset {
                 let aid = stage.asset.as_deref().ok_or("课堂资料缺少 ID")?;
+                if cloud_audio {
+                    let speakers = output["speakers"].take();
+                    if !speakers.is_array() || !output["rows"].is_array() {
+                        return Err("百炼输出缺少有效转录结果".into());
+                    }
+                    let speaker_key = format!("{aid}/speakers");
+                    let speaker_hash = classroom_storage::publish_artifact(&state.root, &speakers)?;
+                    latest["results"][&speaker_key] = speakers;
+                    latest["artifacts"][&speaker_key] = json!(speaker_hash);
+                    output = output["rows"].take();
+                }
                 if stage.operation == "notes" {
                     keep_reviewed_notes(&mut latest, &stage.key, aid, &mut output);
                 }
@@ -504,7 +542,8 @@ fn cloud_charge(
     stage: &Stage,
     fingerprint: &StageFingerprint,
 ) -> Option<CloudCharge> {
-    if !cloud || !runs_on_provider(&stage.operation) {
+    if !cloud || (!runs_on_provider(&stage.operation)
+        && !(stage.operation == "asr" && route["provider"] == "DashScope")) {
         return None;
     }
     let provider = route["provider"].as_str()?;
@@ -647,7 +686,7 @@ fn retry_workflow(lesson: &Value, profile: &str, local: bool) -> Result<Workflow
     Workflow::for_lesson(lesson, profile)
 }
 
-fn selected_profile() -> String {
+pub(super) fn selected_profile() -> String {
     match std::env::var("CLASSROOM_ASR").as_deref() {
         Ok("starter") => "starter",
         Ok("whisper") => "whisper",
@@ -718,13 +757,22 @@ impl RunMeta {
                 version: None,
                 note_schema: Some(STUDY_NOTE_SCHEMA),
             }),
-            options: stage_options(&stage.operation),
+            options: if self.profile == "cloud" && stage.operation == "asr" ||
+                self.cloud.as_ref().is_some_and(|route| route["provider"] == "DashScope")
+                    && runs_on_provider(&stage.operation)
+            {
+                self.cloud.clone()
+            } else {
+                stage_options(&stage.operation)
+            },
         }
     }
 
     fn model(&self, operation: &str) -> FingerprintModel {
         let id = match operation {
             // The worker selects its ASR weights from this profile switch.
+            "asr" if self.profile == "cloud" => self.cloud.as_ref()
+                .and_then(|route| route["asr_model"].as_str()).map(str::to_owned),
             "asr" => Some(self.profile.clone()),
             "cleanup" | "notes" | "vision" | "summary" => match &self.cloud {
                 Some(route) => route["model"].as_str().map(str::to_owned),
@@ -750,7 +798,8 @@ impl RunMeta {
     /// A cloud stage has no local weights — the route's model string is its whole
     /// identity, and the provider is the one who decides what runs.
     fn identity_for(&self, operation: &str) -> Option<classroom_storage::ModelIdentity> {
-        if self.cloud.is_some() && runs_on_provider(operation) {
+        if self.cloud.is_some() && (runs_on_provider(operation) ||
+            (self.profile == "cloud" && operation == "asr")) {
             return None;
         }
         let needed = stage_models(operation, &self.profile);
@@ -881,7 +930,12 @@ fn reusable_checkpoint(
     // Results recorded before fingerprints existed have nothing to compare
     // against, so they stay reusable; only a stage with a recorded fingerprint
     // is revalidated, and only against an equal one.
-    if !fingerprint_reuses(read_fingerprint(lesson, &stage.key).as_ref(), fingerprint) {
+    let recorded = read_fingerprint(lesson, &stage.key);
+    if recorded.is_none() && fingerprint.options.as_ref()
+        .is_some_and(|options| options["provider"] == "DashScope") {
+        return None;
+    }
+    if !fingerprint_reuses(recorded.as_ref(), fingerprint) {
         return None;
     }
     let hash = if stage.operation == "summary" {

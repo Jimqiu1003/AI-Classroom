@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ModelSetup } from "./ModelSetup";
 
 type ModelDefinition = { id: string; version: string; files: unknown[] };
 type Candidate = { manifest: ModelDefinition; bytes: number };
@@ -53,12 +54,19 @@ const size = (bytes: number) =>
 
 export function ModelCenter({
   modelStore,
+  mode,
+  profile,
+  onModelsChanged,
 }: {
   /** 来自 catalog：模型库位置，以及「模型还在课堂库内」时的迁移建议。 */
   modelStore?: { root?: string; message?: string | null };
-} = {}) {
+  mode: "local" | "hybrid" | "cloud";
+  profile: string;
+  onModelsChanged: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [rates, setRates] = useState<Record<string, number>>({});
   const [identities, setIdentities] = useState<Identity[]>([]);
   const [measuring, setMeasuring] = useState("");
   const [migration, setMigration] = useState<MigrationPreview | null>(null);
@@ -66,6 +74,7 @@ export function ModelCenter({
   const [resources, setResources] = useState<Resources | null>(null);
   const [candidate, setCandidate] = useState<Candidate | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pendingFolder, setPendingFolder] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const picker = useRef<HTMLButtonElement>(null);
@@ -80,6 +89,7 @@ export function ModelCenter({
     if (!open) return;
     let active = true;
     let pending = false;
+    let previous: { at: number; received: Map<string, number> } | undefined;
     const refresh = async () => {
       if (pending || inFlight.current) return;
       pending = true;
@@ -88,7 +98,18 @@ export function ModelCenter({
           invoke<Job[]>("model_jobs"), invoke<Resources>("resource_status"),
         ]);
         if (active) {
+          const now = performance.now();
+          const received = new Map(updated.map((job) => [job.id + " " + job.version, job.received]));
+          const rates: Record<string, number> = {};
+          if (previous && now > previous.at) {
+            for (const [key, bytes] of received) {
+              const old = previous.received.get(key);
+              if (old != null && bytes > old) rates[key] = (bytes - old) * 1000 / (now - previous.at);
+            }
+          }
+          previous = { at: now, received };
           setJobs(updated);
+          setRates(rates);
           setResources(sample);
         }
         // Separate call: identity listing is cheap (one stat per model) but it is
@@ -147,6 +168,13 @@ export function ModelCenter({
             <small>当前使用：<code>{modelStore.root}</code></small>
           </p>
         )}
+        <button type="button" disabled={busy} onClick={() => act(async () => {
+          const folder = await invoke<string | null>("choose_model_store");
+          if (folder) {
+            setPendingFolder(true);
+            setNotice(`已选择 ${folder}。重启应用后启用。`);
+          }
+        })}>选择共享模型目录</button>
         {!migration && (
           <button
             type="button"
@@ -188,7 +216,7 @@ export function ModelCenter({
             </p>
             <p>
               <small>
-                先复制再逐文件校验，全部对上才删旧目录。中途失败旧目录原样保留。
+                复制后核对文件路径和大小。原目录会保留，确认新位置可用后再整理旧副本。
               </small>
             </p>
             <button
@@ -207,7 +235,7 @@ export function ModelCenter({
                         : `已搬 ${report.copied} 项 / ${size(report.bytes)}。` +
                             (report.removed_source
                               ? "旧目录已清理。"
-                              : "旧目录未删除，确认新位置可用后可以手动清理。"),
+                              : "原目录已保留。"),
                     );
                     setMigration(null);
                   } finally {
@@ -314,9 +342,13 @@ export function ModelCenter({
           </p>
         )}
       </section>
+      {open && <ModelSetup mode={mode} profile={profile} jobState={jobs.map((job) =>
+        [job.id, job.version, job.state, job.selected].join(":")).join(",")}
+        active={jobs.some((job) => ["running", "queued"].includes(job.state))}
+        pendingFolder={pendingFolder} busy={busy} act={act} size={size} onChange={onModelsChanged} />}
       <section>
-        <h4>从清单安装模型</h4>
-        <button ref={picker} type="button" aria-disabled={busy} onClick={() =>
+        <h4>下载队列与版本</h4>
+        <button ref={picker} type="button" disabled={busy || pendingFolder} onClick={() =>
           act(async () => {
             const picked = await invoke<Candidate | null>("inspect_model_manifest");
             if (picked) setCandidate(picked);
@@ -348,7 +380,9 @@ export function ModelCenter({
               <h5>{label}</h5>
               <p>{stateLabels[job.state] ?? job.state}{job.selected ? " · 正在使用此版本" : ""}</p>
               <progress aria-label={label + " 下载进度"} max={job.total} value={job.received} />
-              <p>{size(job.received)} / {size(job.total)}</p>
+              <p>{size(job.received)} / {size(job.total)}
+                {job.state === "running" && rates[label] > 0 && " · " + size(Math.round(rates[label])) + "/秒"}
+              </p>
               {job.detail && <p>{job.detail}</p>}
               <button type="button"
                 aria-label={(job.selected ? "已启用 " : job.state === "verified" ? "启用 " : ["queued", "running"].includes(job.state) ? "暂停 " : "继续下载 ") + label}
@@ -359,6 +393,7 @@ export function ModelCenter({
                     if (job.state === "verified") {
                       await invoke("activate_model", keys);
                       setNotice("已启用 " + label + "。");
+                      onModelsChanged();
                     } else if (["queued", "running"].includes(job.state)) {
                       await invoke("pause_model_download", keys);
                       setNotice("下载将在安全写入点暂停。");
@@ -370,6 +405,15 @@ export function ModelCenter({
                 }}>
                 {job.selected ? "已启用" : job.state === "verified" ? "启用此版本" : ["queued", "running"].includes(job.state) ? "暂停" : "继续下载"}
               </button>
+              {["paused", "failed"].includes(job.state) && (
+                <button type="button" disabled={busy} onClick={() => {
+                  if (!confirm(`清除「${label}」未完成的下载？以后可以重新下载。`)) return;
+                  void act(async () => {
+                    await invoke("discard_model_download", keys);
+                    setNotice("未完成的下载已清除。");
+                  });
+                }}>清除未完成下载</button>
+              )}
             </article>
           );
         })}

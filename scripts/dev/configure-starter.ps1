@@ -1,7 +1,8 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Data')]
 param(
-    [Parameter(Mandatory)][string]$DataRoot,
-    [Parameter(Mandatory)][string]$Wheelhouse
+    [Parameter(Mandatory, Position = 0, ParameterSetName = 'Data')][string]$DataRoot,
+    [Parameter(Mandatory, ParameterSetName = 'Models')][string]$ModelRoot,
+    [Parameter(Mandatory, Position = 1)][string]$Wheelhouse
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,8 +10,8 @@ $wheels = (Resolve-Path -LiteralPath $Wheelhouse).Path
 if (-not (Test-Path -LiteralPath $wheels -PathType Container)) {
     throw 'Wheelhouse must be a local directory.'
 }
-$root = (Resolve-Path -LiteralPath $DataRoot).Path
-$environment = Join-Path $root 'models/starter-env'
+if (!$ModelRoot) { $ModelRoot = Join-Path (Resolve-Path -LiteralPath $DataRoot).Path 'models' }
+$environment = Join-Path $ModelRoot 'starter-env'
 $python = Join-Path $environment 'Scripts/python.exe'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     py -3.12 -m venv $environment

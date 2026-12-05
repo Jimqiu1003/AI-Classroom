@@ -37,7 +37,7 @@ export function WorkspaceSidePanel({
   closePanel: () => void;
   setPinned: (value: boolean) => void;
   tutor: TutorSession;
-  provider: Provider;
+  provider: Provider | "DashScope";
   model: string;
   cloudLessons: boolean;
   busy: boolean;

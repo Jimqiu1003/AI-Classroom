@@ -286,8 +286,8 @@ Schema 5 的 `lesson_assets(lesson_id, asset_id, approved)` 没有序序列，`J
 
 ### Q26. 模型根是 junction 时无法下载/激活（既有缺陷）
 
-**[事实]** 本机 `C:\Users\Jim\Documents\录音\models` 是一个 **junction**，指向
-`D:\01_MyProjects\AI Classroom\AI Classroom Data\models`。
+**[事实]** 本机 `<课堂库>\models` 是一个 **junction**，指向
+`<自选模型目录>`。
 
 `models.rs::directory()` 里的 `is_link` 检查会拒绝链接类型。所以**在这台机器上**，
 「下载新版本」「激活版本」这条路大概率原本就不通——手工放进去的模型能跑，但通过应用

@@ -57,7 +57,7 @@ fn open(root: PathBuf, initialize: bool) -> Result<Library> {
 实测：
 
 ```
-C:\Users\Jim\Documents\录音\database\classroom.db          → 存在
+<课堂库>\database\classroom.db          → 存在
 %LOCALAPPDATA%\local.jim.aiclassroom\classroom.db         → 不存在
 ```
 
@@ -97,7 +97,7 @@ database/library.db    该库子集（可直接当 classroom.db 用）
 ### 决策 3：完成
 
 `models::resolve(shared, library)` 优先用共享位置，回退到库内并给出迁移建议。本机走的是
-回退分支（14.5 GB 还在 `C:\Users\Jim\Documents\录音\models`，junction 到 D 盘）。
+回退分支（14.5 GB 还在 `<课堂库>\models`，junction 到 D 盘）。
 
 Q3（移动还是复制后删）仍开，所以**实际搬家没做**。但机制在，已经能给用户提示。
 
@@ -193,7 +193,7 @@ PR A 的任务写的是「Schema 2.1 表与 pragma 基线」，我把表建完�
 **风险**：这是**又一次破坏性变更**——搬到全局位置后，旧版本应用找不到自己的库。
 需要和 Q16（`user_version = 5` 的版本门槛）一起考虑。
 
-**必须先问的**：用户现在的库在 `C:\Users\Jim\Documents\录音`，如果数据库搬走后这个目录
+**必须先问的**：用户现在的库在 `<课堂库>`，如果数据库搬走后这个目录
 只剩素材，用户是否接受？外置盘被拔走时，应用还能列出「这个库当前离线」而不是打不开。
 
 ### 4.2 全局快照备份（决策 2）

@@ -100,6 +100,13 @@ export type Route = {
   model: string;
   protocol: string | undefined;
   reuse_console: boolean;
+} | {
+  provider: "DashScope";
+  model: string;
+  asr_model: string;
+  region: string;
+  workspace: string;
+  connection: string;
 };
 export type ExternalSources = {
   lesson?: string;

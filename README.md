@@ -2,11 +2,11 @@
 
 把一节 60–90 分钟的英文课堂录音，变成**可回听、可核对、可修订**的双语学习笔记。
 
-Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
+Windows 11 x64 · Tauri 2 + Rust + Python · 全本地、混合或全云端
 
 [![Windows CI](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml/badge.svg)](https://github.com/Jimqiu1003/AI-Classroom/actions/workflows/windows.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-2.3.0-informational.svg)](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.3.0)
+[![Release](https://img.shields.io/badge/release-2.5.0-informational.svg)](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.5.0)
 
 ![学习首页](docs/images/home.png)
 
@@ -30,21 +30,19 @@ Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 
 ### 1. 安装应用
 
-下载并运行 [2.3.0 安装包](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.3.0)（约 12 MB）。
+下载并运行 [2.5.0 安装包](https://github.com/Jimqiu1003/AI-Classroom/releases/tag/v2.5.0)（约 13 MB）。
 
 同一个安装包可以首次安装，也可以原位更新已登记的应用。更新前请在处理中心等待任务完成或终止任务。
 
-### 2. 准备推理环境（一次性，约 14.5 GB）
+### 2. 选择处理方式
 
-应用本身只有 12 MB，模型和 Python 环境需要单独准备：
+在首页首次选择，或打开 **设置 → 课堂处理方式**。
 
-| 组件 | 体积 | 作用 |
+| 方式 | 处理流程 | 需要准备 |
 |---|---|---|
-| Qwen3-ASR-1.7B | 4.38 GB | 英文语音识别 |
-| faster-whisper-large-v3 | 2.88 GB | 备选识别方案 |
-| Qwen3-ForcedAligner-0.6B | 1.71 GB | 时间戳对齐 |
-| speaker-diarization-community-1 | 0.03 GB | 说话人分离 |
-| worker-env | 5.50 GB | Python 推理环境（含 PyTorch / CUDA） |
+| 全本地 | 语音处理和课堂整理均在本机完成 | 在模型和资源中心按需补齐语音模型、推理环境和 Ollama 模型 |
+| 混合 | 本地处理语音，云端整理课堂 | 所需语音模型、推理环境和云端整理连接 |
+| 全云端 | 百炼转录、分离说话人和整理 | 百炼连接。纯录音课堂无需下载本地 AI 权重 |
 
 模型下载、许可与校验说明见 [验收与模型下载](docs/product/验收与模型下载.md)。**不要从不可信镜像获取可执行文件或模型权重。**
 
@@ -57,17 +55,17 @@ Windows 11 x64 · Tauri 2 + Rust + Python · 默认本地处理
 | | |
 |---|---|
 | 系统 | Windows 11 x64 |
-| 显卡 | NVIDIA GPU，**开发机实测为 RTX 5060 Laptop 8 GB 显存**；更低显存配置尚未验证 |
-| 内存 | 开发机 31.6 GB，未测下限 |
-| 磁盘 | 模型与环境约 14.5 GB，另加课堂库和临时文件 |
-| 网络 | 仅云端功能需要；本地处理全程离线 |
+| 显卡 | 完整本地推理配置使用 NVIDIA GPU。开发机为 RTX 5060 Laptop 8 GB 显存，更低显存配置尚未验证 |
+| 内存 | 开发机 31.6 GB，最低需求尚未测量 |
+| 磁盘 | 取决于模式。模型中心会在下载前显示所需空间 |
+| 网络 | 云端处理与模型下载需要联网。组件齐备后，全本地处理可离线 |
 
 上表里的"未验证"是事实，不是保守措辞：真实课堂的显存峰值和完整处理时间还没有实测数据，见[项目状态](#项目状态)。
 
 ## 隐私模型
 
-- **录音默认不出本机。** 转录、说话人分离、笔记生成都在本地完成。
-- **云端需要显式授权。** 每次发送前展示将要发送的范围，只发送完成任务所需的最小材料，默认不上传整节原始录音或整套课件。
+- **录音保存在本机。** 全本地方式在本机完成转录、说话人分离和笔记生成。
+- **云端需要显式授权。** 发送前展示资料范围。混合模式的课堂整理可发送转录和所需课件页面，全云端转录需要将录音发给所选百炼连接。
 - **API Key 存在 Windows 凭据管理器**，不落在应用配置文件里。
 - **云端请求在发出前记账。** 请求超时也不会留下空白——数据库里先有记录，再发出去。结果无法证明时标记为"未决"，**永不自动重发**，因为重发就是为同一份工作付两次钱。
 
@@ -139,8 +137,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test schema_migra
 
 ## 项目状态
 
-最新版本 `2.3.0`。**这是预发布版本**：工程层面已经稳（云端计费闸门、崩溃可恢复的导入、
-每阶段输入指纹、原生录音），但识别质量、首字延迟、显存峰值还没有在真实课堂音频上测过。
+最新版本 `2.5.0`。自动化验收覆盖安装升级与合成课堂流程。真实长录音的识别质量、首字延迟和显存峰值仍待测量。
 发布前的人工验证清单见 `docs/architecture/release-manual-tests.md`。
 
 已完成并经过测试：
@@ -154,7 +151,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test schema_migra
 
 尚未完成（如实列出，不是保守措辞）：
 
-- **真实课堂的识别质量、首字延迟、显存占用没有实测数据**——这是正式发布的前置条件。
+- **真实课堂的识别质量、首字延迟、显存占用暂无完整基准数据**。
 - 安装包未签名。
 - 云端供应商的真实调用只在开发环境验证过，CI 里没有凭据。
 - **模型身份需要手动测一次**才生效（「模型和资源中心」→ 测量身份）。不测就没有模型摘要，换权重不会被发现；界面会明确显示「身份未测量」，不会假装在追踪。
@@ -185,12 +182,12 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test schema_migra
 
 **AI Classroom Companion** turns a 60–90 minute English class recording into bilingual study notes you can verify.
 
-Import the audio (plus optional slides, PDFs or whiteboard photos). Everything — transcription, speaker diarization, alignment, note generation — runs **on your machine**. Each conclusion links back to the audio timestamp or the slide it came from, so AI output and the teacher's actual words stay distinguishable.
+Import audio and optional slides, PDFs or whiteboard photos. Choose fully local processing, local speech with cloud notes, or cloud processing through an Alibaba Cloud Model Studio connection. Notes link back to the relevant audio timestamp or slide.
 
-**Latest: `2.3.0`.** Still a pre-release. The engineering is in place — crash-safe imports, content-addressed artifacts, per-stage input fingerprints, a cloud request ledger that refuses to retry anything it cannot prove was never sent, and a backup format that is verified before it is registered. What is missing is measurement: recognition quality (WER/DER), first-token latency and VRAM peaks on real classroom audio have not been benchmarked yet, stage fingerprints do not yet identify model *revisions*, the installer is unsigned, and native recording has no real-hardware device-loss test.
+**Latest: `2.5.0`.** The model downloader shows pending files and disk usage, resumes interrupted downloads, and installs to a per-user or selected path. Real classroom benchmarks for speech recognition quality, latency and peak VRAM are pending.
 
-**Requirements**: Windows 11 x64, NVIDIA GPU (tested on 8 GB VRAM), ~14.5 GB for models and the Python environment. Models live in a shared store outside the classroom library.
+**Requirements**: Windows 11 x64. Local inference can require an NVIDIA GPU and additional storage. Cloud-only audio processing needs no local model downloads.
 
-Build from source with `npm --prefix apps/desktop ci` followed by `./scripts/release/build-windows.ps1`. Tests: 268 Rust (188 desktop + 80 storage), 32 Python, 18 end-to-end scenarios. Run them all with `pwsh -NoProfile -File scripts/release/verify-release.ps1`.
+Build from source with `npm --prefix apps/desktop ci` followed by `./scripts/release/build-windows.ps1`. Run release verification with `pwsh -NoProfile -File scripts/release/verify-release.ps1`.
 
 Licensed under Apache 2.0.

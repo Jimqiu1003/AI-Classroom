@@ -10,12 +10,14 @@ export function useTutorSession({
   provider,
   model,
   route,
+  needsConnection,
 }: {
   view: string;
   cloudLessons: boolean;
-  provider: Provider;
+  provider: Provider | "DashScope";
   model: string;
   route: Route;
+  needsConnection: boolean;
 }) {
   const [cloud, setCloud] = useState(cloudLessons);
   const [unsettled, setUnsettled] = useState<CloudAttempt | null>(null);
@@ -37,11 +39,14 @@ export function useTutorSession({
     if (view === "答疑") refreshCloudAttempts();
   }, [view, refreshCloudAttempts]);
 
+  useEffect(() => { setCloud(cloudLessons); }, [cloudLessons]);
+
   const questionBox = useRef<HTMLTextAreaElement | null>(null);
 
   /** One question send. Shared by the form and the unknown-attempt buttons so the
    * authorization prompt and the unsettled handling cannot drift apart. */
   const submitQuestion = async () => {
+    if (cloud && needsConnection) throw new Error("请先在设置中选择百炼课堂连接");
     if (
       cloud &&
       !confirm(

@@ -37,7 +37,7 @@ python -B scripts/release/build-unified.py `
 没有证书时这一步输出 `unsigned`，不做自签。
 
 ```powershell
-$env:CLASSROOM_SIGN_PFX      = 'C:\certs\classroom.pfx'
+$env:CLASSROOM_SIGN_PFX      = (Resolve-Path -LiteralPath '<签名证书路径>').Path
 $env:CLASSROOM_SIGN_PASSWORD = '<password>'
 pwsh -NoProfile -File scripts/release/build-windows.ps1
 ```
@@ -81,10 +81,11 @@ CI 在 tag 上会构建、测试、装一遍再卸一遍，然后把 `AI-Classro
 
 ```powershell
 # 静默安装到指定目录（中文与空格都验证过）
-.\AI-Classroom-Setup-x64.exe /S /D=D:\Apps\AI Classroom Companion
+$installDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AI Classroom Companion'
+Start-Process -FilePath '.\AI-Classroom-Setup-x64.exe' -ArgumentList ("/S /D=" + $installDir) -Wait
 
 # 卸载（保留用户数据）
-& "D:\Apps\AI Classroom Companion\uninstall.exe" /S
+& (Join-Path $installDir 'uninstall.exe') /S
 ```
 
 退出码：0 成功；23 程序/Worker/更新器占用；24 无法确认占用状态；25 注册表有记录但

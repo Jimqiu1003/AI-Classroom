@@ -18,7 +18,11 @@ export function EnvironmentSettings({
   return (
     <div className="settings-group">
       <h3>本地模型与运行环境</h3>
-      <ModelCenter modelStore={data.model_store} />
+      {prefs.mode === "cloud" ? (
+        <p>全云端录音处理无需本地 AI 模型。课件渲染或切换到本地模式时再配置以下环境。</p>
+      ) : (
+        <p>打开模型和资源中心，按当前使用方式补齐组件。已有模型可选择原目录后重启。</p>
+      )}
       <label>
         新任务的处理配置
         <select
@@ -35,6 +39,8 @@ export function EnvironmentSettings({
         </select>
       </label>
       <p>下次排队时使用此配置。Starter 只转录音频。</p>
+      <ModelCenter modelStore={data.model_store} mode={prefs.mode ?? (prefs.cloudLessons ? "hybrid" : "local")}
+        profile={prefs.processingProfile} onModelsChanged={() => setCheckVersion((version) => version + 1)} />
       <button onClick={() => setCheckVersion((v: number) => v + 1)}>
         重新检查模型与运行环境
       </button>
