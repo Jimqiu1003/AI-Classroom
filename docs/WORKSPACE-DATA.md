@@ -41,7 +41,9 @@ D:\01_MyProjects\AI Classroom\
 | `database/classroom.db-shm` | 32 KB | 共享内存索引，可重建 |
 | `assets/*.m4a` | 18 MB | 导入的音频素材（2 个文件） |
 
-**这是整个工作区唯一无法从别处再生的数据。** 清理前必须单独打包。
+**`Data/` 下唯一无法从别处再生的数据。** 清理前必须单独打包。
+
+`Lab/Backup Drill/backup-20261127/` 里还有一批更早的真实录音与数据库（431 MB），性质相同，不要当成"测试产物"删掉。
 
 按 `AGENTS.md` §2，真实录音、用户数据库与导出结果**不得提交到 Git**。这部分只能在本机或加密外部介质另行备份，不要指望从 GitHub 恢复。
 
@@ -53,8 +55,11 @@ D:\01_MyProjects\AI Classroom\
 
 | 目录 | 体积 | 性质 | 处理建议 |
 |---|---:|---|---|
-| `Backup Drill/` | 912 MB | 数据库与状态的时间点备份（含 `restore-20261127`） | 确认无需回滚后可丢 |
-| `Stabilization Backup/` | 146 MB | 2026-11-27 至 11-29 的四个快照 | 同上 |
+| `Backup Drill/backup-20261127/` | 431 MB | **12 个真实课堂录音、数据库与派生笔记** | **必须保留**，唯一完整的历史课次 |
+| `Backup Drill/restore-20261127/` | 431 MB | 上一项的恢复验证副本，音频文件名集合完全相同 | 保留一份即可 |
+| `Backup Drill/2.3.0-before-2.4.0-rc.1-*/` | 51 MB | 升级前程序快照（exe + PyInstaller runtime） | 可重建 |
+| `Stabilization Backup/2026-11-28-v4/classroom-v3.db*` | 1.4 MB | 真实数据库快照，**可能含当前库已删的课次** | 确认后再删 |
+| `Stabilization Backup/` 其余 | 145 MB | exe 副本与 py 快照 | 可重建 |
 | `RC2 Audio Test 2026-11-24-1551xx/` | 141 MB | 三次 E2E 运行产物（含 `models/` 副本） | 可丢 |
 | `AI Classroom Companion/` | 51 MB | 已构建的 exe 与 `cloud_api.py` 快照 | 可重建 |
 | `AI Classroom Companion-rollback-2.6.6/` | 51 MB | 2.6.6 回滚点 | 版本已过则丢 |
@@ -67,10 +72,11 @@ D:\01_MyProjects\AI Classroom\
 ## 删除本地前的检查清单
 
 - [ ] `AI Classroom Data/database/` 与 `assets/` 已单独打包（19 MB）
+- [ ] `Lab/Backup Drill/backup-20261127/` 已单独打包（431 MB）
+- [ ] 两个包已复制到工作区之外的介质，并留下 SHA-256 校验值
 - [ ] 所有本地分支已推送：`git for-each-ref --format='%(refname:short) %(upstream:short)' refs/heads` 无空 upstream
 - [ ] 工作树干净：`git status --short` 无输出
 - [ ] 模型目录按上表可重新拉取，venv 可重建
-- [ ] `Lab/Backup Drill` 与 `Stabilization Backup` 确认不再需要回滚
 
 ## 恢复步骤
 
