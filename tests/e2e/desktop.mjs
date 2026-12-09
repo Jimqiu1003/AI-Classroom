@@ -8,8 +8,9 @@ import { spawn, execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+const schema4Only = process.argv.includes("--schema4-only");
 const exe =
-  process.argv[2] ??
+  process.argv.slice(2).find((argument) => argument !== "--schema4-only") ??
   fileURLToPath(
     new URL(
       "../../apps/desktop/src-tauri/target/release/classroom-companion.exe",
@@ -320,6 +321,112 @@ try {
         JSON.stringify(args) +
         ")",
     );
+  async function runSchema4Migration() {
+    // Keep the lesson's legacy JSON shape realistic while making the expected
+    // relational row counts explicit and larger than one.
+    const legacyRoot = path.join(dir, "legacy-library");
+    const legacyDb = path.join(legacyRoot, ".classroom-data", "classroom.db");
+    await fs.mkdir(path.dirname(legacyDb), { recursive: true });
+    const legacy = JSON.parse(await fs.readFile(
+      new URL("../../apps/desktop/src-tauri/tests/fixtures/rc2.json", import.meta.url), "utf8",
+    ));
+    const legacyAudio = path.join(legacyRoot, "legacy.wav");
+    await fs.writeFile(legacyAudio, wav);
+    const legacyAsset = legacy.assets[0];
+    legacyAsset.path = legacyAudio;
+    legacyAsset.size = wav.byteLength;
+    legacyAsset.sha256 = (await import("node:crypto")).createHash("sha256").update(wav).digest("hex");
+    legacy.archived_at = null;
+    if (schema4Only) {
+      legacy.results[legacyAsset.id + "/asr"] = [
+        { start: 0, end: 0.3, text: "阅读第二章。 Read chapter two." },
+        { start: 0.3, end: 0.68, text: "导数描述瞬时变化率。 A derivative measures instantaneous change." },
+        { start: 0.68, end: 1, text: "周五前完成复习。 Finish the review by Friday." },
+      ];
+      legacy.results[legacyAsset.id + "/notes"] = [
+        { kind: "knowledge", text: "导数描述瞬时变化率。", source: 1 },
+        { kind: "knowledge", text: "导数也表示切线斜率。", source: 1 },
+        { kind: "task", text: "周五前完成第二章复习。", source: 2 },
+      ];
+      legacy.results[legacyAsset.id + "/speakers"] = [
+        { start: 0, end: 0.68, speaker: "SPEAKER_00" },
+        { start: 0.68, end: 1, speaker: "SPEAKER_01" },
+      ];
+    } else {
+      legacy.results[legacyAsset.id + "/asr"][0].text = "阅读第二章。 Read chapter two.";
+      legacy.results[legacyAsset.id + "/speakers"] = [
+        { start: 0, end: 1, speaker: "SPEAKER_00" },
+      ];
+    }
+    const resultCount = (stage) => legacy.assets.reduce(
+      (count, asset) => count + (legacy.results[asset.id + "/" + stage]?.length ?? 0),
+      0,
+    );
+    const expectedCounts = {
+      assets: legacy.assets.length,
+      notes: resultCount("notes"),
+      transcript_segments: resultCount("asr"),
+      speaker_segments: resultCount("speakers"),
+    };
+    assert.ok(expectedCounts.assets >= 1, "Schema 4 fixture must contain an asset");
+    if (schema4Only) {
+      assert.ok(expectedCounts.notes >= 2, "Schema 4 fixture must contain several notes");
+      assert.ok(expectedCounts.transcript_segments >= 2, "Schema 4 fixture must contain several transcript segments");
+      assert.ok(expectedCounts.speaker_segments >= 2, "Schema 4 fixture must contain several speaker segments");
+    }
+    execFileSync("python", ["-c", `import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("""
+      PRAGMA user_version=4;
+      CREATE TABLE lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE courses(name TEXT PRIMARY KEY);
+      CREATE TABLE jobs(lesson TEXT PRIMARY KEY);
+      CREATE TABLE source_imports(batch TEXT, lesson TEXT, asset TEXT PRIMARY KEY, extension TEXT);
+      CREATE TABLE removed_lessons(id TEXT PRIMARY KEY, data TEXT, removed_at TEXT);
+      CREATE TABLE job_queue_order(lesson TEXT PRIMARY KEY, priority INTEGER, queued_at INTEGER);
+      CREATE TABLE cloud_requests(
+        sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT, usage TEXT, text_chars INTEGER, images INTEGER,
+        attempt_id TEXT, retry_of TEXT, attempt_no INTEGER NOT NULL DEFAULT 1,
+        state TEXT NOT NULL DEFAULT 'succeeded', stage TEXT NOT NULL DEFAULT 'tutor', provider TEXT,
+        request_fingerprint TEXT, error_class TEXT, error_http INTEGER, finished_at TEXT);
+      CREATE UNIQUE INDEX cloud_attempt_id ON cloud_requests(attempt_id) WHERE attempt_id IS NOT NULL;
+      CREATE INDEX cloud_attempt_open ON cloud_requests(state, sent_at);
+    """)
+    item=json.loads(sys.argv[2])
+    db.execute("INSERT INTO courses VALUES (?)",(item["course"],))
+    db.execute("INSERT INTO lessons VALUES (?,?)",(item["id"],sys.argv[2]))
+`, legacyDb, JSON.stringify(legacy)]);
+    socket.close();
+    await new Promise((resolve) => { app.once("exit", resolve); app.kill(); });
+    app = launch(legacyRoot);
+    await connect();
+    socket.onmessage = receive;
+    await until(() => evaluate("!!window.__TAURI_INTERNALS__?.invoke"), "Legacy library did not start");
+    assert.equal((await invoke("catalog")).lessons.length, 1);
+    execFileSync("python", ["-c", `import sqlite3, sys
+expected = {"assets": int(sys.argv[2]), "notes": int(sys.argv[3]),
+            "transcript_segments": int(sys.argv[4]), "speaker_segments": int(sys.argv[5])}
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+    legacy_rows = db.execute("SELECT legacy_json IS NOT NULL FROM lessons").fetchall()
+    assert legacy_rows == [(1,)], ("legacy_json must be retained for every lesson", legacy_rows)
+    for table, expected_count in expected.items():
+        count = db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+        assert count == expected_count, (table, "expected", expected_count, "got", count)
+`, legacyDb, expectedCounts.assets, expectedCounts.notes,
+    expectedCounts.transcript_segments, expectedCounts.speaker_segments]);
+    for (const [query, strategy] of [["阅读", "substring"], ["阅读第二章", "index"], ["chapter", "index"]]) {
+      const found = await invoke("search_lessons", { query });
+      assert.equal(found.strategy, strategy);
+      assert.ok(found.hits.length, `Migrated lesson not found for ${query}`);
+    }
+    fixtureSource = legacyAsset.id;
+    console.log("PASS nonempty v4 startup migration, relational counts and Chinese/English search");
+    return { legacyDb, legacy, legacyAsset };
+  }
+  if (schema4Only) {
+    await runSchema4Migration();
+  } else {
   for (
     let i = 0;
     i < 40 && !(await evaluate("document.querySelector('h1')?.innerText"));
@@ -990,66 +1097,7 @@ db=sqlite3.connect(sys.argv[1]);db.execute("delete from app_settings where key='
   await invoke("delete_lesson", { id: lesson.id });
   assert.equal((await invoke("catalog")).lessons.length, 0);
   assert.deepEqual(await fs.readFile(original), wav);
-  // Launch the normal startup on a populated v4 library. Query relational
-  // tables directly so successful JSON fallback cannot hide a missed migration.
-  const legacyRoot = path.join(dir, "legacy-library");
-  const legacyDb = path.join(legacyRoot, ".classroom-data", "classroom.db");
-  await fs.mkdir(path.dirname(legacyDb), { recursive: true });
-  const legacy = JSON.parse(await fs.readFile(
-    new URL("../../apps/desktop/src-tauri/tests/fixtures/rc2.json", import.meta.url), "utf8",
-  ));
-  const legacyAudio = path.join(legacyRoot, "legacy.wav");
-  await fs.writeFile(legacyAudio, wav);
-  const legacyAsset = legacy.assets[0];
-  legacyAsset.path = legacyAudio;
-  legacyAsset.size = wav.byteLength;
-  legacyAsset.sha256 = (await import("node:crypto")).createHash("sha256").update(wav).digest("hex");
-  legacy.archived_at = null;
-  legacy.results[legacyAsset.id + "/asr"][0].text = "阅读第二章。 Read chapter two.";
-  legacy.results[legacyAsset.id + "/speakers"] = [{ start: 0, end: 1, speaker: "SPEAKER_00" }];
-  execFileSync("python", ["-c", `import json, sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.executescript("""
-      PRAGMA user_version=4;
-      CREATE TABLE lessons(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-      CREATE TABLE courses(name TEXT PRIMARY KEY);
-      CREATE TABLE jobs(lesson TEXT PRIMARY KEY);
-      CREATE TABLE source_imports(batch TEXT, lesson TEXT, asset TEXT PRIMARY KEY, extension TEXT);
-      CREATE TABLE removed_lessons(id TEXT PRIMARY KEY, data TEXT, removed_at TEXT);
-      CREATE TABLE job_queue_order(lesson TEXT PRIMARY KEY, priority INTEGER, queued_at INTEGER);
-      CREATE TABLE cloud_requests(
-        sent_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT, usage TEXT, text_chars INTEGER, images INTEGER,
-        attempt_id TEXT, retry_of TEXT, attempt_no INTEGER NOT NULL DEFAULT 1,
-        state TEXT NOT NULL DEFAULT 'succeeded', stage TEXT NOT NULL DEFAULT 'tutor', provider TEXT,
-        request_fingerprint TEXT, error_class TEXT, error_http INTEGER, finished_at TEXT);
-      CREATE UNIQUE INDEX cloud_attempt_id ON cloud_requests(attempt_id) WHERE attempt_id IS NOT NULL;
-      CREATE INDEX cloud_attempt_open ON cloud_requests(state, sent_at);
-    """)
-    item=json.loads(sys.argv[2])
-    db.execute("INSERT INTO courses VALUES (?)",(item["course"],))
-    db.execute("INSERT INTO lessons VALUES (?,?)",(item["id"],sys.argv[2]))
-`, legacyDb, JSON.stringify(legacy)]);
-  socket.close();
-  await new Promise((resolve) => { app.once("exit", resolve); app.kill(); });
-  app = launch(legacyRoot);
-  await connect();
-  socket.onmessage = receive;
-  await until(() => evaluate("!!window.__TAURI_INTERNALS__?.invoke"), "Legacy library did not start");
-  assert.equal((await invoke("catalog")).lessons.length, 1);
-  execFileSync("python", ["-c", `import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 10
-    assert db.execute("SELECT legacy_json IS NOT NULL FROM lessons").fetchone() == (1,)
-    for table in ("assets", "notes", "transcript_segments", "speaker_segments"):
-        count = db.execute("SELECT count(*) FROM " + table).fetchone()
-        assert count == (1,), (table, count)
-`, legacyDb]);
-  for (const [query, strategy] of [["阅读", "substring"], ["阅读第二章", "index"], ["chapter", "index"]]) {
-    const found = await invoke("search_lessons", { query });
-    assert.equal(found.strategy, strategy);
-    assert.ok(found.hits.length, `Migrated lesson not found for ${query}`);
-  }
-  console.log("PASS nonempty v4 startup migration, relational counts and Chinese/English search");
+  const { legacyDb, legacy, legacyAsset } = await runSchema4Migration();
 
   const cloudConfig = {
     id: legacy.id, profile: "cloud",
@@ -1079,6 +1127,7 @@ with sqlite3.connect(sys.argv[1]) as db:
   console.log(
     "PASS native window, picker cancellation and import, SQLite, playback, failed inference, checkpoint resume with synthetic model responses, evidence links, confirmed task retention, measured progress validation and legacy worker fallback, transcript modes, compact drawer focus, theme, curated study notes and scoped tutor, rejecting stale cloud approval and accepting the approved mock workflow, cancelled cloud consent, legacy notes, archive / restart / restore, deletion and original preservation",
   );
+  }
 } catch (error) {
   failed = true;
   throw error;

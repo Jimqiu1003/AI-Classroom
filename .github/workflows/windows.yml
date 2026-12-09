@@ -89,6 +89,10 @@ jobs:
           Write-Host "ImageOS=$env:ImageOS"
           Write-Host "ImageVersion=$env:ImageVersion"
           Write-Host "OS=$([Environment]::OSVersion.VersionString)"
+      - name: Test Schema 4 desktop migration
+        env:
+          CLASSROOM_E2E_DIR: ${{ runner.temp }}
+        run: node tests/e2e/desktop.mjs --schema4-only
       - name: Run desktop end-to-end
         env:
           CLASSROOM_E2E_DIR: ${{ runner.temp }}
